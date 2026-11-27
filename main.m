@@ -326,6 +326,10 @@ static const struct tab {
 		effects_photos();       /* (a helper for photo pickers' tests: no tab to show) */
 		return YES;
 	}
+	if ([url.host isEqualToString:@"effects"] && [url.path isEqualToString:@"/camera"]) {
+		effects_camera();       /* (the camera as a picker builds it, step by step, into effectscheck.log) */
+		return YES;
+	}
 	for (NSUInteger i = 0; i < TAB_COUNT; i++) {
 		if ([url.host isEqualToString:tabs[i].name]) {
 			self.tabs.selectedIndex = i;

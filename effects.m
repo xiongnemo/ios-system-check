@@ -187,6 +187,78 @@ effects_controller(void)
 }
 
 /*
+ * systemcheck://effects/camera (2026-11-27): what the camera looks like to an application, step by step, as a photo
+ * picker's camera cell builds it -- for the port's Nagram crash with the camera DENIED (its second attach sheet:
+ * "-[AVCapturePhotoOutput setMaxPhotoDimensions:] May not be set until connected to a video source device with a
+ * non-nil activeFormat"). On an iPhone a denied application gets no input; what it gets here is the question. Asks
+ * for access first when it was never asked (the answer is the tester's). Every step into effectscheck.log; an
+ * exception is caught and said, not thrown on: nothing here may take the application down.
+ */
+static void
+camera_probe(void)
+{
+	AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+	AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+	NSError *error = nil;
+
+	effects_log([NSString stringWithFormat:@"camera probe: access %ld (0 not asked, 1 restricted, 2 denied, 3 allowed); "
+	    "default device %@, %lu formats, active format %@", (long)status, device ? device.localizedName : @"none",
+	    (unsigned long)device.formats.count, device.activeFormat ? @"set" : @"NIL"]);
+	@try {
+		AVCaptureDeviceInput *input = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:&error] : nil;
+
+		effects_log([NSString stringWithFormat:@"camera probe: input %@%@", input ? @"made" : @"NONE",
+		    error ? [@": " stringByAppendingString:error.localizedDescription] : @""]);
+		if (input == nil) {
+			return;
+		}
+		AVCaptureSession *session = [AVCaptureSession new];
+		AVCapturePhotoOutput *photo = [AVCapturePhotoOutput new];
+		BOOL in = [session canAddInput:input], out;
+
+		if (in) {
+			[session addInput:input];
+		}
+		out = [session canAddOutput:photo];
+		if (out) {
+			[session addOutput:photo];
+		}
+		effects_log([NSString stringWithFormat:@"camera probe: session takes the input %@, the photo output %@; the "
+		    "device's active format now %@ (%lu formats)", in ? @"yes" : @"NO", out ? @"yes" : @"NO",
+		    device.activeFormat ? @"set" : @"NIL", (unsigned long)device.formats.count]);
+		NSArray<NSValue *> *sizes = device.activeFormat.supportedMaxPhotoDimensions;
+		CMVideoDimensions want = { 0, 0 };
+
+		if (sizes.count > 0) {
+			[sizes.lastObject getValue:&want];
+		}
+		@try {
+			photo.maxPhotoDimensions = want;   /* what Nagram does, and where it threw */
+			effects_log([NSString stringWithFormat:@"camera probe: maxPhotoDimensions %dx%d taken", want.width,
+			    want.height]);
+		} @catch (NSException *e) {
+			effects_log([NSString stringWithFormat:@"camera probe: maxPhotoDimensions %dx%d THREW %@: %@", want.width,
+			    want.height, e.name, e.reason]);
+		}
+	} @catch (NSException *e) {
+		effects_log([NSString stringWithFormat:@"camera probe: THREW %@: %@", e.name, e.reason]);
+	}
+}
+
+void
+effects_camera(void)
+{
+	if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusNotDetermined) {
+		[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+			effects_log([NSString stringWithFormat:@"camera probe: asked, %@", granted ? @"allowed" : @"denied"]);
+			dispatch_async(dispatch_get_main_queue(), ^{ camera_probe(); });
+		}];
+		return;
+	}
+	camera_probe();
+}
+
+/*
  * systemcheck://effects/photos: 60 made-up photos into the library (a photo picker -- Nagram's, the photo-grid
  * scenario -- needs some to scroll; the port's library starts empty at every boot). Each a numbered gradient.
  */
