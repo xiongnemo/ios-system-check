@@ -10,6 +10,7 @@ UIViewController *sensor_controller(void);      /* sensors.m: Sensor Check */
 UIViewController *motion_controller(void);      /* motion.m: Motion Test */
 UIViewController *gps_controller(void);         /* gps.m: the satellites, the fix (after the GPS Status app) */
 UIViewController *effects_controller(void);     /* effects.m: backdrop blurs, springs, thumbnails, Metal -- timed */
+UIViewController *pixels_controller(void);      /* pixels.m: Metal's and Core Image's pixels against references */
 
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
@@ -19,6 +20,15 @@ void gps_run(void);                             /* a DEMO sky: made-up satellite
 void effects_run(void);                         /* every scenario, 10 s each */
 void effects_photos(void);                      /* systemcheck://effects/photos: 60 made-up photos into the library */
 void effects_camera(void);                      /* systemcheck://effects/camera: the camera as an application sees it */
+void pixels_run(void);                          /* every case of the Pixels tab, on a thread of its own */
+
+/*
+ * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,
+ * registered by this application once (as the Metal tab's metal.register does; Metal aborts a process with two). nil
+ * when there is none, with why in *how; otherwise *how says where it came from.
+ */
+@protocol MTLDevice;
+id<MTLDevice> check_metal_device(NSString **how);
 
 /* Whether the GPU tab has made an SKView / SCNView in this process (gpu.m sets them). SpriteKit and SceneKit pick
    OpenGL ES or Metal once a process, so the Metal tab's spritekit and scenekit tests mean something only before. */

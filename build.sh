@@ -27,16 +27,16 @@ mkdir -p "$APP"
 # (OpenGLES linked by the program itself, not only through GLKit: the K40 port gives an application the GPU's OpenGL ES
 # only when its main binary loads OpenGLES.framework. Metal, SpriteKit and SceneKit weakly: where one is missing, the
 # application still starts and that test says so. IOKit: the SDK has its library, not its headers; the GPU's kernel
-# service and the light sensor are reached through it.)
+# service and the light sensor are reached through it. Accelerate: vImage, what the Pixels tab checks MPS against.)
 $CC -target arm64-apple-ios15.0 -isysroot "$SDK" -O1 -fobjc-arc \
 	-framework UIKit -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
 	-framework OpenGLES -framework GLKit -framework CoreImage -framework AVFoundation -framework CoreMedia \
 	-framework AudioToolbox -framework CoreMotion -framework CoreLocation -framework CoreBluetooth -framework CoreVideo \
-	-framework CoreHaptics -framework IOKit \
+	-framework CoreHaptics -framework IOKit -framework Accelerate \
 	-weak_framework Metal -weak_framework MetalKit -weak_framework SpriteKit -weak_framework SceneKit \
 	-weak_framework MetalPerformanceShaders -weak_framework Photos \
 	-o "$APP/SystemCheck" "$HERE/main.m" "$HERE/gpu.m" "$HERE/metal.m" "$HERE/video.m" "$HERE/sensors.m" \
-	"$HERE/motion.m" "$HERE/gps.m" "$HERE/effects.m"
+	"$HERE/motion.m" "$HERE/gps.m" "$HERE/effects.m" "$HERE/pixels.m"
 if command -v "$LDID" >/dev/null 2>&1; then
 	sed 's/\r$//' "$HERE/Entitlements.plist" > "$OUT/Entitlements.plist"
 	"$LDID" -S"$OUT/Entitlements.plist" "$APP/SystemCheck"

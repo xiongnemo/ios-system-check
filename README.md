@@ -3,7 +3,7 @@ English | [中文](README.zh.md)
 # System Check
 
 The checking apps written for [hakios-alioth](https://github.com/xiongnemo/hakios-alioth) -- iOS 16.5 on the Redmi
-K40 / POCO F3 / Xiaomi Mi 11X -- in one app with seven tabs. It has been tried on that port only.
+K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried on that port only.
 
 | Tab | Was | What it does |
 |---|---|---|
@@ -14,16 +14,18 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with seven tabs. It has been tried o
 | Motion | Motion Test | A 3D phone that turns with this one (Core Motion's attitude), with the accelerometer, gyroscope and device-motion values below it |
 | GPS | (new) | In the manner of GPS Status: a sky plot of the satellites, a signal bar for each, and the fix (satellites in view and used, accuracy, position, altitude, speed, course). Two sources side by side: iOS's own (Core Location), and the satellites the port's kernel reads from the modem (sysctl `kern.hakios.gnss`; iOS gives apps no satellite list, so other devices have only the first) |
 | Effects | (new) | The "frosted glass" of apps such as Telegram on iOS 16, one piece at a time, each run for 10 seconds over moving content: frame rate, late frames, the slowest frame. UIVisualEffectView, CABackdropLayer blurs, colour matrix and variable blur, glass capsules, a spring panel, scrolling thumbnails, the camera's live picture, and the app's own Metal glass shader to compare. Written from public facts, with no Telegram code |
+| Pixels | (new) | Pixel-by-pixel checks of what Metal draws, and of what Core Image draws through Metal, against references the app computes: about 60 Core Image filters and 3 CIKL kernels against Core Image's software renderer (PSNR, or the largest error for blurs and resampling); every pixel format the device offers (upload, clear, draw, blend, nearest and linear sampling, generated mipmaps, blits, two compressed formats) against per-format arithmetic; the MetalPerformanceShaders image kernels against vImage; triangles, 4x MSAA, depth, stencil and 13 blend modes against a small rasteriser. Each case logs its PSNR, largest error and NaN count; a failure leaves actual, reference and difference PNGs in Documents |
 
-- Nothing runs on its own: GPU, Metal, Video and Effects each have a Run button. If the last launch crashed in the
-  middle of a run, the first Run goes on after the test that crashed it; Run again starts over.
+- Nothing runs on its own: GPU, Metal, Video, Effects and Pixels each have a Run button. If the last launch crashed in
+  the middle of a run, the first Run goes on after the test that crashed it; Run again starts over. (A Pixels case
+  that runs for 90 seconds ends the app, to be skipped the same way.)
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
-- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects>[/run]` opens that tab, `/run` starts
-  it. `systemcheck://effects/photos` adds 60 numbered test pictures to Photos.
-- Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log` (file sharing is on), and lines
-  starting `gpucheck:`, `metalcheck:`, `videocheck:`, `gpscheck:`, `effectscheck:` on `/dev/console` and in NSLog.
-  The GPS log has satellite counts and accuracy only, no coordinates.
-- Once the Metal tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
+- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` opens that tab, `/run`
+  starts it. `systemcheck://effects/photos` adds 60 numbered test pictures to Photos.
+- Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log` (file
+  sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`, `gpscheck:`, `effectscheck:`,
+  `pixelcheck:` on `/dev/console` and in NSLog. The GPS log has satellite counts and accuracy only, no coordinates.
+- Once the Metal or Pixels tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
   Metal tests pass too and SpriteKit draws with Metal. If the GPU tab ran SKView / SCNView first, SpriteKit and
   SceneKit stay on OpenGL ES and the Metal tab skips them. To see what an ordinary app gets, reopen the app and run the
   GPU tab first.
@@ -63,7 +65,8 @@ on Windows 10 with hakios-alioth's toolchain (`xnu-clang` after `source xnu-env.
   ProcursusTeam's ldid for it (Homebrew's `ldid-procursus`). Without ldid the app keeps the linker's signature, and
   the light row uses the port's `kern.hakios.als_millilux` instead.
 - OpenGLES is linked (the port gives an app its own OpenGL ES only if the program links it); Metal, MetalKit,
-  SpriteKit, SceneKit, MetalPerformanceShaders and Photos are weak.
+  SpriteKit, SceneKit, MetalPerformanceShaders and Photos are weak. Accelerate (vImage) is the Pixels tab's reference
+  for MetalPerformanceShaders.
 - The icon is drawn by `mkicon.py` (plain Python).
 
 ## Licence

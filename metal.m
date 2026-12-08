@@ -624,17 +624,102 @@ static UIView *g_stage;                 /* where an on-screen test puts its laye
  * device class given Metal's IOAcceleratorES service (-initWithAcceleratorPort:, as discovery would), the object handed
  * to MTLAddDevice -- after which MTLCreateSystemDefaultDevice() answers it. Only when Metal had none: Metal aborts a
  * process that has two devices and asks for the default one.
+ *
+ * The registering itself, shared with the Pixels tab (check.h's check_metal_device): the device, or nil with *problem
+ * and *absent (YES: no driver on this system -- a skip, not a failure). What it found on the way goes to note (may be
+ * NULL).
  */
-static void
-test_metal_register(MetalTest *t)
+static id<MTLDevice>
+metal_register_driver(void (^note)(NSString *), NSString **problem, BOOL *absent)
 {
-	id<MTLDevice> system = MTLCreateSystemDefaultDevice();
 	io_service_t service;
-	void *library;
 	Class cls;
 	id device;
 	NSString *how = nil;
 	void (*add)(id);
+
+	*absent = NO;
+	if (access(METAL_DRIVER, R_OK) != 0) {
+		*absent = YES;
+		*problem = [NSString stringWithFormat:@"no %s: not the K40 port, or an image of it built without METAL=1",
+		    METAL_DRIVER];
+		return nil;
+	}
+	if (dlopen(METAL_DRIVER, RTLD_NOW) == NULL) {
+		*problem = [NSString stringWithFormat:@"%s would not load: %s", METAL_DRIVER, dlerror()];
+		return nil;
+	}
+	if ((cls = objc_getClass("AliothMetalDevice")) == Nil) {
+		*problem = @"the driver has no AliothMetalDevice class";
+		return nil;
+	}
+	if (note != NULL) {
+		note([NSString stringWithFormat:@"class AliothMetalDevice: a _MTLDevice %@",
+		    [cls isSubclassOfClass:objc_getClass("_MTLDevice")] ? @"yes" : @"NO"]);
+	}
+	service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOAcceleratorES"));
+	if (service == IO_OBJECT_NULL) {
+		*problem = @"no IOAcceleratorES service to hand the device class";
+		return nil;
+	}
+	device = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc], sel_registerName("initWithAcceleratorPort:"),
+	    service);
+	if (device == nil) {
+		*problem = @"-initWithAcceleratorPort: gave nil";
+		return nil;
+	}
+	if ((add = add_device_function(&how)) == NULL) {
+		*problem = [NSString stringWithFormat:@"a device, and no MTLAddDevice to register it with: %@", how];
+		return nil;
+	}
+	if (note != NULL) {
+		note([NSString stringWithFormat:@"MTLAddDevice %@", how]);
+	}
+	@try {
+		add(device);
+	} @catch (NSException *exception) {
+		*problem = [NSString stringWithFormat:@"MTLAddDevice threw %@: %@", exception.name, exception.reason];
+		return nil;
+	}
+	g_registered_here = YES;
+	g_device = MTLCreateSystemDefaultDevice();
+	if (g_device == nil) {
+		*problem = @"MTLAddDevice took the device and MTLCreateSystemDefaultDevice() is still nil";
+	}
+	return g_device;
+}
+
+id<MTLDevice>
+check_metal_device(NSString **how)
+{
+	id<MTLDevice> system;
+	NSString *problem = nil;
+	BOOL absent = NO;
+
+	if (g_device != nil) {
+		*how = g_registered_here ? @"registered by this application (the Metal tab or an earlier run)" :
+		    @"Metal's own";
+		return g_device;
+	}
+	if ((system = MTLCreateSystemDefaultDevice()) != nil) {
+		g_device = system;
+		*how = @"from Metal's own discovery: nothing registered here";
+		return g_device;
+	}
+	if (metal_register_driver(NULL, &problem, &absent) == nil) {
+		*how = problem;
+		return nil;
+	}
+	*how = @"the port's driver, registered by this application now";
+	return g_device;
+}
+
+static void
+test_metal_register(MetalTest *t)
+{
+	id<MTLDevice> system = MTLCreateSystemDefaultDevice();
+	NSString *problem = nil;
+	BOOL absent = NO;
 
 	if (system != nil) {
 		g_device = system;
@@ -642,46 +727,12 @@ test_metal_register(MetalTest *t)
 		    @"registered by this application at an earlier run" : @"from Metal's own discovery: nothing registered here"];
 		return;
 	}
-	if (access(METAL_DRIVER, R_OK) != 0) {
-		[t skip:@"no %s: not the K40 port, or an image of it built without METAL=1", METAL_DRIVER];
-		return;
-	}
-	if ((library = dlopen(METAL_DRIVER, RTLD_NOW)) == NULL) {
-		[t fail:@"%s would not load: %s", METAL_DRIVER, dlerror()];
-		return;
-	}
-	if ((cls = objc_getClass("AliothMetalDevice")) == Nil) {
-		[t fail:@"the driver has no AliothMetalDevice class"];
-		return;
-	}
-	[t note:@"class AliothMetalDevice: a _MTLDevice %@", [cls isSubclassOfClass:objc_getClass("_MTLDevice")] ? @"yes" :
-	    @"NO"];
-	service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOAcceleratorES"));
-	if (service == IO_OBJECT_NULL) {
-		[t fail:@"no IOAcceleratorES service to hand the device class"];
-		return;
-	}
-	device = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc], sel_registerName("initWithAcceleratorPort:"),
-	    service);
-	if (device == nil) {
-		[t fail:@"-initWithAcceleratorPort: gave nil"];
-		return;
-	}
-	if ((add = add_device_function(&how)) == NULL) {
-		[t fail:@"a device, and no MTLAddDevice to register it with: %@", how];
-		return;
-	}
-	[t note:@"MTLAddDevice %@", how];
-	@try {
-		add(device);
-	} @catch (NSException *exception) {
-		[t fail:@"MTLAddDevice threw %@: %@", exception.name, exception.reason];
-		return;
-	}
-	g_registered_here = YES;
-	g_device = MTLCreateSystemDefaultDevice();
-	if (g_device == nil) {
-		[t fail:@"MTLAddDevice took the device and MTLCreateSystemDefaultDevice() is still nil"];
+	if (metal_register_driver(^(NSString *text) { [t note:@"%@", text]; }, &problem, &absent) == nil) {
+		if (absent) {
+			[t skip:@"%@", problem];
+		} else {
+			[t fail:@"%@", problem];
+		}
 		return;
 	}
 	[t note:@"registry ID %llu, unified memory %d, max threadgroup %lu, buffer up to %llu MB",

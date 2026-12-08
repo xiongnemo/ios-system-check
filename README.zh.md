@@ -3,7 +3,7 @@
 # System Check
 
 把给 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth)（Redmi K40 / POCO F3 / 小米 Mi 11X 上的 iOS 16.5）写的
-几个检测应用合成一个：一个 App，七个标签页。目前只在这个移植上试过。
+几个检测应用合成一个：一个 App，八个标签页。目前只在这个移植上试过。
 
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
@@ -14,16 +14,17 @@
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
 | GPS | （新） | 仿 GPS Status：卫星天空图、每颗卫星的信号柱、定位状态（在视和参与定位的卫星数、精度、坐标、高度、速度、航向）。两路数据并列：iOS 自己的（Core Location），以及移植内核从基带读到的卫星（sysctl `kern.hakios.gnss`；iOS 不给应用卫星列表，所以别的设备上只有前一路） |
 | Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码 |
+| Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 
-- 打开时不会自己跑：GPU、Metal、Video、Effects 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的那一项后面
-  接着跑；Run again 从头跑。
+- 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
+  那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
-- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects>[/run]` 切到那个标签页，带 `/run` 就开始测。
-  `systemcheck://effects/photos` 往相册里加 60 张编号的测试图。
-- 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`（开了文件共享），以及
-  `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:` 开头的行。
-  GPS 的记录只有卫星数和精度，不写坐标。
-- Metal 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
+- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` 切到那个标签页，带 `/run`
+  就开始测。`systemcheck://effects/photos` 往相册里加 60 张编号的测试图。
+- 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`（开了文件
+  共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:`、
+  `pixelcheck:` 开头的行。GPS 的记录只有卫星数和精度，不写坐标。
+- Metal 页或 Pixels 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
   反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
   要看普通应用拿到的结果，就重开 App、先跑 GPU 页。
 
@@ -58,7 +59,7 @@ CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS�
   光线传感器的 HID 事件要它）；GitHub Actions 为此装上 ProcursusTeam 的 ldid（Homebrew 的 `ldid-procursus`）。
   没有 ldid 的话保留链接器给的签名，光线那一行改用移植的 `kern.hakios.als_millilux`。
 - 链接 OpenGLES（移植只给链接了它的程序提供应用自己的 OpenGL ES）；Metal、MetalKit、SpriteKit、SceneKit、
-  MetalPerformanceShaders、Photos 是弱链接。
+  MetalPerformanceShaders、Photos 是弱链接。Accelerate（vImage）是 Pixels 页检查 MetalPerformanceShaders 的参考。
 - 图标由 `mkicon.py` 生成（纯 Python）。
 
 ## 许可
