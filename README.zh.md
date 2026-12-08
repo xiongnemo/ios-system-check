@@ -1,0 +1,66 @@
+[English](README.md) | 中文
+
+# System Check
+
+把给 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth)（Redmi K40 / POCO F3 / 小米 Mi 11X 上的 iOS 16.5）写的
+几个检测应用合成一个：一个 App，七个标签页。目前只在这个移植上试过。
+
+| 标签 | 原来的应用 | 做什么 |
+|---|---|---|
+| GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
+| Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
+| Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
+| GPS | （新） | 仿 GPS Status：卫星天空图、每颗卫星的信号柱、定位状态（在视和参与定位的卫星数、精度、坐标、高度、速度、航向）。两路数据并列：iOS 自己的（Core Location），以及移植内核从基带读到的卫星（sysctl `kern.hakios.gnss`；iOS 不给应用卫星列表，所以别的设备上只有前一路） |
+| Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码 |
+
+- 打开时不会自己跑：GPU、Metal、Video、Effects 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的那一项后面
+  接着跑；Run again 从头跑。
+- Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
+- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects>[/run]` 切到那个标签页，带 `/run` 就开始测。
+  `systemcheck://effects/photos` 往相册里加 60 张编号的测试图。
+- 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`（开了文件共享），以及
+  `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:` 开头的行。
+  GPS 的记录只有卫星数和精度，不写坐标。
+- Metal 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
+  反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
+  要看普通应用拿到的结果，就重开 App、先跑 GPU 页。
+
+包名 `com.anzupop.ios.systemcheck`；最低 iOS 15.0，iPhone，竖屏。只用 Objective-C 和系统框架，每个标签页一个 `.m` 文件。
+
+## 安装
+
+从 [Releases](https://github.com/xiongnemo/ios-system-check/releases) 下载 `SystemCheck-<版本>.ipa`。它没有苹果签名。
+在移植上有两种装法：
+
+- 放进 kit 的 `assemble` 生成的包里的 `apps` 文件夹（就是有 `启动.bat` / `start.bat` 的那个文件夹）：每次启动时电脑通过局域网装到手机上；
+- 在手机上打开「IPA 安装」（IPA Installer）App，填 IPA 的下载地址（或者在 Safari /「文件」里打开 `.ipa` →「共享」→「IPA 安装」）。
+
+移植默认把 iOS 的数据放在内存里，手机上装的应用重启后就没了；放在 `apps` 文件夹里的每次启动都会重新装上。
+没有在 iPhone 或 iPad 上试过。
+
+Releases 里是最后一个打了标签的版本，`main` 上的测试可能更多。
+
+## 编译
+
+```sh
+./build.sh                                                   # macOS，用 Xcode（GitHub Actions 就是这么编的）
+CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS、用 ld64 链接的 clang，加一份 iPhoneOS SDK
+```
+
+产物是 `build/SystemCheck.ipa`。每次推送 GitHub Actions 都在 macOS 上编一次，IPA 作为那次运行的产物保存；打 `v<版本>`
+标签时发布到 Releases，文件名 `SystemCheck-<版本>.ipa`。作者自己在 Windows 10 的 WSL 1（Debian）里编，用 hakios-alioth
+的工具链（`source xnu-env.sh` 之后的 `xnu-clang`）和 Theos 的 iPhoneOS 16.5 SDK。
+
+- `build.sh` 从 ios-alioth-devtools 的 v3 发布下载 `alioth-tests.metallib`（`METALLIB=文件` 用自己的）。
+- PATH 上有 `ldid` 时，用 `Entitlements.plist` 做 ad hoc 签名（`com.apple.private.hid.client.event-monitor`，
+  光线传感器的 HID 事件要它）。没有的话（GitHub Actions 上没有）保留链接器给的签名，光线那一行改用移植的
+  `kern.hakios.als_millilux`。
+- 链接 OpenGLES（移植只给链接了它的程序提供应用自己的 OpenGL ES）；Metal、MetalKit、SpriteKit、SceneKit、
+  MetalPerformanceShaders、Photos 是弱链接。
+- 图标由 `mkicon.py` 生成（纯 Python）。
+
+## 许可
+
+MIT（`LICENSE`）。测试视频是 ffmpeg 的 `testsrc2` 图案。

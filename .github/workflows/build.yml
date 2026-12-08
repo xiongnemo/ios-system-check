@@ -23,4 +23,9 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#v}
           cp build/SystemCheck.ipa "build/SystemCheck-$v.ipa"
-          gh release create "$GITHUB_REF_NAME" "build/SystemCheck-$v.ipa" --title "System Check $v" --notes "Not signed by Apple: for an iOS that installs apps without Apple's signature, such as the Redmi K40 port (https://github.com/xiongnemo/hakios-alioth)."
+          # (a release that is there already -- the tag pushed again -- gets the new file in place of the old one)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "build/SystemCheck-$v.ipa" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "build/SystemCheck-$v.ipa" --title "System Check $v" --notes "Not signed by Apple: for an iOS that installs apps without Apple's signature, such as the Redmi K40 port (https://github.com/xiongnemo/hakios-alioth)."
+          fi
