@@ -55,8 +55,8 @@ CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS�
 
 - `build.sh` 从 ios-alioth-devtools 的 v3 发布下载 `alioth-tests.metallib`（`METALLIB=文件` 用自己的）。
 - PATH 上有 `ldid` 时，用 `Entitlements.plist` 做 ad hoc 签名（`com.apple.private.hid.client.event-monitor`，
-  光线传感器的 HID 事件要它）。没有的话（GitHub Actions 上没有）保留链接器给的签名，光线那一行改用移植的
-  `kern.hakios.als_millilux`。
+  光线传感器的 HID 事件要它）；GitHub Actions 为此装上 ProcursusTeam 的 ldid（Homebrew 的 `ldid-procursus`）。
+  没有 ldid 的话保留链接器给的签名，光线那一行改用移植的 `kern.hakios.als_millilux`。
 - 链接 OpenGLES（移植只给链接了它的程序提供应用自己的 OpenGL ES）；Metal、MetalKit、SpriteKit、SceneKit、
   MetalPerformanceShaders、Photos 是弱链接。
 - 图标由 `mkicon.py` 生成（纯 Python）。

@@ -11,7 +11,16 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # ProcursusTeam's ldid, the one the developer's builds sign with: build.sh signs the program with Entitlements.plist
+      # (the light sensor's entitlement) only when ldid is on the PATH, and the runner has none. (Homebrew's "ldid" is
+      # saurik's; "ldid-procursus" is ProcursusTeam's.)
+      - run: brew install ldid-procursus
       - run: bash build.sh
+      # the entitlements the program carries, in the log; the job fails when the light sensor's is not among them
+      - run: |
+          e=$(ldid -e build/Payload/SystemCheck.app/SystemCheck)
+          echo "$e"
+          grep -q com.apple.private.hid.client.event-monitor <<< "$e"
       - uses: actions/upload-artifact@v4
         with:
           name: SystemCheck-ipa

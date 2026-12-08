@@ -59,9 +59,9 @@ on Windows 10 with hakios-alioth's toolchain (`xnu-clang` after `source xnu-env.
 
 - `build.sh` downloads `alioth-tests.metallib` from ios-alioth-devtools' v3 release (`METALLIB=FILE` uses your own).
 - With `ldid` on the PATH the app is signed ad hoc with `Entitlements.plist`
-  (`com.apple.private.hid.client.event-monitor`, which the light sensor's HID events need). Without it (GitHub
-  Actions has none) the app keeps the linker's signature, and the light row uses the port's
-  `kern.hakios.als_millilux` instead.
+  (`com.apple.private.hid.client.event-monitor`, which the light sensor's HID events need); GitHub Actions installs
+  ProcursusTeam's ldid for it (Homebrew's `ldid-procursus`). Without ldid the app keeps the linker's signature, and
+  the light row uses the port's `kern.hakios.als_millilux` instead.
 - OpenGLES is linked (the port gives an app its own OpenGL ES only if the program links it); Metal, MetalKit,
   SpriteKit, SceneKit, MetalPerformanceShaders and Photos are weak.
 - The icon is drawn by `mkicon.py` (plain Python).
