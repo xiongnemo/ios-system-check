@@ -8,19 +8,22 @@
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
 | GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
-| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
 | Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
 | Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
 | GPS | （新） | 仿 GPS Status：卫星天空图、每颗卫星的信号柱、定位状态（在视和参与定位的卫星数、精度、坐标、高度、速度、航向）。两路数据并列：iOS 自己的（Core Location），以及移植内核从基带读到的卫星（sysctl `kern.hakios.gnss`；iOS 不给应用卫星列表，所以别的设备上只有前一路） |
-| Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码 |
-| Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
+| Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码。这些场景也可以定格显示，每个一张静止画面，供截图（见下面的 URL） |
+| Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器；常量缓冲区绑在不是 64 的倍数的偏移上（两个着色阶段、常量下标和每个像素自己选的下标、两个命令缓冲区之间改写字节），精确比较；建在应用自己内存上的缓冲区（`newBufferWithBytesNoCopy`：GPU 读和写、建在这种缓冲区上的纹理、`didModifyRange`、只经参数缓冲区访问的缓冲区、释放回调何时调用、不对齐的内存被拒绝），精确比较，设备不给这种缓冲区时为 SKIP。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 
 - 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` 切到那个标签页，带 `/run`
   就开始测。`systemcheck://effects/photos` 往相册里加 60 张编号的测试图。
+  `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在
+  固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒
+  （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
 - 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`（开了文件
   共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:`、
   `pixelcheck:` 开头的行。GPS 的记录只有卫星数和精度，不写坐标。
@@ -61,6 +64,8 @@ CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS�
 - 链接 OpenGLES（移植只给链接了它的程序提供应用自己的 OpenGL ES）；Metal、MetalKit、SpriteKit、SceneKit、
   MetalPerformanceShaders、Photos 是弱链接。Accelerate（vImage）是 Pixels 页检查 MetalPerformanceShaders 的参考。
 - 图标由 `mkicon.py` 生成（纯 Python）。
+- 应用在手机上现编的 Metal 源码也在 GitHub Actions 里检查：`mslcheck.py` 把它们从 `.m` 文件里取出来，用 Xcode 的
+  Metal 编译器按 iOS 16 逐个编译。
 
 ## 许可
 
