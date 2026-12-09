@@ -11,6 +11,12 @@
 // measured -- the app's display link (frames, late frames, the worst). The result lines ("effectscheck: ...") go to
 // the console and to Documents/effectscheck.log with the wall-clock time, so that the port's kernel log (the
 // framebuffer's five-second "frames in" lines) can be read against them. systemcheck://effects/run runs them all.
+//
+// systemcheck://effects/still?scene=NAME (build 32; without the query: every scenario in turn) shows a scenario frozen
+// instead, for a screenshot to compare with a reference picture: every animation held at 35 % of its duration, the
+// Metal shader at t = 1.25 s, the photo library's thumbnails loaded in full first -- nothing moves and nothing is
+// random. Each is set up, given 1 s to settle, then "effectscheck: still NAME ready" and held 2 s (&hold=SECONDS for
+// longer), then "still NAME end". The two camera scenarios have no fixed frame: skipped, and said so.
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <Photos/Photos.h>
@@ -24,9 +30,13 @@ typedef struct {
 	float m11, m12, m13, m14, m15, m21, m22, m23, m24, m25, m31, m32, m33, m34, m35, m41, m42, m43, m44, m45;
 } EffectsColorMatrix;
 
+/* a line into Documents/effectscheck.log (with the time), NSLog and -- as the other tabs' lines (build 32) --
+   /dev/console: "effectscheck: LINE" */
 static void
 effects_log(NSString *line)
 {
+	static int console = -1;
+	static dispatch_once_t once;
 	NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?:
 	    NSTemporaryDirectory();
 	NSString *path = [documents stringByAppendingPathComponent:@"effectscheck.log"];
@@ -42,6 +52,14 @@ effects_log(NSString *line)
 		close(fd);
 	}
 	NSLog(@"effectscheck: %@", line);
+	dispatch_once(&once, ^{
+		console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	});
+	if (console >= 0) {
+		bytes = [[NSString stringWithFormat:@"effectscheck: %@\n", line] dataUsingEncoding:NSASCIIStringEncoding
+		    allowLossyConversion:YES];
+		(void)write(console, bytes.bytes, bytes.length);
+	}
 }
 
 @interface NSObject (EffectsCAFilter)
@@ -174,8 +192,18 @@ static NSString *const kGlassShader = @
 /* the photo-library and camera scenarios */
 @property (strong) PHCachingImageManager *imageManager;
 @property (strong) AVCaptureSession *capture;
+/* the stills: frozen (animations held, the shader's time fixed), the scenarios still to show, how long each is held,
+   the library's thumbnails not in yet */
+@property (assign) BOOL still;
+@property (strong) NSMutableArray<NSNumber *> *stillQueue;
+@property (assign) double stillHold;
+@property (assign) NSInteger pendingImages;
 - (void)start;
+- (void)stills:(NSArray<NSNumber *> *)which hold:(double)hold;
 @end
+
+#define STILL_AT        0.35    /* a still holds every animation at this share of its duration */
+#define STILL_METAL_T   1.25f   /* ... and the Metal scenario's shader at this time (s) */
 
 static EffectsController *g_effects;
 
@@ -386,6 +414,17 @@ static const struct scenario {
 	[self scenario];
 }
 
+/* an animation onto a layer: running for ever (a run), or held at STILL_AT of its duration (a still: speed 0, a time
+   of its own -- the same frame whenever it is drawn) */
+- (void)animate:(CAAnimation *)a on:(CALayer *)layer key:(NSString *)key
+{
+	if (self.still) {
+		a.speed = 0;
+		a.timeOffset = STILL_AT * a.duration;
+	}
+	[layer addAnimation:a forKey:key];
+}
+
 /* the moving tiles every scenario has under it: a grid of coloured, labelled tiles going up and down for ever */
 - (CALayer *)tilesIn:(CGRect)bounds
 {
@@ -420,7 +459,7 @@ static const struct scenario {
 	move.autoreverses = YES;
 	move.repeatCount = HUGE_VALF;
 	move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-	[world addAnimation:move forKey:@"move"];
+	[self animate:move on:world key:@"move"];
 	return world;
 }
 
@@ -446,7 +485,7 @@ static const struct scenario {
 	up.duration = 1.0;
 	up.autoreverses = YES;
 	up.repeatCount = HUGE_VALF;
-	[sheet addAnimation:up forKey:@"spring"];
+	[self animate:up on:sheet key:@"spring"];
 	CASpringAnimation *shrink = [CASpringAnimation animationWithKeyPath:@"transform.scale"];
 
 	shrink.fromValue = @1.0;
@@ -455,7 +494,7 @@ static const struct scenario {
 	shrink.duration = 1.0;
 	shrink.autoreverses = YES;
 	shrink.repeatCount = HUGE_VALF;
-	[page addAnimation:shrink forKey:@"spring"];
+	[self animate:shrink on:page key:@"spring"];
 }
 
 - (void)thumbnailsOn:(CALayer *)stage
@@ -497,7 +536,7 @@ static const struct scenario {
 	scroll.duration = 4.0;
 	scroll.autoreverses = YES;
 	scroll.repeatCount = HUGE_VALF;
-	[grid addAnimation:scroll forKey:@"scroll"];
+	[self animate:scroll on:grid key:@"scroll"];
 }
 
 /* the library's newest photos (up to 120, again from the first when fewer) as a 4-column grid, scrolling */
@@ -516,7 +555,9 @@ static const struct scenario {
 	n = assets.count;
 	effects_log([NSString stringWithFormat:@"photo-grid: %lu photos in the library (access %ld)", (unsigned long)n,
 	    (long)[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite]]);
-	ro.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
+	/* (a still: each thumbnail once, in full -- not a quick one first -- and counted until it is in) */
+	ro.deliveryMode = self.still ? PHImageRequestOptionsDeliveryModeHighQualityFormat :
+	    PHImageRequestOptionsDeliveryModeOpportunistic;
 	ro.resizeMode = PHImageRequestOptionsResizeModeFast;
 	self.imageManager = [PHCachingImageManager new];
 	grid.frame = CGRectMake(0, 0, b.size.width, side * 30);
@@ -530,10 +571,14 @@ static const struct scenario {
 		t.masksToBounds = YES;
 		[grid addSublayer:t];
 		if (n > 0) {
+			self.pendingImages += self.still;
 			[self.imageManager requestImageForAsset:assets[i % n] targetSize:CGSizeMake(px, px)
 			    contentMode:PHImageContentModeAspectFill options:ro resultHandler:^(UIImage *img, NSDictionary *info) {
 				dispatch_async(dispatch_get_main_queue(), ^{
 					t.contents = (__bridge id)img.CGImage;
+					if (self.still && ![info[PHImageResultIsDegradedKey] boolValue] && self.pendingImages > 0) {
+						self.pendingImages--;
+					}
 				});
 			}];
 		}
@@ -546,7 +591,7 @@ static const struct scenario {
 	scroll.duration = 4.0;
 	scroll.autoreverses = YES;
 	scroll.repeatCount = HUGE_VALF;
-	[grid addAnimation:scroll forKey:@"scroll"];
+	[self animate:scroll on:grid key:@"scroll"];
 }
 
 /* a live preview of the back camera in FRAME (a photo picker's camera cell); NO when there is no camera to use */
@@ -629,7 +674,7 @@ static const struct scenario {
 		return;
 	}
 	static const float pts[6] = { -1, -1, 3, -1, -1, 3 };
-	float t = (float)(CACurrentMediaTime() - self.metalStart);
+	float t = self.still ? STILL_METAL_T : (float)(CACurrentMediaTime() - self.metalStart);
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	id<MTLCommandBuffer> cb = [self.queue commandBuffer];
 
@@ -655,12 +700,41 @@ static const struct scenario {
 		return;
 	}
 	const struct scenario *s = &scenarios[self.next];
+
+	self.banner.text = [NSString stringWithFormat:@"%lu/%lu %s\n%s", (unsigned long)self.next + 1,
+	    (unsigned long)SCENARIOS, s->name, s->what];
+	if (![self stageScenario:s]) {
+		[self.report appendFormat:@"%-24s not run (no Metal device or shader)\n", s->name];
+		effects_log([NSString stringWithFormat:@"%s: NOT RUN", s->name]);
+		[self teardown];
+		self.next++;
+		[self scenario];
+		return;
+	}
+	effects_log([NSString stringWithFormat:@"%s: begin (%s)", s->name, s->what]);
+	self.stamps = [NSMutableArray array];
+	self.measuring = NO;
+	self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+	if (@available(iOS 15.0, *)) {
+		self.link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+	}
+	[self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		self.measuring = YES;
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		[self endScenario];
+	});
+}
+
+/* scenario s on the screen: its stage in the window under the banner, its views over the stage; NO when it cannot be
+   (no camera, no Metal) */
+- (BOOL)stageScenario:(const struct scenario *)s
+{
 	CGRect b = self.view.window.bounds;
 	CALayer *stage = [CALayer layer], *page;
 	BOOL ok = YES;
 
-	self.banner.text = [NSString stringWithFormat:@"%lu/%lu %s\n%s", (unsigned long)self.next + 1,
-	    (unsigned long)SCENARIOS, s->name, s->what];
 	stage.frame = b;
 	stage.backgroundColor = UIColor.blackColor.CGColor;
 	page = [CALayer layer];
@@ -735,27 +809,87 @@ static const struct scenario {
 	} else if (strcmp(s->name, "metal-glass") == 0) {
 		ok = [self metalOn:stage];
 	}
-	if (!ok) {
-		[self.report appendFormat:@"%-24s not run (no Metal device or shader)\n", s->name];
-		effects_log([NSString stringWithFormat:@"%s: NOT RUN", s->name]);
-		[self teardown];
-		self.next++;
-		[self scenario];
+	return ok;
+}
+
+/* the stills (systemcheck://effects/still): the scenarios in `which` (indices into scenarios[]), one after another */
+- (void)stills:(NSArray<NSNumber *> *)which hold:(double)hold
+{
+	if (self.running) {
+		effects_log(@"still: a run or stills are going on: not now");
 		return;
 	}
-	effects_log([NSString stringWithFormat:@"%s: begin (%s)", s->name, s->what]);
-	self.stamps = [NSMutableArray array];
-	self.measuring = NO;
-	self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-	if (@available(iOS 15.0, *)) {
-		self.link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+	self.running = YES;
+	self.still = YES;
+	self.stillQueue = [which mutableCopy];
+	self.stillHold = hold;
+	effects_log([NSString stringWithFormat:@"still: %lu scene(s), each held %.1f s after \"ready\"",
+	    (unsigned long)which.count, hold]);
+	self.navigationController.navigationBarHidden = YES;
+	self.tabBarController.tabBar.hidden = YES;
+	self.results.hidden = YES;
+	/* (the banner in the window, as in a run -- the stage goes under it -- but not seen: nothing over the picture) */
+	[self.view.window addSubview:self.banner];
+	self.banner.hidden = YES;
+	[self stillNext];
+}
+
+- (void)stillNext
+{
+	if (self.stillQueue.count == 0) {
+		effects_log(@"still: done");
+		self.still = NO;
+		self.running = NO;
+		[self restoreScreen];
+		return;
 	}
-	[self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+	const struct scenario *s = &scenarios[self.stillQueue.firstObject.unsignedIntegerValue];
+
+	[self.stillQueue removeObjectAtIndex:0];
+	if (strstr(s->name, "camera") != NULL) {
+		effects_log([NSString stringWithFormat:@"still %s skipped (a live camera has no fixed frame)", s->name]);
+		[self stillNext];
+		return;
+	}
+	self.pendingImages = 0;
+	if (![self stageScenario:s]) {
+		effects_log([NSString stringWithFormat:@"still %s NOT RUN (no Metal device or shader)", s->name]);
+		[self teardown];
+		[self stillNext];
+		return;
+	}
+	if (self.metalLayer != nil) {
+		/* (the shader drawn every frame, at the same time: the same picture) */
+		self.measuring = NO;
+		self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+		[self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+	}
+	[self stillWait:s since:CACurrentMediaTime()];
+}
+
+/* once the library's thumbnails are in (6 s at most), 1 s to settle: ready; held; then the next */
+- (void)stillWait:(const struct scenario *)s since:(CFTimeInterval)began
+{
+	if (self.pendingImages > 0 && CACurrentMediaTime() - began < 6) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+			[self stillWait:s since:began];
+		});
+		return;
+	}
+	if (self.pendingImages > 0) {
+		effects_log([NSString stringWithFormat:@"still %s: %ld thumbnails not in after 6 s", s->name,
+		    (long)self.pendingImages]);
+	}
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		self.measuring = YES;
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		[self endScenario];
+		effects_log([NSString stringWithFormat:@"still %s ready", s->name]);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.stillHold * NSEC_PER_SEC)),
+		    dispatch_get_main_queue(), ^{
+			effects_log([NSString stringWithFormat:@"still %s end", s->name]);
+			[self.link invalidate];
+			self.link = nil;
+			[self teardown];
+			[self stillNext];
+		});
 	});
 }
 
@@ -806,17 +940,45 @@ static const struct scenario {
 	self.metalLayer = nil;
 }
 
-- (void)finish
+/* the tab as it was before a run or the stills: its bars and its text back, the banner gone */
+- (void)restoreScreen
 {
-	effects_log(@"DONE");
-	self.running = NO;
 	self.banner.hidden = YES;
 	[self.banner removeFromSuperview];
 	self.navigationController.navigationBarHidden = NO;
 	self.tabBarController.tabBar.hidden = NO;
 	self.results.hidden = NO;
+}
+
+- (void)finish
+{
+	effects_log(@"DONE");
+	self.running = NO;
+	[self restoreScreen];
 	self.results.text = [NSString stringWithFormat:@"%@\nThe compositor's own frame count is in the port's kernel log "
 	    "(the framebuffer's five-second lines), read against the times in Documents/effectscheck.log.", self.report];
 }
 
 @end
+
+void
+effects_still(NSString *scene, double hold)
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		NSMutableArray<NSNumber *> *which = [NSMutableArray array];
+		NSMutableArray<NSString *> *names = [NSMutableArray array];
+
+		for (NSUInteger i = 0; i < SCENARIOS; i++) {
+			[names addObject:@(scenarios[i].name)];
+			if (scene == nil || [scene isEqualToString:names.lastObject]) {
+				[which addObject:@(i)];
+			}
+		}
+		if (which.count == 0) {
+			effects_log([NSString stringWithFormat:@"still %@: no such scene (%@)", scene, [names
+			    componentsJoinedByString:@", "]]);
+			return;
+		}
+		[g_effects stills:which hold:hold > 0 ? hold : 2];
+	});
+}

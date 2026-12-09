@@ -20,6 +20,9 @@ void gps_run(void);                             /* a DEMO sky: made-up satellite
 void effects_run(void);                         /* every scenario, 10 s each */
 void effects_photos(void);                      /* systemcheck://effects/photos: 60 made-up photos into the library */
 void effects_camera(void);                      /* systemcheck://effects/camera: the camera as an application sees it */
+/* systemcheck://effects/still[?scene=NAME][&hold=SECONDS]: NAME (nil: every scenario in turn) frozen, then
+   "effectscheck: still NAME ready" and held HOLD seconds (<= 0: 2) for a screenshot */
+void effects_still(NSString *scene, double hold);
 void pixels_run(void);                          /* every case of the Pixels tab, on a thread of its own */
 
 /*

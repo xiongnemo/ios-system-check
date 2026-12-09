@@ -5,6 +5,7 @@
 // against references computed here). On an iPhone it is an ordinary application. Nothing runs by itself: a tab's Run
 // button, or a URL from the computer --
 //     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]
+//     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,
 // and their lines on /dev/console ("gpucheck: ...", "metalcheck: ...", "videocheck: ...") are what they were in the
@@ -322,7 +323,19 @@ static const struct tab {
 	[NSUserDefaults.standardUserDefaults setInteger:(NSInteger)controller.selectedIndex forKey:@"tab"];
 }
 
-/* systemcheck://gpu, systemcheck://gpu/run */
+/* a query item's value of a URL (?scene=base&hold=5), or nil */
+static NSString *
+query_value(NSURL *url, NSString *name)
+{
+	for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+		if ([item.name isEqualToString:name]) {
+			return item.value;
+		}
+	}
+	return nil;
+}
+
+/* systemcheck://gpu, systemcheck://gpu/run, systemcheck://effects/still?scene=NAME */
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary *)options
 {
 	if ([url.host isEqualToString:@"effects"] && [url.path isEqualToString:@"/photos"]) {
@@ -339,6 +352,9 @@ static const struct tab {
 			[NSUserDefaults.standardUserDefaults setInteger:(NSInteger)i forKey:@"tab"];
 			if ([url.path isEqualToString:@"/run"] && tabs[i].run != NULL) {
 				tabs[i].run();
+			} else if ([url.path isEqualToString:@"/still"] && [tabs[i].name isEqualToString:@"effects"]) {
+				/* (the tab in front first: the scenario goes into its window) */
+				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
 			}
 			return YES;
 		}
