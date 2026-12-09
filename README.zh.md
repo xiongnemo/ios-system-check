@@ -14,7 +14,7 @@
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
 | GPS | （新） | 仿 GPS Status：卫星天空图、每颗卫星的信号柱、定位状态（在视和参与定位的卫星数、精度、坐标、高度、速度、航向）。两路数据并列：iOS 自己的（Core Location），以及移植内核从基带读到的卫星（sysctl `kern.hakios.gnss`；iOS 不给应用卫星列表，所以别的设备上只有前一路） |
 | Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码 |
-| Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
+| Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 
 - 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）

@@ -3,8 +3,12 @@
 // NaNs, or CRASHED when it took the application down. Written for the iOS 16.5 port to the Redmi K40, whose Metal is
 // the port's own driver over an Adreno 650; on an iPhone it is an ordinary application.
 //   pix.ci.*    Core Image's built-in filters (and three CIKL kernels) on pictures made here, rendered by a CIContext
-//               on the Metal device and by one with kCIContextUseSoftwareRenderer, both working in RGBAh. Colour
-//               filters must agree to 50 dB PSNR, blurs, resampling and edges to 6/255 at most in 8 bits.
+//               on the Metal device, against -- the first of these that gives one -- a CIContext with
+//               kCIContextUseSoftwareRenderer, the filter's arithmetic done here ("vs CPU": the filters whose formula
+//               and working space are known, in linear light as Core Image works), or a CIContext on OpenGL ES ("vs
+//               GL": the other GPU driver; agreement is evidence, not proof), all working in RGBAh. No reference is a
+//               SKIP that says why. Colour filters must agree to 50 dB PSNR, blurs, resampling and edges to 6/255 at
+//               most in 8 bits.
 //   pix.fmt.*   every pixel format of Metal's list the device makes (one it refuses is a SKIP, except for the formats
 //               every application uses): upload and read back (exact), clear, a drawn colour, blending, nearest and
 //               linear sampling, generateMipmaps' level 1, blits -- against the arithmetic done here, to 1 LSB.
@@ -23,6 +27,7 @@
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <OpenGLES/EAGL.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #include <fcntl.h>
@@ -326,8 +331,8 @@ measure_text(PixCase *t)
 enum { SUITE_SETUP, SUITE_CI, SUITE_FMT, SUITE_MPS, SUITE_DRAW, SUITE_COUNT };
 
 static NSString *const suite_titles[SUITE_COUNT] = {
-	[SUITE_SETUP] = @"The device, Core Image's two contexts, the shaders",
-	[SUITE_CI] = @"pix.ci: Core Image on Metal against its software renderer",
+	[SUITE_SETUP] = @"The device, Core Image's contexts, the shaders",
+	[SUITE_CI] = @"pix.ci: Core Image on Metal against its software renderer, arithmetic here, or OpenGL ES",
 	[SUITE_FMT] = @"pix.fmt: pixel formats against arithmetic done here",
 	[SUITE_MPS] = @"pix.mps: MPS image kernels against vImage",
 	[SUITE_DRAW] = @"pix.draw: draws against a rasteriser here",
@@ -373,7 +378,13 @@ static id<MTLCommandQueue> g_queue;
 static id<MTLLibrary> g_lib;
 static id<MTLComputePipelineState> g_pk_sample, g_pk_read_f, g_pk_read_u, g_pk_read_i;
 static CIContext *g_ci_metal, *g_ci_soft;
-static NSString *g_dev_problem, *g_lib_problem, *g_ci_problem;
+/* (build 31) the second opinion where the software renderer draws nothing: a CIContext on OpenGL ES */
+static CIContext *g_ci_gl;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static EAGLContext *g_eagl;
+#pragma clang diagnostic pop
+static NSString *g_dev_problem, *g_lib_problem, *g_ci_problem, *g_gl_problem;
 static CGColorSpaceRef g_srgb;
 static int g_png_cases;
 
@@ -384,8 +395,9 @@ shared_reset(void)
 	g_queue = nil;
 	g_lib = nil;
 	g_pk_sample = g_pk_read_f = g_pk_read_u = g_pk_read_i = nil;
-	g_ci_metal = g_ci_soft = nil;
-	g_dev_problem = g_lib_problem = g_ci_problem = @"its setup case did not run (marked?)";
+	g_ci_metal = g_ci_soft = g_ci_gl = nil;
+	g_eagl = nil;
+	g_dev_problem = g_lib_problem = g_ci_problem = g_gl_problem = @"its setup case did not run (marked?)";
 	g_png_cases = 0;
 }
 
@@ -644,20 +656,28 @@ static NSString *const ci_rule[] = {
 	[C_BLUR] = @"blur/resampling/edges: max <= 6/255",
 };
 
+/* (build 31) a reference computed here, a pixel at a time: a, b and m's pixel in the working space (linear light,
+   premultiplied) to the filter's result in the same terms */
+typedef void (^ci_px_t)(const double *a, const double *b, const double *m, double *out);
+
 @interface CISpec : NSObject
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic) int rule;
 @property (nonatomic) BOOL kernel;      /* a CIKL kernel of ours: nil is a compile failure, not a missing filter */
 @property (nonatomic, copy) CIImage *(^make)(CIImage *a, CIImage *b, CIImage *m);
+/* (build 31) the reference computed here, if there is one: per pixel, or the whole 64 x 64 (render:toBitmap:'s rows,
+   sRGB RGBAf premultiplied) */
+@property (nonatomic, copy) ci_px_t px;
+@property (nonatomic, copy) void (^image)(float *out);
 @end
 
 @implementation CISpec
 @end
 
 /* the pictures: a (opaque: gradients, checks, a little noise), b (premultiplied, its alpha 0.3 to 1), m (a grey mask),
-   a 64 x 1 colour map and a 16^3 colour cube */
+   a 64 x 1 colour map and a 16^3 colour cube; a, b and m's bytes too (the references computed here) */
 static CIImage *g_ci_a, *g_ci_b, *g_ci_m, *g_ci_map;
-static NSData *g_ci_cube;
+static NSData *g_ci_cube, *g_ci_abytes, *g_ci_bbytes, *g_ci_mbytes;
 
 static uint8_t q8(double x) { return (uint8_t)lround(clamp01(x) * 255); }
 
@@ -724,26 +744,133 @@ ci_inputs(void)
 		g_ci_map = [CIImage imageWithBitmapData:map bytesPerRow:64 * 4 size:CGSizeMake(64, 1) format:kCIFormatRGBA8
 		    colorSpace:g_srgb];
 		g_ci_cube = cube;
+		g_ci_abytes = a;
+		g_ci_bbytes = b;
+		g_ci_mbytes = m;
 	});
 }
 
-/* a built-in filter on input (nil: a generator) with params; nil when the system has no such filter */
+/* the keys F() was given that its filter does not have (inputKeys): left out, and said by the case */
+static NSMutableArray<NSString *> *g_ci_unset;
+
+/* a built-in filter on input (nil, or a filter with no inputImage: a generator) with params; nil when the system has no
+   such filter. Only the keys the filter has are set (build 30 gave the generators inputImage: NSUnknownKeyException). */
 static CIImage *
 F(NSString *name, CIImage *input, NSDictionary *params)
 {
 	CIFilter *filter = [CIFilter filterWithName:name];
+	NSArray<NSString *> *keys;
 
 	if (filter == nil) {
 		return nil;
 	}
 	[filter setDefaults];
-	if (input != nil) {
+	keys = filter.inputKeys;
+	if (input != nil && [keys containsObject:kCIInputImageKey]) {
 		[filter setValue:input forKey:kCIInputImageKey];
 	}
 	for (NSString *key in params) {
-		[filter setValue:params[key] forKey:key];
+		if ([keys containsObject:key]) {
+			[filter setValue:params[key] forKey:key];
+		} else {
+			[g_ci_unset addObject:[NSString stringWithFormat:@"%@.%@", name, key]];
+		}
 	}
 	return filter.outputImage;
+}
+
+/* a pixel of picture bytes as Core Image's working space holds it: the sRGB curve undone on the colour unpremultiplied,
+   premultiplied again (the default working space is linear sRGB: the same primaries, no matrix) */
+static void
+ci_linear(NSData *bytes, size_t i, double out[4])
+{
+	const uint8_t *p = (const uint8_t *)bytes.bytes + i * 4;
+	double alpha = p[3] / 255.0;
+
+	for (int c = 0; c < 3; c++) {
+		out[c] = alpha > 0 ? srgb_to_linear(fmin(1, p[c] / 255.0 / alpha)) * alpha : 0;
+	}
+	out[3] = alpha;
+}
+
+/* a working-space value as render:toBitmap: gives it in sRGB RGBAf: the curve on the unpremultiplied colour (mirrored
+   below 0, as the extended range's), premultiplied again */
+static void
+ci_encode(const double v[4], float out[4])
+{
+	double alpha = v[3];
+
+	for (int c = 0; c < 3; c++) {
+		double u = alpha > 0 ? v[c] / alpha : 0;
+
+		out[c] = (float)((u < 0 ? -linear_to_srgb(-u) : linear_to_srgb(u)) * alpha);
+	}
+	out[3] = (float)alpha;
+}
+
+/* the reference computed here of s over the whole 64 x 64, or NO (none) */
+static BOOL
+ci_reference(CISpec *s, float *out)
+{
+	if (s.image != nil) {
+		s.image(out);
+		return YES;
+	}
+	if (s.px == nil) {
+		return NO;
+	}
+	for (size_t i = 0; i < (size_t)CI_W * CI_H; i++) {
+		double a[4], b[4], m[4], v[4];
+
+		ci_linear(g_ci_abytes, i, a);
+		ci_linear(g_ci_bbytes, i, b);
+		ci_linear(g_ci_mbytes, i, m);
+		s.px(a, b, m, v);
+		ci_encode(v, out + i * 4);
+	}
+	return YES;
+}
+
+/* the zoom of the two scale cases: 2x about the picture's centre, so the 64 x 64 kept is its middle 32 x 32 grown --
+   the same whichever way up the rows are counted */
+static CGAffineTransform
+ci_zoom2(void)
+{
+	return CGAffineTransformTranslate(CGAffineTransformScale(CGAffineTransformMakeTranslation(32, 32), 2, 2), -32, -32);
+}
+
+/*
+ * The scale cases' references: output pixel x (its centre x + 0.5) samples picture a at 32 + (x + 0.5 - 32) / 2 =
+ * x / 2 + 16.25, in both directions. Nearest: texel 16 + x / 2 (never on a texel's edge). Linear: between texel centres,
+ * u = x / 2 + 15.75 -- weights 3/4 and 1/4, exact in any GPU's sub-texel steps -- in linear light, Core Image's working
+ * space (interpolated in sRGB instead, the checks and noise of a move it by 3/255 at most: under the 6/255 allowed).
+ */
+static void
+ci_ref_zoom(float *out, BOOL linear)
+{
+	for (int y = 0; y < CI_H; y++) {
+		for (int x = 0; x < CI_W; x++) {
+			double v[4] = { 0, 0, 0, 0 };
+
+			if (!linear) {
+				ci_linear(g_ci_abytes, (size_t)(16 + y / 2) * CI_W + (size_t)(16 + x / 2), v);
+			} else {
+				double ux = x / 2.0 + 15.75, uy = y / 2.0 + 15.75;
+				int x0 = (int)floor(ux), y0 = (int)floor(uy);
+				double fx = ux - x0, fy = uy - y0;
+
+				for (int k = 0; k < 4; k++) {
+					double p[4], w = (k & 1 ? fx : 1 - fx) * (k & 2 ? fy : 1 - fy);
+
+					ci_linear(g_ci_abytes, (size_t)(y0 + (k >> 1)) * CI_W + (size_t)(x0 + (k & 1)), p);
+					for (int c = 0; c < 4; c++) {
+						v[c] += w * p[c];
+					}
+				}
+			}
+			ci_encode(v, out + ((size_t)y * CI_W + x) * 4);
+		}
+	}
 }
 
 static CIVector *V2(CGFloat x, CGFloat y) { return [CIVector vectorWithX:x Y:y]; }
@@ -807,6 +934,131 @@ static NSString *const kKLGeneral = @
 "    return vec4(clamp(c.rgb * 2.0 - n.rgb * 0.25, 0.0, 1.0), c.a);\n"
 "}\n";
 
+/*
+ * (build 31) The references computed here, for the filters whose arithmetic is known: Apple's documented formula, or
+ * one that the working space cannot change. All in the working space -- linear light, premultiplied (ci_linear) --
+ * as Core Image applies a filter, with the parameters ci_specs gives. Picture a is opaque, so its premultiplied and
+ * unpremultiplied colours are the same. Not here, and judged against OpenGL ES instead: the filters whose exact formula
+ * or working space Core Image does not document (hue, saturation, sepia, monochrome, invert, posterize, threshold, the
+ * blurs' kernels, the other blend modes); a guess there would be a FAIL of the test, not of the driver.
+ */
+static void
+ci_ref(NSArray<CISpec *> *specs, NSString *key, ci_px_t px)
+{
+	for (CISpec *s in specs) {
+		if ([s.key isEqualToString:key]) {
+			s.px = px;
+		}
+	}
+}
+
+static void
+ci_attach_references(NSArray<CISpec *> *s)
+{
+	ci_ref(s, @"identity", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		memcpy(o, a, 4 * sizeof(double));
+	});
+	/* s.r = dot(s, inputRVector) ... + inputBiasVector */
+	ci_ref(s, @"CIColorMatrix", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		o[0] = 0.9 * a[0] + 0.1 * a[1] + 0.02;
+		o[1] = 0.05 * a[0] + 0.8 * a[1] + 0.15 * a[2];
+		o[2] = 0.2 * a[1] + 0.7 * a[2] + 0.05;
+		o[3] = a[3];
+	});
+	ci_ref(s, @"CIColorClamp", ^(const double *a, const double *b, const double *m, double *o) {
+		static const double lo[4] = { 0.1, 0.15, 0.2, 0 }, hi[4] = { 0.8, 0.9, 0.85, 1 };
+
+		(void)b, (void)m;
+		for (int c = 0; c < 4; c++) {
+			o[c] = fmin(hi[c], fmax(lo[c], a[c]));
+		}
+	});
+	/* s.rgb * pow(2.0, ev) */
+	ci_ref(s, @"CIExposureAdjust", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		for (int c = 0; c < 3; c++) {
+			o[c] = a[c] * pow(2.0, 0.5);
+		}
+		o[3] = a[3];
+	});
+	/* pow(s.rgb, vec3(power)) */
+	ci_ref(s, @"CIGammaAdjust", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		for (int c = 0; c < 3; c++) {
+			o[c] = pow(a[c], 0.75);
+		}
+		o[3] = a[3];
+	});
+	/* s.c = k.x + k.y * s.c + k.z * s.c^2 + k.w * s.c^3, each channel its coefficients */
+	ci_ref(s, @"CIColorPolynomial", ^(const double *a, const double *b, const double *m, double *o) {
+		static const double k[4][4] = { { 0, 1.1, -0.2, 0.1 }, { 0.02, 0.9, 0.1, 0 }, { 0, 1, 0, -0.05 }, { 0, 1, 0, 0 } };
+
+		(void)b, (void)m;
+		for (int c = 0; c < 4; c++) {
+			o[c] = k[c][0] + k[c][1] * a[c] + k[c][2] * a[c] * a[c] + k[c][3] * a[c] * a[c] * a[c];
+		}
+	});
+	/* grey of max(r, g, b) / min(r, g, b): a monotonic curve keeps which channel is largest, so the working space
+	   does not matter */
+	ci_ref(s, @"CIMaximumComponent", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		o[0] = o[1] = o[2] = fmax(a[0], fmax(a[1], a[2]));
+		o[3] = a[3];
+	});
+	ci_ref(s, @"CIMinimumComponent", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		o[0] = o[1] = o[2] = fmin(a[0], fmin(a[1], a[2]));
+		o[3] = a[3];
+	});
+	/* the sRGB curve, either way, on the working-space values: what their names say */
+	ci_ref(s, @"CISRGBToneCurveToLinear", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		for (int c = 0; c < 3; c++) {
+			o[c] = srgb_to_linear(a[c]);
+		}
+		o[3] = a[3];
+	});
+	ci_ref(s, @"CILinearToSRGBToneCurve", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)b, (void)m;
+		for (int c = 0; c < 3; c++) {
+			o[c] = linear_to_srgb(a[c]);
+		}
+		o[3] = a[3];
+	});
+	/* Porter-Duff and the separable blend modes on premultiplied colour (b the source, a the opaque backdrop):
+	   over b + a (1 - ab); multiply b a + b (1 - aa) + a (1 - ab); screen b + a - b a */
+	ci_ref(s, @"CISourceOverCompositing", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)m;
+		for (int c = 0; c < 4; c++) {
+			o[c] = b[c] + a[c] * (1 - b[3]);
+		}
+	});
+	ci_ref(s, @"CIMultiplyBlendMode", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)m;
+		for (int c = 0; c < 3; c++) {
+			o[c] = b[c] * a[c] + b[c] * (1 - a[3]) + a[c] * (1 - b[3]);
+		}
+		o[3] = b[3] + a[3] - b[3] * a[3];
+	});
+	ci_ref(s, @"CIScreenBlendMode", ^(const double *a, const double *b, const double *m, double *o) {
+		(void)m;
+		for (int c = 0; c < 4; c++) {
+			o[c] = b[c] + a[c] - b[c] * a[c];
+		}
+	});
+	for (CISpec *z in s) {
+		if ([z.key isEqualToString:@"scale.nearest2x"] || [z.key isEqualToString:@"scale.linear2x"]) {
+			BOOL linear = [z.key isEqualToString:@"scale.linear2x"];
+
+			z.image = ^(float *out) {
+				ci_ref_zoom(out, linear);
+			};
+		}
+	}
+}
+
 static NSArray<CISpec *> *
 ci_specs(void)
 {
@@ -816,6 +1068,11 @@ ci_specs(void)
 	dispatch_once(&once, ^{
 		NSMutableArray<CISpec *> *s = [NSMutableArray array];
 
+		/* (build 31) picture a itself, no filter: what every other case stands on -- a bitmap in, rendered out */
+		spec(s, @"identity", C_COLOR, NO, ^CIImage *(CIImage *a, CIImage *b, CIImage *m) {
+			(void)b, (void)m;
+			return a;
+		});
 		/* colour */
 		plain(s, @"CIColorControls", C_COLOR, @{ @"inputSaturation": @1.4, @"inputBrightness": @0.05,
 		    @"inputContrast": @1.2 });
@@ -906,6 +1163,15 @@ ci_specs(void)
 		}
 		plain(s, @"CIPerspectiveTransform", C_BLUR, @{ @"inputTopLeft": V2(4, 60), @"inputTopRight": V2(58, 62),
 		    @"inputBottomRight": V2(62, 2), @"inputBottomLeft": V2(2, 6) });
+		/* (build 31) an affine scale whose sampling is named, so that its result is known: 2x about the centre */
+		spec(s, @"scale.nearest2x", C_BLUR, NO, ^CIImage *(CIImage *a, CIImage *b, CIImage *m) {
+			(void)b, (void)m;
+			return [[a imageBySamplingNearest] imageByApplyingTransform:ci_zoom2()];
+		});
+		spec(s, @"scale.linear2x", C_BLUR, NO, ^CIImage *(CIImage *a, CIImage *b, CIImage *m) {
+			(void)b, (void)m;
+			return [[[a imageByClampingToExtent] imageBySamplingLinear] imageByApplyingTransform:ci_zoom2()];
+		});
 		plain(s, @"CIPixellate", C_BLUR, @{ @"inputCenter": V2(0, 0), @"inputScale": @8 });
 		plain(s, @"CIEdges", C_BLUR, @{ @"inputIntensity": @2 });
 		plain(s, @"CITwirlDistortion", C_BLUR, @{ @"inputCenter": V2(32, 32), @"inputRadius": @24, @"inputAngle": @2 });
@@ -941,6 +1207,7 @@ ci_specs(void)
 				return CGRectInset(rect, -1, -1);
 			} arguments:@[ [a imageByClampingToExtent] ]];
 		});
+		ci_attach_references(s);
 		specs = s;
 	});
 	return specs;
@@ -997,6 +1264,158 @@ case_ci_context(PixCase *t, int arg, int op)
 	    got[2]];
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+/* image rendered over r into out (w values a row) by the OpenGL ES context: its EAGLContext current on this thread for
+   the call, as Core Image's EAGL contexts want */
+static void
+ci_render_gl(CIContext *context, CIImage *image, float *out, unsigned w, CGRect r)
+{
+	EAGLContext *was = [EAGLContext currentContext];
+
+	[EAGLContext setCurrentContext:g_eagl];
+	[context render:image toBitmap:out rowBytes:(ptrdiff_t)w * 16 bounds:r format:kCIFormatRGBAf colorSpace:g_srgb];
+	[EAGLContext setCurrentContext:was];
+}
+
+/*
+ * (build 31) The second opinion: a CIContext on OpenGL ES (EAGL), the port's other GPU driver, for the pix.ci cases the
+ * software renderer draws nothing for and nothing here computes. Made once a run, checked on a flat colour, and a
+ * filter drawn through it here -- so that a GL that takes the application down does it in this case, which is then
+ * marked, and the run goes on without GL. No context, or nothing drawn, is a SKIP (the cases say "no GL reference");
+ * a wrong flat colour is a FAIL of GL itself, and it is not used.
+ */
+static void
+case_ci_gl(PixCase *t, int arg, int op)
+{
+	NSDictionary *options = @{ kCIContextWorkingFormat: @(kCIFormatRGBAh), kCIContextCacheIntermediates: @NO };
+	CIImage *one = [[CIImage imageWithColor:[CIColor colorWithRed:0.2 green:0.6 blue:0.9 alpha:1]]
+	    imageByCroppingToRect:CGRectMake(0, 0, 8, 8)], *filtered;
+	static const float want[4] = { 0.2f, 0.6f, 0.9f, 1 };
+	float got[8 * 8 * 4], *picture;
+	double worst = 0;
+	long written = 0;
+	int api = 3;
+	CIContext *context;
+
+	(void)arg, (void)op;
+	g_ci_gl = nil;
+	if ((g_eagl = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3]) == nil) {
+		api = 2;
+		g_eagl = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+	}
+	if (g_eagl == nil) {
+		g_gl_problem = @"no OpenGL ES context (EAGLContext, ES 3 or 2)";
+		[t skip:@"%@: no GL reference", g_gl_problem];
+		return;
+	}
+	if ((context = [CIContext contextWithEAGLContext:g_eagl options:options]) == nil) {
+		g_gl_problem = @"no CIContext on the OpenGL ES context";
+		[t skip:@"%@: no GL reference", g_gl_problem];
+		return;
+	}
+	for (size_t i = 0; i < sizeof(got) / sizeof(got[0]); i++) {
+		got[i] = -12345;
+	}
+	ci_render_gl(context, one, got, 8, CGRectMake(0, 0, 8, 8));
+	for (size_t i = 0; i < sizeof(got) / sizeof(got[0]); i++) {
+		worst = fmax(worst, got[i] == -12345 ? INFINITY : fabs((double)got[i] - want[i % 4]));
+		written += got[i] != -12345;
+	}
+	if (written == 0) {
+		g_gl_problem = @"the OpenGL ES CIContext drew nothing (a flat colour)";
+		[t skip:@"%@: no GL reference", g_gl_problem];
+		return;
+	}
+	if (worst > 2 / 255.0) {
+		g_gl_problem = [NSString stringWithFormat:@"the OpenGL ES CIContext drew a flat colour (0.2 0.6 0.9 1) as (%.3f %.3f "
+		    "%.3f %.3f)", got[0], got[1], got[2], got[3]];
+		[t fail:@"%@ (%ld of 256 values written): not used as a reference", g_gl_problem, written];
+		return;
+	}
+	ci_inputs();
+	filtered = F(@"CIColorMatrix", g_ci_a, @{ @"inputRVector": V4(0.9, 0.1, 0, 0) });
+	picture = malloc((size_t)CI_W * CI_H * 16);
+	for (size_t i = 0; i < (size_t)CI_W * CI_H * 4; i++) {
+		picture[i] = -12345;
+	}
+	written = 0;
+	if (filtered != nil) {
+		ci_render_gl(context, filtered, picture, CI_W, CGRectMake(0, 0, CI_W, CI_H));
+	}
+	for (size_t i = 0; i < (size_t)CI_W * CI_H * 4; i++) {
+		written += picture[i] != -12345;
+	}
+	free(picture);
+	[t note:@"a filter (CIColorMatrix of the 64 x 64 picture) through it: %ld of %d values written", written,
+	    CI_W * CI_H * 4];
+	g_ci_gl = context;
+	g_gl_problem = nil;
+	[t pass:@"a CIContext on OpenGL ES %d (EAGL); a flat colour right (%.3f %.3f %.3f)", api, got[0], got[1], got[2]];
+}
+#pragma clang diagnostic pop
+
+/* how many of n values a renderer left as they were (-12345), and whether every one it wrote is zero */
+static long
+ci_unwritten(const float *v, size_t n, BOOL *all_zero)
+{
+	long left = 0;
+
+	*all_zero = YES;
+	for (size_t i = 0; i < n; i++) {
+		left += v[i] == -12345;
+		*all_zero = *all_zero && (v[i] == -12345 || v[i] == 0);
+	}
+	return left;
+}
+
+/* got against want, in 8 bits (clamped to 0..1): the measure, the values got left unwritten, want's NaNs */
+static void
+ci_compare(const float *got, const float *want, size_t n, struct pix_m *m, long *unwritten_got, long *nan_want)
+{
+	memset(m, 0, sizeof(*m));
+	*unwritten_got = *nan_want = 0;
+	for (size_t i = 0; i < n; i++) {
+		double a = got[i], b = want[i], d;
+
+		*unwritten_got += a == -12345;
+		if (isnan(b) || isinf(b)) {
+			(*nan_want)++;
+			continue;
+		}
+		if (isnan(a) || isinf(a)) {
+			m->nan++;
+			continue;
+		}
+		d = fabs(round(clamp01(a) * 255) - round(clamp01(b) * 255));
+		m->maxerr = fmax(m->maxerr, d);
+		m->se += (clamp01(a) - clamp01(b)) * (clamp01(a) - clamp01(b));
+		m->n++;
+	}
+}
+
+static BOOL
+ci_rule_met(int rule, const struct pix_m *m)
+{
+	switch (rule) {
+	case C_COLOR:
+		return m_psnr(m) >= 50;
+	case C_STEP:
+		return m_psnr(m) >= 30;
+	default:
+		return m->maxerr <= 6;
+	}
+}
+
+static NSString *
+m_text(const struct pix_m *m)
+{
+	double p = m_psnr(m);
+
+	return [NSString stringWithFormat:@"psnr %@, max %.0f/255", isinf(p) ? @"inf" : [NSString stringWithFormat:@"%.1f",
+	    p], m->maxerr];
+}
+
 static void
 case_ci(PixCase *t, int index, int op)
 {
@@ -1005,10 +1424,12 @@ case_ci(PixCase *t, int index, int op)
 	CGRect full = CGRectMake(0, 0, CI_W, CI_H), r;
 	unsigned w, h;
 	size_t count;
-	float *got, *want;
-	long unwritten_got = 0, unwritten_want = 0, nan_want = 0;
+	float *got, *want, *gl = NULL;
+	long unwritten_got = 0, nan_want = 0, gl_unwritten = 0;
 	struct pix_m m = { 0 };
-	BOOL ok;
+	BOOL ok, whole, soft_zero, gl_zero = YES, gl_drew = NO;
+	const char *against = NULL;
+	NSString *why_not_cpu, *why_not_gl;
 
 	(void)op;
 	if (g_ci_metal == nil) {
@@ -1016,7 +1437,13 @@ case_ci(PixCase *t, int index, int op)
 		return;
 	}
 	ci_inputs();
-	if ((out = s.make(g_ci_a, g_ci_b, g_ci_m)) == nil) {
+	g_ci_unset = [NSMutableArray array];
+	out = s.make(g_ci_a, g_ci_b, g_ci_m);
+	if (g_ci_unset.count != 0) {
+		[t note:@"keys the filter does not have, not set: %@", [g_ci_unset componentsJoinedByString:@", "]];
+	}
+	g_ci_unset = nil;
+	if (out == nil) {
 		if (s.kernel) {
 			[t fail:@"the CIKL kernel did not compile"];
 		} else {
@@ -1032,6 +1459,7 @@ case_ci(PixCase *t, int index, int op)
 	}
 	w = (unsigned)r.size.width;
 	h = (unsigned)r.size.height;
+	whole = CGRectEqualToRect(r, full);
 	count = (size_t)w * h * 4;
 	got = malloc(count * sizeof(float));
 	want = malloc(count * sizeof(float));
@@ -1039,56 +1467,67 @@ case_ci(PixCase *t, int index, int op)
 		got[i] = want[i] = -12345;
 	}
 	[g_ci_metal render:out toBitmap:got rowBytes:(ptrdiff_t)w * 16 bounds:r format:kCIFormatRGBAf colorSpace:g_srgb];
-	[g_ci_soft render:out toBitmap:want rowBytes:(ptrdiff_t)w * 16 bounds:r format:kCIFormatRGBAf colorSpace:g_srgb];
-	for (size_t i = 0; i < count; i++) {
-		double a = got[i], b = want[i], d;
-
-		unwritten_got += a == -12345;
-		unwritten_want += b == -12345;
-		if (isnan(b) || isinf(b)) {
-			nan_want++;
-			continue;
-		}
-		if (isnan(a) || isinf(a)) {
-			m.nan++;
-			continue;
-		}
-		d = fabs(round(clamp01(a) * 255) - round(clamp01(b) * 255));
-		m.maxerr = fmax(m.maxerr, d);
-		m.se += (clamp01(a) - clamp01(b)) * (clamp01(a) - clamp01(b));
-		m.n++;
+	if (g_ci_soft != nil) {
+		[g_ci_soft render:out toBitmap:want rowBytes:(ptrdiff_t)w * 16 bounds:r format:kCIFormatRGBAf colorSpace:g_srgb];
 	}
-	[t measure:&m];
-	if (unwritten_want == (long)count) {
-		[t skip:@"the software renderer drew nothing (%ux%u): no reference", w, h];
+	if (g_ci_gl != nil) {
+		gl = malloc(count * sizeof(float));
+		for (size_t i = 0; i < count; i++) {
+			gl[i] = -12345;
+		}
+		ci_render_gl(g_ci_gl, out, gl, w, r);
+		gl_unwritten = ci_unwritten(gl, count, &gl_zero);
+		/* (a GL that wrote only zeros for a picture with alpha has not drawn it either) */
+		gl_drew = gl_unwritten != (long)count && !gl_zero;
+	}
+	/* the reference: the software renderer's, the arithmetic here, or GL's -- the first there is */
+	why_not_cpu = s.px == nil && s.image == nil ? @"no reference computed here for this filter" : !whole ?
+	    [NSString stringWithFormat:@"the reference computed here is of the whole 64x64, the result %ux%u", w, h] : nil;
+	why_not_gl = g_ci_gl == nil ? [NSString stringWithFormat:@"no GL: %@", g_gl_problem] : gl_drew ? nil :
+	    gl_unwritten == (long)count ? @"GL drew nothing" : @"GL wrote only zeros";
+	if (ci_unwritten(want, count, &soft_zero) != (long)count) {
+		against = "software";
+	} else if (why_not_cpu == nil && ci_reference(s, want)) {
+		against = "CPU";
+	} else if (why_not_gl == nil) {
+		memcpy(want, gl, count * sizeof(float));
+		against = "GL";
+	}
+	if (against == NULL) {
+		long left = ci_unwritten(got, count, &soft_zero);
+
+		[t note:@"the Metal context: %ld of %zu values written", (long)count - left, count];
+		[t skip:@"no reference (%ux%u): the software renderer drew nothing; %@; %@", w, h, why_not_cpu, why_not_gl];
 		free(got);
 		free(want);
+		free(gl);
 		return;
 	}
+	ci_compare(got, want, count, &m, &unwritten_got, &nan_want);
+	[t measure:&m];
 	if (nan_want != 0) {
-		[t note:@"%ld NaN or infinite values in the software renderer's result", nan_want];
+		[t note:@"%ld NaN or infinite values in the reference (%s)", nan_want, against];
 	}
-	switch (s.rule) {
-	case C_COLOR:
-		ok = m_psnr(&m) >= 50;
-		break;
-	case C_STEP:
-		ok = m_psnr(&m) >= 30;
-		break;
-	default:
-		ok = m.maxerr <= 6;
-		break;
+	/* the second opinion beside a first: Metal against GL too, when GL drew and was not the reference */
+	if (gl_drew && strcmp(against, "GL") != 0) {
+		struct pix_m g;
+		long gu, gn;
+
+		ci_compare(got, gl, count, &g, &gu, &gn);
+		[t note:@"Metal against GL too: %@ (%@ by this case's rule)", m_text(&g), ci_rule_met(s.rule, &g) &&
+		    g.nan == 0 && gu == 0 ? @"agrees" : @"differs"];
 	}
-	ok = ok && m.nan == 0 && unwritten_got == 0;
+	ok = ci_rule_met(s.rule, &m) && m.nan == 0 && unwritten_got == 0;
 	if (ok) {
-		[t pass:@"%ux%u, %@", w, h, ci_rule[s.rule]];
+		[t pass:@"vs %s, %ux%u, %@", against, w, h, ci_rule[s.rule]];
 	} else {
-		[t fail:@"%ux%u%@, %@", w, h, unwritten_got != 0 ? [NSString stringWithFormat:@", %ld values never written by "
-		    "the Metal context", unwritten_got] : @"", ci_rule[s.rule]];
+		[t fail:@"vs %s, %ux%u%@, %@", against, w, h, unwritten_got != 0 ? [NSString stringWithFormat:@", %ld values never "
+		    "written by the Metal context", unwritten_got] : @"", ci_rule[s.rule]];
 		png_failure(t, w, h, got, want);
 	}
 	free(got);
 	free(want);
+	free(gl);
 }
 
 #pragma mark pix.fmt: the pixel formats, against the arithmetic done here
@@ -1506,14 +1945,18 @@ chan_range(const struct pix_format *f, int c)
 }
 
 /* filtering's allowance (linear sampling, generated mipmaps): 1 LSB, or what filtering at half precision loses (2^-10
-   of the value) where that is more -- which it is for the 16- and 32-bit channels */
+   of the texels' values) where that is more -- which it is for the 16- and 32-bit channels. scale: the largest
+   magnitude among the texels filtered into the value. (Build 31: build 30 took 2^-10 of the RESULT, which the texels
+   can cancel to near zero while each product was rounded at their size: rgba16float.linear's sample 9, the mean of
+   four texels between -4 and 4, came to -0.0275 and was 0.00032 off, 11.9 of the result's LSBs, under 2^-10 of the
+   texels.) */
 static double
-filter_tol(const struct pix_format *f, int c, double r, const double rv[4])
+filter_tol(const struct pix_format *f, int c, double r, double scale, const double rv[4])
 {
 	if (f->kind == K_SRGB && c < 3) {
 		return 1;
 	}
-	return fmax(1, (fabs(r) * ldexp(1.0, -10) + ldexp(1.0, -12)) / chan_lsb(f, c, r, rv));
+	return fmax(1, (fmax(fabs(r), scale) * ldexp(1.0, -10) + ldexp(1.0, -12)) / chan_lsb(f, c, r, rv));
 }
 
 static void
@@ -1619,10 +2062,11 @@ fmt_verdict(PixCase *t, const struct pix_format *f, unsigned w, unsigned h, cons
 	}
 }
 
-/* stored texels read back (got) against reference values (want, 4 a texel): present channels only */
+/* stored texels read back (got) against reference values (want, 4 a texel): present channels only. scale (4 a texel,
+   filtered values; NULL: none): the largest magnitude filtered into each value, filter_tol's */
 static void
-cmp_stored(const struct pix_format *f, unsigned n, const uint8_t *got, const double *want, double tol, BOOL filter,
-    struct pix_m *m, NSString **first, double *actual)
+cmp_stored(const struct pix_format *f, unsigned n, const uint8_t *got, const double *want, double tol,
+    const double *scale, struct pix_m *m, NSString **first, double *actual)
 {
 	for (unsigned i = 0; i < n; i++) {
 		long bad = m->bad;
@@ -1631,8 +2075,8 @@ cmp_stored(const struct pix_format *f, unsigned n, const uint8_t *got, const dou
 		texel_decode(f, got + (size_t)i * f->bytes, a);
 		for (int c = 0; c < 4; c++) {
 			if (chan_present(f, c)) {
-				m_add(m, f, c, a[c], want[i * 4 + c], want + i * 4, filter ? filter_tol(f, c, want[i * 4 + c],
-				    want + i * 4) : tol);
+				m_add(m, f, c, a[c], want[i * 4 + c], want + i * 4, scale != NULL ? filter_tol(f, c, want[i * 4 + c],
+				    scale[i * 4 + c], want + i * 4) : tol);
 			}
 		}
 		if (m->bad != bad && *first == nil) {
@@ -1643,15 +2087,15 @@ cmp_stored(const struct pix_format *f, unsigned n, const uint8_t *got, const dou
 
 /* values a shader returned (got, 4 a sample) against reference values: every channel, an absent one's default too */
 static void
-cmp_sampled(const struct pix_format *f, unsigned n, const double *got, const double *want, double tol, BOOL filter,
-    struct pix_m *m, NSString **first)
+cmp_sampled(const struct pix_format *f, unsigned n, const double *got, const double *want, double tol,
+    const double *scale, struct pix_m *m, NSString **first)
 {
 	for (unsigned i = 0; i < n; i++) {
 		long bad = m->bad;
 
 		for (int c = 0; c < 4; c++) {
-			m_add(m, f, c, got[i * 4 + c], want[i * 4 + c], want + i * 4, filter ? filter_tol(f, c, want[i * 4 + c],
-			    want + i * 4) : tol);
+			m_add(m, f, c, got[i * 4 + c], want[i * 4 + c], want + i * 4, scale != NULL ? filter_tol(f, c,
+			    want[i * 4 + c], scale[i * 4 + c], want + i * 4) : tol);
 		}
 		if (m->bad != bad && *first == nil) {
 			*first = [NSString stringWithFormat:@"sample %u: %@, want %@", i, vec_text(got + i * 4),
@@ -1808,7 +2252,7 @@ fmt_render(PixCase *t, const struct pix_format *f, int op)
 	for (unsigned i = 0; i < W * H; i++) {
 		memcpy(want + i * 4, value, sizeof(value));
 	}
-	cmp_stored(f, W * H, back, want, tol, NO, &m, &first, got);
+	cmp_stored(f, W * H, back, want, tol, NULL, &m, &first, got);
 	fmt_verdict(t, f, W, H, &m, first, got, want, op == OP_CLEAR ? @"cleared" : op == OP_DRAW ? @"drawn" :
 	    @"blended (source alpha, one minus source alpha)");
 }
@@ -1906,7 +2350,7 @@ fmt_nearest(PixCase *t, const struct pix_format *f)
 	}
 	memcpy(want + n * 4, values, sizeof(values));
 	n += N;
-	cmp_sampled(f, n, got, want, fmt_integer(f) ? 0.5 : 1, NO, &m, &first);
+	cmp_sampled(f, n, got, want, fmt_integer(f) ? 0.5 : 1, NULL, &m, &first);
 	fmt_verdict(t, f, S, S, &m, first, got + (n - N) * 4, want + (n - N) * 4, fmt_integer(f) ? @"read() at each texel" :
 	    @"sample() at each texel's centre and read() at each texel");
 }
@@ -1923,7 +2367,7 @@ fmt_linear(PixCase *t, const struct pix_format *f)
 		{ 3, 3, 0.5, 0.5 }, { 3, 0, 0.25, 0.5 }, { 0, 3, 0.5, 0.25 }, { 2, 3, 0.75, 0 },
 	};
 	uint8_t bytes[N * 16];
-	double values[N * 4], want[N * 4], got[N * 4];
+	double values[N * 4], want[N * 4], got[N * 4], scale[N * 4];
 	float uv[N * 2], out[N * 4];
 	struct pix_m m = { 0 };
 	NSString *first = nil, *problem = nil;
@@ -1954,6 +2398,16 @@ fmt_linear(PixCase *t, const struct pix_format *f)
 
 			want[i * 4 + c] = (1 - fy) * ((1 - fx) * values[(ya * S + xa) * 4 + c] + fx * values[(ya * S + xb) * 4 + c]) +
 			    fy * ((1 - fx) * values[(yb * S + xa) * 4 + c] + fx * values[(yb * S + xb) * 4 + c]);
+			/* (the texels with a weight in it: their size is what half-precision filtering rounds at) */
+			scale[i * 4 + c] = 0;
+			for (int k = 0; k < 4; k++) {
+				int tx_ = k & 1 ? xb : xa, ty_ = k & 2 ? yb : ya;
+				double w = (k & 1 ? fx : 1 - fx) * (k & 2 ? fy : 1 - fy);
+
+				if (w > 0) {
+					scale[i * 4 + c] = fmax(scale[i * 4 + c], fabs(values[(ty_ * S + tx_) * 4 + c]));
+				}
+			}
 		}
 	}
 	if (!fmt_fetch(g_pk_sample, tex, sampler_of(MTLSamplerMinMagFilterLinear), uv, sizeof(uv), N, out, &problem)) {
@@ -1963,7 +2417,7 @@ fmt_linear(PixCase *t, const struct pix_format *f)
 	for (unsigned i = 0; i < N * 4; i++) {
 		got[i] = out[i];
 	}
-	cmp_sampled(f, N, got, want, 1, YES, &m, &first);
+	cmp_sampled(f, N, got, want, 1, scale, &m, &first);
 	fmt_verdict(t, f, S, S, &m, first, got, want, @"linear sample() between texel centres");
 }
 
@@ -1973,7 +2427,7 @@ fmt_mip(PixCase *t, const struct pix_format *f)
 {
 	enum { W = 8, H = 8, W1 = 4, H1 = 4 };
 	uint8_t bytes[W * H * 16], back[W1 * H1 * 16];
-	double values[W * H * 4], want[W1 * H1 * 4], got[W1 * H1 * 4];
+	double values[W * H * 4], want[W1 * H1 * 4], got[W1 * H1 * 4], scale[W1 * H1 * 4];
 	struct pix_m m = { 0 };
 	NSString *first = nil, *problem = nil;
 	id<MTLTexture> tex;
@@ -2005,10 +2459,13 @@ fmt_mip(PixCase *t, const struct pix_format *f)
 			for (int c = 0; c < 4; c++) {
 				want[(y * W1 + x) * 4 + c] = (values[((2 * y) * W + 2 * x) * 4 + c] + values[((2 * y) * W + 2 * x + 1) * 4 + c] +
 				    values[((2 * y + 1) * W + 2 * x) * 4 + c] + values[((2 * y + 1) * W + 2 * x + 1) * 4 + c]) / 4;
+				scale[(y * W1 + x) * 4 + c] = fmax(fmax(fabs(values[((2 * y) * W + 2 * x) * 4 + c]),
+				    fabs(values[((2 * y) * W + 2 * x + 1) * 4 + c])), fmax(fabs(values[((2 * y + 1) * W + 2 * x) * 4 + c]),
+				    fabs(values[((2 * y + 1) * W + 2 * x + 1) * 4 + c])));
 			}
 		}
 	}
-	cmp_stored(f, W1 * H1, back, want, 1, YES, &m, &first, got);
+	cmp_stored(f, W1 * H1, back, want, 1, scale, &m, &first, got);
 	fmt_verdict(t, f, W1, H1, &m, first, got, want, @"level 1 the 2 x 2 means of level 0");
 }
 
@@ -2190,7 +2647,7 @@ case_compressed(PixCase *t, int which, int op)
 	for (unsigned i = 0; i < 64 * 4; i++) {
 		got[i] = out[i];
 	}
-	cmp_sampled(rgba8, 64, got, want, 1, NO, &m, &first);
+	cmp_sampled(rgba8, 64, got, want, 1, NULL, &m, &first);
 	fmt_verdict(t, rgba8, 8, 8, &m, first, got, want, which == 0 ? @"four ETC2 blocks decoded" :
 	    @"four ASTC void-extent blocks decoded");
 }
@@ -3156,12 +3613,17 @@ draw_blend(PixCase *t, int which)
 		return;
 	}
 	[target getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+	/* (build 31) the source and the stored destination in full BEFORE the blend: build 30 filled them in the loop
+	   below, so the red, green and blue reference read s[3] and d[3] before they were set -- an alpha factor of 0, and
+	   "alpha", "premultiplied", "separate", "writemask" and "revsubtract" wanted (close to) the bare destination */
+	for (int c = 0; c < 4; c++) {
+		s[c] = src[c];
+		d[c] = llround(dst[c] * 255) / 255.0;    /* (the cleared colour as stored) */
+	}
 	for (int c = 0; c < 4; c++) {
 		static const MTLColorWriteMask bit[4] = { MTLColorWriteMaskRed, MTLColorWriteMaskGreen, MTLColorWriteMaskBlue,
 			                                  MTLColorWriteMaskAlpha };
 
-		s[c] = src[c];
-		d[c] = llround(dst[c] * 255) / 255.0;    /* (the cleared colour as stored) */
 		value[c] = c < 3 ? blend_value(b->rgb_op, b->rgb_src, b->rgb_dst, c, s, d, k) :
 		    blend_value(b->alpha_op, b->alpha_src, b->alpha_dst, c, s, d, k);
 		value[c] = (b->mask & bit[c]) ? round(clamp01(value[c]) * 255) / 255 : d[c];
@@ -3211,6 +3673,7 @@ cases_build(void)
 	case_add(SUITE_SETUP, case_device, 0, 0, "pix.device");
 	case_add(SUITE_SETUP, case_library, 0, 0, "pix.library");
 	case_add(SUITE_SETUP, case_ci_context, 0, 0, "pix.ci.context");
+	case_add(SUITE_SETUP, case_ci_gl, 0, 0, "pix.ci.gl");
 	for (NSUInteger i = 0; i < specs.count; i++) {
 		case_add(SUITE_CI, case_ci, (int)i, 0, "pix.ci.%s", specs[i].key.UTF8String);
 	}
@@ -3371,9 +3834,10 @@ watchdog_start(void)
 	what.numberOfLines = 0;
 	what.font = [UIFont systemFontOfSize:12];
 	what.textColor = UIColor.secondaryLabelColor;
-	what.text = @"What Metal draws, and Core Image draws through Metal, against references computed here: Core Image's "
-	    "software renderer, arithmetic per pixel format, vImage, a rasteriser. Each case: PSNR, the largest error, NaNs. "
-	    "A failure leaves <case>-actual/-reference/-diff.png in Documents.";
+	what.text = @"What Metal draws, and Core Image draws through Metal, against references: Core Image's software "
+	    "renderer, or a filter's arithmetic done here, or Core Image on OpenGL ES (\"vs GL\"); arithmetic per pixel "
+	    "format, vImage, a rasteriser. Each case: PSNR, the largest error, NaNs. A failure leaves "
+	    "<case>-actual/-reference/-diff.png in Documents.";
 	self.tableView.tableHeaderView = what;
 }
 
