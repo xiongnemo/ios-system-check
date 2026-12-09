@@ -7,6 +7,15 @@ on:
 permissions:
   contents: write
 jobs:
+  # the Metal sources the app compiles on the phone (newLibraryWithSource:) through Xcode's Metal compiler first: one
+  # that does not compile would only show on the phone (and the Pixels tab's one source takes the whole tab with it)
+  msl:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # (Xcode 26 and later download the Metal compiler separately)
+      - run: xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
+      - run: python3 -I mslcheck.py
   ipa:
     runs-on: macos-latest
     steps:
