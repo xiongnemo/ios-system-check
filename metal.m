@@ -9414,7 +9414,7 @@ simd_dispatch(id<MTLComputePipelineState> k, id<MTLBuffer> out, NSUInteger n, NS
  * metal.simd2 (W10 P3.4): the SIMD-group functions the port's translator gained in W10 -- shuffle_and_fill down and
  * up (in segments of 4 and 8 lanes, and over the whole group), rotate down and up, the quad votes with one thread in
  * five out of them, simd_all / simd_any -- and, in a pipeline of its own, simd_ballot and simd_active_threads_mask:
- * 64-bit votes, which hold that pipeline to one 64-lane wave on the port (its threadExecutionWidth must say 64;
+ * 64-bit votes, which hold that pipeline to one 64-lane wave on the port (its threadExecutionWidth must say 64 -- or 32 with metal_simd32=1;
  * Apple's GPUs say 32). Every thread writes its lane and the width it was given next to its answers, and the answers
  * are checked for that width. (The kernels are the port translator's own phone tests for these functions.)
  */
