@@ -14,7 +14,13 @@
 //               linear sampling, generateMipmaps' level 1, blits -- against the arithmetic done here, to 1 LSB.
 //   pix.mps.*   the MPS image kernels the port's driver stands in for, against vImage (Accelerate) or the arithmetic
 //               done here.
-//   pix.draw.*  triangles, 4x MSAA resolved, depth, stencil and the blend modes, against a rasteriser here.
+//   pix.draw.*  triangles, 4x MSAA resolved, depth, stencil and the blend modes, against a rasteriser here; and
+//               (build 32) constant buffers bound at offsets 0/16/48/80/256/52, read in both stages with a constant
+//               index and with one the pixel decides, and rewritten between command buffers -- exact.
+//   pix.nocopy.* (build 32) buffers over the application's own page-aligned memory (newBufferWithBytesNoCopy): GPU
+//               reads and writes, a texture over such a buffer, didModifyRange, an argument buffer's member, the
+//               deallocator's timing, memory not page-aligned refused -- exact. SKIP when the device gives no such
+//               buffer ("NoCopy not served (nil)": the port's driver serves them with the boot-arg metal_nocopy=1).
 // Run (or systemcheck://pixels/run) runs every case in order, on a thread of its own. Documents/pixelcheck.log has a
 // line before each case starts and one when it ends, as the Metal tab's metalcheck.log: a case that takes the
 // application down is marked at the next launch and skipped until Run again; one that has not ended after 90 s takes
@@ -33,6 +39,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #import "check.h"
@@ -328,7 +335,7 @@ measure_text(PixCase *t)
 
 #pragma mark the cases
 
-enum { SUITE_SETUP, SUITE_CI, SUITE_FMT, SUITE_MPS, SUITE_DRAW, SUITE_COUNT };
+enum { SUITE_SETUP, SUITE_CI, SUITE_FMT, SUITE_MPS, SUITE_DRAW, SUITE_NOCOPY, SUITE_COUNT };
 
 static NSString *const suite_titles[SUITE_COUNT] = {
 	[SUITE_SETUP] = @"The device, Core Image's contexts, the shaders",
@@ -336,6 +343,7 @@ static NSString *const suite_titles[SUITE_COUNT] = {
 	[SUITE_FMT] = @"pix.fmt: pixel formats against arithmetic done here",
 	[SUITE_MPS] = @"pix.mps: MPS image kernels against vImage",
 	[SUITE_DRAW] = @"pix.draw: draws against a rasteriser here",
+	[SUITE_NOCOPY] = @"pix.nocopy: buffers over the application's own memory (newBufferWithBytesNoCopy), exact",
 };
 
 /* the case list, made once (its names are what the log and the crash handler refer to; never moved after) */
@@ -539,6 +547,41 @@ static NSString *const kPixSource = @
 "kernel void pk_read_i(texture2d<int, access::read> t [[texture(0)]], constant uint2 *at [[buffer(0)]],\n"
 "    device int4 *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 "    out[i] = t.read(at[i]);\n"
+"}\n"
+/* (build 32, W10 P2b) constant buffers at offsets 0/16/48/80/256/52: a constant index (pushed into the constant file), an
+   index the pixel decides (read through the buffer's descriptor), and the vertex stage */
+"fragment float4 pf_ubo_const(constant float4 *u [[buffer(0)]]) { return u[1]; }\n"
+"fragment float4 pf_ubo_dyn(POut in [[stage_in]], constant float4 *u [[buffer(0)]], constant uint &k [[buffer(1)]]) {\n"
+"    return u[k + (uint(in.pos.x) & 1u)];\n"
+"}\n"
+"struct UOut { float4 pos [[position]]; float4 color [[flat]]; };\n"
+"vertex UOut pv_ubo(uint vid [[vertex_id]], constant float4 *u [[buffer(0)]]) {\n"
+"    UOut o;\n"
+"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+"    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+"    o.color = u[1];\n"
+"    return o;\n"
+"}\n"
+"fragment float4 pf_ubo_flat(UOut in [[stage_in]]) { return in.color; }\n"
+/* (build 32, W10 P4.6) buffers over the application's own memory: read and written, a copy of words, a texture written,
+   and a buffer reached only through an argument buffer */
+"kernel void pk_nc_rw(device uint *a [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+"    uint v = a[i];\n"
+"    o[i] = v ^ 0x5a5a5a5au;\n"
+"    a[i] = v * 3u + i;\n"
+"}\n"
+"kernel void pk_nc_copy(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]],\n"
+"    uint i [[thread_position_in_grid]]) {\n"
+"    o[i] = a[i];\n"
+"}\n"
+"kernel void pk_nc_texwrite(texture2d<uint, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+"    t.write(uint4(p.x, p.y, p.x ^ p.y, 0xa5u), p);\n"
+"}\n"
+"struct NcArgs { device uint *data [[id(0)]]; };\n"
+"kernel void pk_nc_arg(constant NcArgs &a [[buffer(0)]], device uint *o [[buffer(1)]], constant uint &n [[buffer(2)]],\n"
+"    uint i [[thread_position_in_grid]]) {\n"
+"    o[i] = a.data[i] + 7u;\n"
+"    a.data[n + i] = i * 5u + 3u;\n"
 "}\n";
 
 static id<MTLRenderPipelineState>
@@ -611,7 +654,8 @@ case_library(PixCase *t, int arg, int op)
 		return;
 	}
 	for (NSString *name in @[ @"pv_full", @"pf_solid_f", @"pf_solid_u", @"pf_solid_i", @"pv_draw", @"pf_color",
-	    @"pk_sample", @"pk_read_f", @"pk_read_u", @"pk_read_i" ]) {
+	    @"pk_sample", @"pk_read_f", @"pk_read_u", @"pk_read_i", @"pf_ubo_const", @"pf_ubo_dyn", @"pv_ubo", @"pf_ubo_flat",
+	    @"pk_nc_rw", @"pk_nc_copy", @"pk_nc_texwrite", @"pk_nc_arg" ]) {
 		if ([g_lib newFunctionWithName:name] == nil) {
 			[missing addObject:name];
 		}
@@ -3636,7 +3680,138 @@ draw_blend(PixCase *t, int which)
 	    "(0.25 0.4 0.75 0.6), to 1/255", b->name]);
 }
 
-enum { DRAW_TRIANGLES, DRAW_MSAA, DRAW_DEPTH, DRAW_STENCIL, DRAW_BLEND };
+/*
+ * pix.draw.ubo_offsets (build 32, W10 P2b): a constant buffer bound at offsets that are not multiples of 64 -- 0, 16,
+ * 48, 80, 256 and 52 (a multiple of 4 only) -- one draw per offset into its own 2-pixel column, the first bound, the
+ * rest moved with an offset-only rebind, then 48 again (a repeat). Four ways: a constant index in the fragment stage
+ * (the driver pushes the range into the constant file), an index the pixel decides (read through the buffer's
+ * descriptor), the vertex stage, and offset 48 drawn in two command buffers with the CPU rewriting those bytes between
+ * them (the second must show the new bytes). The reference is the buffer's own float4 at offset + 16 * index; every
+ * float in the buffer is k/255 (k in 8..247), so the RGBA8 target holds exactly k: compared exactly. Neighbouring
+ * vec4s differ by 28/255, 64-byte blocks by 112/255, so a read of the wrong one is far off.
+ */
+enum { UBO_CONST, UBO_DYN, UBO_VERTEX, UBO_REWRITE };
+static const NSUInteger g_ubo_offsets[] = { 0, 16, 48, 80, 256, 52 };
+enum { UBO_N = sizeof(g_ubo_offsets) / sizeof(g_ubo_offsets[0]), UBO_COLS = UBO_N + 1, UW = UBO_COLS * 2, UH = 2 };
+
+/* float j of the buffer as k/255, k in 8..247: neighbouring vec4s 28 apart, 64-byte blocks 112 apart (mod 240) */
+static float
+ubo_value(NSUInteger j, unsigned salt)
+{
+	return (float)(8 + (j * 7 + salt) % 240) / 255.0f;
+}
+
+static void
+ubo_fill(id<MTLBuffer> b, NSUInteger from, NSUInteger count, unsigned salt)
+{
+	float *f = (float *)b.contents;
+
+	for (NSUInteger j = from; j < from + count; j++) {
+		f[j] = ubo_value(j, salt);
+	}
+}
+
+/* the reference: the float4 at `byte` of the buffer, as an RGBA8 target stores it */
+static void
+ubo_want(id<MTLBuffer> b, NSUInteger byte, double *want)
+{
+	const float *f = (const float *)((const char *)b.contents + byte);
+
+	for (int c = 0; c < 4; c++) {
+		want[c] = round(clamp01(f[c]) * 255) / 255;
+	}
+}
+
+static void
+draw_ubo(PixCase *t, int which)
+{
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	id<MTLTexture> target = draw_target(UW, UH, pass, MTLClearColorMake(0, 0, 0, 0));
+	id<MTLBuffer> u = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	NSString *problem = nil;
+	id<MTLRenderPipelineState> pipe = which == UBO_VERTEX ? render_pipeline(@"pv_ubo", @"pf_ubo_flat",
+	    MTLPixelFormatRGBA8Unorm, NULL, &problem) : render_pipeline(@"pv_full", which == UBO_DYN ? @"pf_ubo_dyn" :
+	    @"pf_ubo_const", MTLPixelFormatRGBA8Unorm, NULL, &problem);
+	uint8_t px[UW * UH * 4];
+	double want[UW * UH * 4];
+	BOOL skip[UW * UH];
+	const uint32_t k = 1;      /* (UBO_DYN: u[1] on even pixels, u[2] on odd ones) */
+
+	if (pipe == nil || target == nil || u == nil) {
+		[t fail:@"%@", pipe == nil ? problem : target == nil ? @"no RGBA8 target" : @"no 4 KB buffer"];
+		return;
+	}
+	ubo_fill(u, 0, 1024, 0);
+	for (unsigned i = 0; i < UW * UH; i++) {
+		skip[i] = YES;
+	}
+	if (which == UBO_REWRITE) {
+		/* A: offset 48 into column 0; the CPU rewrites u[1] there (bytes 64..79); B: offset 48 into column 1, loaded */
+		for (int turn = 0; turn < 2; turn++) {
+			id<MTLCommandBuffer> buffer = [g_queue commandBuffer];
+
+			pass.colorAttachments[0].loadAction = turn == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+			id<MTLRenderCommandEncoder> e = [buffer renderCommandEncoderWithDescriptor:pass];
+
+			[e setRenderPipelineState:pipe];
+			[e setViewport:(MTLViewport){ turn * 2.0, 0, 2, UH, 0, 1 }];
+			[e setFragmentBuffer:u offset:48 atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[e endEncoding];
+			if (!finish(buffer, &problem)) {
+				[t fail:@"%@", problem];
+				return;
+			}
+			for (unsigned y = 0; y < UH; y++) {
+				for (unsigned x = turn * 2; x < turn * 2 + 2; x++) {
+					ubo_want(u, 48 + 16, want + (y * UW + x) * 4);
+					skip[y * UW + x] = NO;
+				}
+			}
+			ubo_fill(u, (48 + 16) / 4, 8, 101);      /* (after A's reference: B's is the new bytes) */
+		}
+	} else {
+		id<MTLCommandBuffer> buffer = [g_queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [buffer renderCommandEncoderWithDescriptor:pass];
+
+		[e setRenderPipelineState:pipe];
+		if (which == UBO_DYN) {
+			[e setFragmentBytes:&k length:sizeof(k) atIndex:1];
+		}
+		/* one column per offset (the first bound, the rest moved: offset-only rebinds), then 48 again (a repeat) */
+		for (unsigned col = 0; col < UBO_COLS; col++) {
+			NSUInteger off = col < UBO_N ? g_ubo_offsets[col] : 48;
+
+			[e setViewport:(MTLViewport){ col * 2.0, 0, 2, UH, 0, 1 }];
+			if (which == UBO_VERTEX) {
+				col == 0 ? [e setVertexBuffer:u offset:off atIndex:0] : [e setVertexBufferOffset:off atIndex:0];
+			} else {
+				col == 0 ? [e setFragmentBuffer:u offset:off atIndex:0] : [e setFragmentBufferOffset:off atIndex:0];
+			}
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			for (unsigned y = 0; y < UH; y++) {
+				for (unsigned x = col * 2; x < col * 2 + 2; x++) {
+					NSUInteger index = which == UBO_DYN ? k + (x & 1) : 1;
+
+					ubo_want(u, off + 16 * index, want + (y * UW + x) * 4);
+					skip[y * UW + x] = NO;
+				}
+			}
+		}
+		[e endEncoding];
+		if (!finish(buffer, &problem)) {
+			[t fail:@"%@", problem];
+			return;
+		}
+	}
+	[target getBytes:px bytesPerRow:UW * 4 fromRegion:MTLRegionMake2D(0, 0, UW, UH) mipmapLevel:0];
+	draw_verdict(t, UW, UH, px, want, skip, 0, which == UBO_REWRITE ? @"u[1] at offset 48 in two command buffers, the "
+	    "CPU rewriting its bytes between them, exactly" : [NSString stringWithFormat:@"%s at offsets 0/16/48/80/256/52 "
+	    "and 48 again (2-pixel columns), exactly", which == UBO_CONST ? "u[1], fragment" : which == UBO_DYN ?
+	    "u[1 + (x & 1)], fragment" : "u[1], vertex"]);
+}
+
+enum { DRAW_TRIANGLES, DRAW_MSAA, DRAW_DEPTH, DRAW_STENCIL, DRAW_BLEND, DRAW_UBO };
 
 static void
 case_draw(PixCase *t, int which, int op)
@@ -3659,6 +3834,577 @@ case_draw(PixCase *t, int which, int op)
 		break;
 	case DRAW_BLEND:
 		draw_blend(t, op);
+		break;
+	case DRAW_UBO:
+		draw_ubo(t, op);
+		break;
+	}
+}
+
+#pragma mark pix.nocopy: buffers over the application's own memory (build 32, W10 P4.6)
+
+/*
+ * newBufferWithBytesNoCopy over page-aligned memory of the application's own (mmap), every answer exact: the GPU
+ * reads the memory and writes it, the CPU sees the writes after completion, and the GPU sees what the CPU wrote between
+ * two command buffers, read at an offset across a page boundary (.rw); a texture over such a buffer written and read
+ * in one command buffer, through the texture and through the buffer (.texture); a managed one's didModifyRange
+ * (.managed: macOS's storage mode, which iOS's SDK does not name -- a SKIP when refused); a buffer a kernel reaches only
+ * through an argument buffer, made resident with useResource (.argbuffer); the deallocator called once, after the last
+ * release, with the GPU's writes in the memory by then (.deallocator); memory 64 bytes past a page boundary refused
+ * (.misaligned: nil is the PASS). The port's driver serves NoCopy only with the boot-arg metal_nocopy=1 (otherwise nil,
+ * and a line in its log): every case is then a SKIP, "NoCopy not served (nil)".
+ */
+enum { NC_RW, NC_TEXTURE, NC_MANAGED, NC_ARGBUFFER, NC_DEALLOCATOR, NC_MISALIGNED };
+
+/* MTLResourceStorageModeManaged: macOS's, marked unavailable in iOS's SDK */
+#define NC_MANAGED_OPTION ((MTLResourceOptions)(1u << MTLResourceStorageModeShift))
+
+static NSUInteger nc_page(void) { return (NSUInteger)getpagesize(); }
+
+/* word i of the pattern `salt` fills memory with */
+static uint32_t nc_word(NSUInteger i, uint32_t salt) { return (uint32_t)i * 0x01000193u + 0x9e3779b9u * (salt + 1); }
+
+/* `bytes` (a multiple of the page) of fresh page-aligned memory holding the pattern `salt`; NULL when there is none */
+static uint32_t *
+nc_memory(NSUInteger bytes, uint32_t salt)
+{
+	uint32_t *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+
+	if (p == MAP_FAILED) {
+		return NULL;
+	}
+	for (NSUInteger i = 0; i < bytes / 4; i++) {
+		p[i] = nc_word(i, salt);
+	}
+	return p;
+}
+
+/* a NoCopy buffer over p, its deallocator unmapping it -- or nil, p unmapped here */
+static id<MTLBuffer>
+nc_buffer(uint32_t *p, NSUInteger bytes, MTLResourceOptions options)
+{
+	id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p length:bytes options:options deallocator:^(void *at,
+	    NSUInteger length) {
+		munmap(at, length);
+	}];
+
+	if (b == nil) {
+		munmap(p, bytes);
+	}
+	return b;
+}
+
+/* does the device give a NoCopy buffer over a page of its own (the question every case asks first) */
+static BOOL
+nc_served(void)
+{
+	NSUInteger page = nc_page();
+	uint32_t *p = nc_memory(page, 9);
+	BOOL served;
+
+	if (p == NULL) {
+		return NO;
+	}
+	@autoreleasepool {
+		served = nc_buffer(p, page, MTLResourceStorageModeShared) != nil;
+	}
+	return served;
+}
+
+static id<MTLComputePipelineState>
+nc_pipeline(NSString *name, NSString **problem)
+{
+	NSError *error = nil;
+	id<MTLComputePipelineState> k = [g_dev newComputePipelineStateWithFunction:[g_lib newFunctionWithName:name]
+	    error:&error];
+
+	if (k == nil) {
+		*problem = [NSString stringWithFormat:@"the compute pipeline %@ was refused: %@", name,
+		    error.localizedDescription ?: @"nil, no error"];
+	}
+	return k;
+}
+
+/* n threads of k (groups of 64) over buffer 0 (a, from offset) and buffer 1 (o), in its own encoder of buffer */
+static void
+nc_dispatch(id<MTLCommandBuffer> buffer, id<MTLComputePipelineState> k, id<MTLBuffer> a, NSUInteger offset,
+    id<MTLBuffer> o, NSUInteger n)
+{
+	id<MTLComputeCommandEncoder> e = [buffer computeCommandEncoder];
+
+	[e setComputePipelineState:k];
+	[e setBuffer:a offset:offset atIndex:0];
+	[e setBuffer:o offset:0 atIndex:1];
+	[e dispatchThreadgroups:MTLSizeMake(n / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[e endEncoding];
+}
+
+/* n words against what they should be: nil when all are right, else how many are not and the first */
+static NSString *
+nc_compare(NSString *what, const uint32_t *got, const uint32_t *want, NSUInteger n)
+{
+	NSUInteger bad = 0, at = 0;
+
+	for (NSUInteger i = 0; i < n; i++) {
+		if (got[i] != want[i] && bad++ == 0) {
+			at = i;
+		}
+	}
+	return bad == 0 ? nil : [NSString stringWithFormat:@"%@: %lu of %lu words wrong, the first word %lu %#x, not %#x",
+	    what, (unsigned long)bad, (unsigned long)n, (unsigned long)at, got[at], want[at]];
+}
+
+/* the verdict of a case: PASS with what, or FAIL with every finding */
+static void
+nc_verdict(PixCase *t, NSMutableArray<NSString *> *wrong, NSString *what)
+{
+	if (wrong.count != 0) {
+		[t fail:@"%@", [wrong componentsJoinedByString:@"; "]];
+	} else {
+		[t pass:@"%@", what];
+	}
+}
+
+/* the GPU reads and writes the memory (the CPU sees the writes); the CPU writes, the GPU reads at an offset */
+static void
+nc_rw(PixCase *t)
+{
+	NSUInteger page = nc_page(), bytes = 4 * page, n = bytes / 4, off = page - 256, m = 1024;
+	uint32_t *p = nc_memory(bytes, 0), *want = malloc(bytes);
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	NSString *problem = nil, *found;
+	id<MTLComputePipelineState> rw = nc_pipeline(@"pk_nc_rw", &problem);
+	id<MTLComputePipelineState> copy = rw == nil ? nil : nc_pipeline(@"pk_nc_copy", &problem);
+	id<MTLBuffer> b = p == NULL ? nil : nc_buffer(p, bytes, MTLResourceStorageModeShared);
+	id<MTLBuffer> o = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> buffer;
+
+	if (b == nil || rw == nil || copy == nil) {
+		[t fail:@"%@", p == NULL ? @"no memory (mmap)" : b == nil ? [NSString stringWithFormat:@"NoCopy gave nil for "
+		    "%lu bytes (it gave a page)", (unsigned long)bytes] : problem];
+		free(want);
+		return;
+	}
+	[t note:@"%lu bytes from a page boundary (pages of %lu): contents %s the memory given, length %lu",
+	    (unsigned long)bytes, (unsigned long)page, b.contents == p ? "is" : "is NOT", (unsigned long)b.length];
+	if (b.contents != p) {
+		[wrong addObject:@"contents is not the memory given"];
+	}
+	/* 1: the GPU reads every word (into o) and writes it back changed */
+	memset(o.contents, 0xff, bytes);
+	buffer = [g_queue commandBuffer];
+	nc_dispatch(buffer, rw, b, 0, o, n);
+	if (!finish(buffer, &problem)) {
+		[t fail:@"%@", problem];
+		free(want);
+		return;
+	}
+	for (NSUInteger i = 0; i < n; i++) {
+		want[i] = nc_word(i, 0) ^ 0x5a5a5a5au;
+	}
+	if ((found = nc_compare(@"what the GPU read", o.contents, want, n)) != nil) {
+		[wrong addObject:found];
+	}
+	for (NSUInteger i = 0; i < n; i++) {
+		want[i] = nc_word(i, 0) * 3u + (uint32_t)i;
+	}
+	if ((found = nc_compare(@"what the GPU wrote, as the CPU sees it", p, want, n)) != nil) {
+		[wrong addObject:found];
+	}
+	/* 2: the CPU rewrites words across the first page boundary; the GPU copies 4 KB bound at page - 256 */
+	for (NSUInteger i = off / 4 + 32; i < off / 4 + 300; i++) {
+		p[i] = nc_word(i, 7);
+	}
+	memcpy(want, p + off / 4, m * 4);
+	memset(o.contents, 0xff, bytes);
+	buffer = [g_queue commandBuffer];
+	nc_dispatch(buffer, copy, b, off, o, m);
+	if (!finish(buffer, &problem)) {
+		[t fail:@"%@", problem];
+		free(want);
+		return;
+	}
+	if ((found = nc_compare([NSString stringWithFormat:@"what the GPU read at offset %lu after the CPU's writes",
+	    (unsigned long)off], o.contents, want, m)) != nil) {
+		[wrong addObject:found];
+	}
+	free(want);
+	nc_verdict(t, wrong, [NSString stringWithFormat:@"%lu bytes: read and written by the GPU, its writes seen by the CPU; "
+	    "the CPU's writes across a page boundary read by the GPU from offset %lu in the next command buffer",
+	    (unsigned long)bytes, (unsigned long)off]);
+}
+
+/* a texture over the buffer, written by one encoder and read by the next -- through the texture and the buffer */
+static void
+nc_texture(PixCase *t)
+{
+	enum { TW = 16, TH = 16, TN = TW * TH };
+	NSUInteger page = nc_page(), align = 256, bpr, bytes, n;
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	NSString *problem = nil, *found;
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Uint
+	    width:TW height:TH mipmapped:NO];
+	uint32_t at[TN * 2];
+
+	if ([g_dev respondsToSelector:@selector(minimumLinearTextureAlignmentForPixelFormat:)]) {
+		align = MAX((NSUInteger)1, [g_dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Uint]);
+	}
+	bpr = (TW * 4 + align - 1) / align * align;
+	bytes = (bpr * TH + page - 1) / page * page;
+	n = bytes / 4;
+
+	uint32_t *p = nc_memory(bytes, 1), *want = malloc(bytes), *texels = malloc(TN * 16);
+	id<MTLComputePipelineState> write = nc_pipeline(@"pk_nc_texwrite", &problem);
+	id<MTLComputePipelineState> copy = write == nil ? nil : nc_pipeline(@"pk_nc_copy", &problem);
+	id<MTLBuffer> b = p == NULL ? nil : nc_buffer(p, bytes, MTLResourceStorageModeShared);
+	id<MTLBuffer> read = [g_dev newBufferWithLength:TN * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> words = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+	id<MTLTexture> tex;
+
+	if (b == nil || write == nil || copy == nil || g_pk_read_u == nil) {
+		[t fail:@"%@", p == NULL ? @"no memory (mmap)" : b == nil ? [NSString stringWithFormat:@"NoCopy gave nil for "
+		    "%lu bytes (it gave a page)", (unsigned long)bytes] : problem ?: @"no pk_read_u (see pix.library)"];
+		free(want);
+		free(texels);
+		return;
+	}
+	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	d.storageMode = MTLStorageModeShared;
+	tex = [b newTextureWithDescriptor:d offset:0 bytesPerRow:bpr];
+	[t note:@"a 16x16 RGBA8Uint texture over %lu bytes, bytesPerRow %lu (the device's linear alignment %lu): %@",
+	    (unsigned long)bytes, (unsigned long)bpr, (unsigned long)align, tex != nil ? @"made" : @"nil"];
+	if (tex == nil) {
+		[t fail:@"the buffer gave no texture (RGBA8Uint 16x16, bytesPerRow %lu)", (unsigned long)bpr];
+		free(want);
+		free(texels);
+		return;
+	}
+	for (unsigned i = 0; i < TN; i++) {
+		at[i * 2] = i % TW;
+		at[i * 2 + 1] = i / TW;
+	}
+	memset(read.contents, 0xff, read.length);
+	memset(words.contents, 0xff, words.length);
+	id<MTLCommandBuffer> buffer = [g_queue commandBuffer];
+	id<MTLComputeCommandEncoder> e = [buffer computeCommandEncoder];
+
+	/* one encoder writes every texel; the next reads them through the texture, then every word through the buffer */
+	[e setComputePipelineState:write];
+	[e setTexture:tex atIndex:0];
+	[e dispatchThreadgroups:MTLSizeMake(TW / 8, TH / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[e endEncoding];
+	e = [buffer computeCommandEncoder];
+	[e setComputePipelineState:g_pk_read_u];
+	[e setTexture:tex atIndex:0];
+	[e setBytes:at length:sizeof(at) atIndex:0];
+	[e setBuffer:read offset:0 atIndex:1];
+	[e dispatchThreadgroups:MTLSizeMake(TN / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[e setComputePipelineState:copy];
+	[e setBuffer:b offset:0 atIndex:0];
+	[e setBuffer:words offset:0 atIndex:1];
+	[e dispatchThreadgroups:MTLSizeMake(n / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[e endEncoding];
+	if (!finish(buffer, &problem)) {
+		[t fail:@"%@", problem];
+		free(want);
+		free(texels);
+		return;
+	}
+	/* texel (x, y) = (x, y, x ^ y, 0xa5); the bytes between rows (bytesPerRow past 64) keep the pattern */
+	for (unsigned i = 0; i < TN; i++) {
+		unsigned x = i % TW, y = i / TW;
+
+		texels[i * 4] = x, texels[i * 4 + 1] = y, texels[i * 4 + 2] = x ^ y, texels[i * 4 + 3] = 0xa5;
+	}
+	for (NSUInteger i = 0; i < n; i++) {
+		NSUInteger x = i * 4 % bpr / 4, y = i * 4 / bpr;
+
+		want[i] = x < TW && y < TH ? (uint32_t)(x | y << 8 | (x ^ y) << 16 | 0xa5u << 24) : nc_word(i, 1);
+	}
+	if ((found = nc_compare(@"the texels read through the texture (4 words each)", read.contents, texels, TN * 4)) !=
+	    nil) {
+		[wrong addObject:found];
+	}
+	if ((found = nc_compare(@"the buffer's words read after the texture's writes", words.contents, want, n)) != nil) {
+		[wrong addObject:found];
+	}
+	if ((found = nc_compare(@"the memory as the CPU sees it", p, want, n)) != nil) {
+		[wrong addObject:found];
+	}
+	free(want);
+	free(texels);
+	nc_verdict(t, wrong, [NSString stringWithFormat:@"a texture over the buffer (bytesPerRow %lu) written, then read "
+	    "through itself and through the buffer in the same command buffer; the CPU sees the texels and the bytes "
+	    "between rows untouched", (unsigned long)bpr]);
+}
+
+/* a managed NoCopy buffer: the CPU's change made known with didModifyRange, then read by the GPU */
+static void
+nc_managed(PixCase *t)
+{
+	NSUInteger page = nc_page(), bytes = 4 * page, n = bytes / 4, from = page / 4 - 40, to = page / 4 + 600;
+	SEL modified = NSSelectorFromString(@"didModifyRange:");
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	NSString *problem = nil, *found;
+	id<MTLComputePipelineState> copy = nc_pipeline(@"pk_nc_copy", &problem);
+	uint32_t *p = nc_memory(bytes, 3), *want;
+	id<MTLBuffer> b = p == NULL ? nil : nc_buffer(p, bytes, NC_MANAGED_OPTION);
+	id<MTLBuffer> o = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> buffer;
+
+	if (p == NULL || copy == nil) {
+		[t fail:@"%@", p == NULL ? @"no memory (mmap)" : problem];
+		return;
+	}
+	if (b == nil) {
+		[t skip:@"a NoCopy buffer in managed storage (macOS's) refused: nil"];
+		return;
+	}
+	[t note:@"storage mode %lu, didModifyRange: %s", (unsigned long)b.storageMode, [b respondsToSelector:modified] ?
+	    "answered" : "not answered"];
+	if (![b respondsToSelector:modified]) {
+		[t skip:@"the managed buffer has no didModifyRange:"];
+		return;
+	}
+	want = malloc(bytes);
+	for (int round_no = 0; round_no < 2; round_no++) {
+		if (round_no == 1) {
+			/* (the change across the first page boundary, and only that range said to be modified) */
+			for (NSUInteger i = from; i < to; i++) {
+				p[i] = nc_word(i, 8);
+			}
+			((void (*)(id, SEL, NSRange))objc_msgSend)(b, modified, NSMakeRange(from * 4, (to - from) * 4));
+		}
+		memcpy(want, p, bytes);
+		memset(o.contents, 0xff, bytes);
+		buffer = [g_queue commandBuffer];
+		nc_dispatch(buffer, copy, b, 0, o, n);
+		if (!finish(buffer, &problem)) {
+			[t fail:@"%@", problem];
+			free(want);
+			return;
+		}
+		if ((found = nc_compare(round_no == 0 ? @"what the GPU read" : [NSString stringWithFormat:@"what the GPU read "
+		    "after didModifyRange of bytes %lu..%lu", (unsigned long)from * 4, (unsigned long)to * 4], o.contents, want,
+		    n)) != nil) {
+			[wrong addObject:found];
+		}
+	}
+	free(want);
+	nc_verdict(t, wrong, [NSString stringWithFormat:@"%lu bytes in managed storage read by the GPU, then again after "
+	    "the CPU changed bytes %lu..%lu and said so with didModifyRange", (unsigned long)bytes, (unsigned long)from * 4,
+	    (unsigned long)to * 4]);
+}
+
+/* a buffer reached only through an argument buffer, made resident with useResource: read and written there */
+static void
+nc_argbuffer(PixCase *t)
+{
+	enum { N = 1024 };
+	NSUInteger page = nc_page(), bytes = MAX(page, (NSUInteger)4 * N * 4), words = bytes / 4;
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	NSString *problem = nil, *found;
+	id<MTLFunction> f = [g_lib newFunctionWithName:@"pk_nc_arg"];
+	id<MTLComputePipelineState> k = nc_pipeline(@"pk_nc_arg", &problem);
+	id<MTLArgumentEncoder> args = [f newArgumentEncoderWithBufferIndex:0];
+	uint32_t *p = nc_memory(bytes, 4), *want, n = N;
+	id<MTLBuffer> b = p == NULL ? nil : nc_buffer(p, bytes, MTLResourceStorageModeShared);
+	id<MTLBuffer> o = [g_dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared], ab;
+
+	if (b == nil || k == nil || args == nil) {
+		[t fail:@"%@", p == NULL ? @"no memory (mmap)" : b == nil ? [NSString stringWithFormat:@"NoCopy gave nil for "
+		    "%lu bytes (it gave a page)", (unsigned long)bytes] : k == nil ? problem : @"pk_nc_arg's buffer 0 gave no "
+		    "argument encoder"];
+		return;
+	}
+	[t note:@"argument buffers tier %ld, the encoder's %lu bytes", [g_dev respondsToSelector:@selector(
+	    argumentBuffersSupport)] ? (long)g_dev.argumentBuffersSupport + 1 : 0L, (unsigned long)args.encodedLength];
+	ab = [g_dev newBufferWithLength:MAX(args.encodedLength, (NSUInteger)16) options:MTLResourceStorageModeShared];
+	[args setArgumentBuffer:ab offset:0];
+	[args setBuffer:b offset:0 atIndex:0];
+	memset(o.contents, 0xff, o.length);
+	id<MTLCommandBuffer> buffer = [g_queue commandBuffer];
+	id<MTLComputeCommandEncoder> e = [buffer computeCommandEncoder];
+
+	[e setComputePipelineState:k];
+	[e setBuffer:ab offset:0 atIndex:0];
+	[e setBuffer:o offset:0 atIndex:1];
+	[e setBytes:&n length:sizeof(n) atIndex:2];
+	[e useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+	[e dispatchThreadgroups:MTLSizeMake(N / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[e endEncoding];
+	if (!finish(buffer, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	want = malloc(bytes);
+	for (NSUInteger i = 0; i < N; i++) {
+		want[i] = nc_word(i, 4) + 7u;
+	}
+	if ((found = nc_compare(@"what the kernel read through the argument buffer", o.contents, want, N)) != nil) {
+		[wrong addObject:found];
+	}
+	/* words N..2N written by the kernel, the rest as they were */
+	for (NSUInteger i = 0; i < words; i++) {
+		want[i] = i >= N && i < 2 * N ? (uint32_t)(i - N) * 5u + 3u : nc_word(i, 4);
+	}
+	if ((found = nc_compare(@"the memory as the CPU sees it after the kernel's writes", p, want, words)) != nil) {
+		[wrong addObject:found];
+	}
+	free(want);
+	nc_verdict(t, wrong, @"a NoCopy buffer reached only through an argument buffer (useResource, read and write): "
+	    "read, and written where the CPU sees it");
+}
+
+/* the deallocator's calls, and whether the GPU's writes were in the memory by the first (static: it may come late) */
+static volatile int g_nc_calls, g_nc_right;
+
+static void
+nc_deallocator(PixCase *t)
+{
+	NSUInteger page = nc_page(), bytes = 4 * page, n = bytes / 4;
+	NSString *problem = nil;
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	id<MTLComputePipelineState> k = nc_pipeline(@"pk_nc_rw", &problem);
+	id<MTLBuffer> o = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+	uint32_t *p = nc_memory(bytes, 5);
+	int early = 0, calls;
+	long status_then = 0, status_done = 0;
+	CFAbsoluteTime released = 0, called = 0;
+
+	if (p == NULL || k == nil) {
+		[t fail:@"%@", p == NULL ? @"no memory (mmap)" : problem];
+		if (p != NULL) {
+			munmap(p, bytes);
+		}
+		return;
+	}
+	__atomic_store_n(&g_nc_calls, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g_nc_right, 0, __ATOMIC_SEQ_CST);
+	@autoreleasepool {
+		/* (the deallocator looks at the memory before it unmaps it: pk_nc_rw's writes must be there) */
+		id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared
+		    deallocator:^(void *at, NSUInteger length) {
+			const uint32_t *w = at;
+			int right = 1;
+
+			for (NSUInteger i = 0; i < length / 4 && right; i++) {
+				right = w[i] == nc_word(i, 5) * 3u + (uint32_t)i;
+			}
+			if (__atomic_add_fetch(&g_nc_calls, 1, __ATOMIC_SEQ_CST) == 1) {
+				__atomic_store_n(&g_nc_right, right, __ATOMIC_SEQ_CST);
+			}
+			munmap(at, length);
+		}];
+		id<MTLCommandBuffer> buffer;
+
+		if (b == nil) {
+			munmap(p, bytes);
+			[t fail:@"NoCopy gave nil for %lu bytes (it gave a page)", (unsigned long)bytes];
+			return;
+		}
+		buffer = [g_queue commandBuffer];
+		nc_dispatch(buffer, k, b, 0, o, n);
+		[buffer commit];
+		b = nil;                                /* (the command buffer holds it now) */
+		released = CFAbsoluteTimeGetCurrent();
+		early = __atomic_load_n(&g_nc_calls, __ATOMIC_SEQ_CST);
+		status_then = (long)buffer.status;
+		[buffer waitUntilCompleted];
+		status_done = (long)buffer.status;
+		buffer = nil;
+	}
+	while ((calls = __atomic_load_n(&g_nc_calls, __ATOMIC_SEQ_CST)) == 0 && CFAbsoluteTimeGetCurrent() - released < 3) {
+		usleep(10000);
+	}
+	called = CFAbsoluteTimeGetCurrent();
+	[t note:@"the deallocator: %d call(s) when the last reference was let go (the command buffer's status %ld then), %d "
+	    "%.0f ms later; the GPU's writes in the memory at its first call: %s", early, status_then, calls,
+	    (called - released) * 1000, calls == 0 ? "-" : __atomic_load_n(&g_nc_right, __ATOMIC_SEQ_CST) ? "yes" : "NO"];
+	if (status_done != MTLCommandBufferStatusCompleted) {
+		[wrong addObject:[NSString stringWithFormat:@"the command buffer ended with status %ld", status_done]];
+	}
+	if (calls == 0) {
+		[wrong addObject:@"the deallocator was not called within 3 s of the last release"];
+	} else {
+		if (calls > 1) {
+			[wrong addObject:[NSString stringWithFormat:@"the deallocator was called %d times", calls]];
+		}
+		if (!__atomic_load_n(&g_nc_right, __ATOMIC_SEQ_CST)) {
+			[wrong addObject:@"the deallocator ran before the GPU's writes were in the memory"];
+		}
+		if (early != 0 && status_then < MTLCommandBufferStatusCompleted) {
+			[wrong addObject:[NSString stringWithFormat:@"the deallocator ran while the command buffer was still "
+			    "running (status %ld)", status_then]];
+		}
+	}
+	nc_verdict(t, wrong, [NSString stringWithFormat:@"the deallocator called once, %.0f ms after the last release, the "
+	    "GPU's writes in the memory by then", (called - released) * 1000]);
+}
+
+/* memory 64 bytes past a page boundary: Metal's rule is page-aligned memory, so nil is the right answer */
+static void
+nc_misaligned(PixCase *t)
+{
+	NSUInteger page = nc_page();
+	uint32_t *p = nc_memory(2 * page, 6);
+	BOOL kept = NO;
+
+	if (p == NULL) {
+		[t fail:@"no memory (mmap)"];
+		return;
+	}
+	@autoreleasepool {
+		id<MTLBuffer> off = [g_dev newBufferWithBytesNoCopy:(char *)p + 64 length:page
+		    options:MTLResourceStorageModeShared deallocator:nil];
+		id<MTLBuffer> shorter = [g_dev newBufferWithBytesNoCopy:p length:page - 64 options:MTLResourceStorageModeShared
+		    deallocator:nil];
+
+		[t note:@"memory 64 bytes past a page boundary: %@; page-aligned, %lu bytes (64 short of a page, which Metal "
+		    "asks for too): %@", off == nil ? @"nil" : @"a buffer", (unsigned long)page - 64, shorter == nil ? @"nil" :
+		    @"a buffer"];
+		/* (a buffer the device should not have made keeps its memory for good: it may still be looked at) */
+		kept = off != nil || shorter != nil;
+		if (off != nil) {
+			[t fail:@"a buffer for memory 64 bytes past a page boundary (Metal asks for page-aligned memory: nil)"];
+		} else {
+			[t pass:@"memory 64 bytes past a page boundary refused (nil)"];
+		}
+	}
+	if (!kept) {
+		munmap(p, 2 * page);
+	}
+}
+
+static void
+case_nocopy(PixCase *t, int which, int op)
+{
+	(void)op;
+	if (!lib_ready(t)) {
+		return;
+	}
+	if (!nc_served()) {
+		[t skip:@"NoCopy not served (nil)"];
+		return;
+	}
+	switch (which) {
+	case NC_RW:
+		nc_rw(t);
+		break;
+	case NC_TEXTURE:
+		nc_texture(t);
+		break;
+	case NC_MANAGED:
+		nc_managed(t);
+		break;
+	case NC_ARGBUFFER:
+		nc_argbuffer(t);
+		break;
+	case NC_DEALLOCATOR:
+		nc_deallocator(t);
+		break;
+	case NC_MISALIGNED:
+		nc_misaligned(t);
 		break;
 	}
 }
@@ -3697,6 +4443,16 @@ cases_build(void)
 	for (int i = 0; i < BLEND_COUNT; i++) {
 		case_add(SUITE_DRAW, case_draw, DRAW_BLEND, i, "pix.draw.blend.%s", g_blends[i].name);
 	}
+	case_add(SUITE_DRAW, case_draw, DRAW_UBO, UBO_CONST, "pix.draw.ubo_offsets");
+	case_add(SUITE_DRAW, case_draw, DRAW_UBO, UBO_DYN, "pix.draw.ubo_offsets.dynamic");
+	case_add(SUITE_DRAW, case_draw, DRAW_UBO, UBO_VERTEX, "pix.draw.ubo_offsets.vertex");
+	case_add(SUITE_DRAW, case_draw, DRAW_UBO, UBO_REWRITE, "pix.draw.ubo_offsets.rewrite");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_RW, 0, "pix.nocopy.rw");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_TEXTURE, 0, "pix.nocopy.texture");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_MANAGED, 0, "pix.nocopy.managed");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_ARGBUFFER, 0, "pix.nocopy.argbuffer");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_DEALLOCATOR, 0, "pix.nocopy.deallocator");
+	case_add(SUITE_NOCOPY, case_nocopy, NC_MISALIGNED, 0, "pix.nocopy.misaligned");
 }
 
 #pragma mark a crash or a hang: written down on the way out
