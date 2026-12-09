@@ -9363,6 +9363,617 @@ test_metal_const_array(MetalTest *t)
 	    "/ popcount of 16- and 8-bit values, over 64 threads"];
 }
 
+#pragma mark W10: more SIMD-group functions, SIMD-group matrices, sample positions (build 32)
+
+/* the port's own device (its driver's class): SIMD-group widths of its own, 64 or 128 where Apple's GPUs have 32 */
+static BOOL
+port_device(void)
+{
+	return g_device != nil && strcmp(class_getName(object_getClass(g_device)), "AliothMetalDevice") == 0;
+}
+
+/* a half's value, from the bits a kernel stored */
+static double
+half_value(uint16_t bits)
+{
+	__fp16 h;
+
+	memcpy(&h, &bits, sizeof(h));
+	return (double)h;
+}
+
+/* the largest power of two up to 128 threads a group that the pipeline takes */
+static NSUInteger
+group_of(id<MTLComputePipelineState> k)
+{
+	NSUInteger g = 128;
+
+	while (g > 1 && g > k.maxTotalThreadsPerThreadgroup) {
+		g /= 2;
+	}
+	return g;
+}
+
+/* k over n threads, in groups of group_of(k), into out (buffer 0), prefilled with 0xFF bytes */
+static BOOL
+simd_dispatch(id<MTLComputePipelineState> k, id<MTLBuffer> out, NSUInteger n, NSString **problem)
+{
+	NSUInteger g = group_of(k);
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> e = [b computeCommandEncoder];
+
+	memset(out.contents, 0xff, out.length);
+	[e setComputePipelineState:k];
+	[e setBuffer:out offset:0 atIndex:0];
+	[e dispatchThreadgroups:MTLSizeMake(n / g, 1, 1) threadsPerThreadgroup:MTLSizeMake(g, 1, 1)];
+	[e endEncoding];
+	return finish(b, problem);
+}
+
+/*
+ * metal.simd2 (W10 P3.4): the SIMD-group functions the port's translator gained in W10 -- shuffle_and_fill down and
+ * up (in segments of 4 and 8 lanes, and over the whole group), rotate down and up, the quad votes with one thread in
+ * five out of them, simd_all / simd_any -- and, in a pipeline of its own, simd_ballot and simd_active_threads_mask:
+ * 64-bit votes, which hold that pipeline to one 64-lane wave on the port (its threadExecutionWidth must say 64;
+ * Apple's GPUs say 32). Every thread writes its lane and the width it was given next to its answers, and the answers
+ * are checked for that width. (The kernels are the port translator's own phone tests for these functions.)
+ */
+static NSString *const kSimd2Source = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"kernel void simd2(device uint *out [[buffer(0)]], uint t [[thread_position_in_grid]],\n"
+"    ushort lane [[thread_index_in_simdgroup]], ushort w [[threads_per_simdgroup]]) {\n"
+"    device uint *o = out + 16 * t;\n"
+"    uint d = 2 * t + 1, f = 1000 + t;\n"
+"    o[0] = lane; o[1] = w;\n"
+"    o[2] = simd_shuffle_and_fill_down(d, f, 3, 4);\n"
+"    o[3] = simd_shuffle_and_fill_up(d, f, 1, 4);\n"
+"    o[4] = simd_shuffle_and_fill_down(d, f, 5);\n"
+"    o[5] = simd_shuffle_and_fill_up(d, f, 2);\n"
+"    o[6] = as_type<ushort>(simd_shuffle_and_fill_down(half(t), -half(t), 2, 8));\n"
+"    o[7] = simd_shuffle_rotate_down(d, 3);\n"
+"    o[8] = simd_shuffle_rotate_up(d, 5);\n"
+"    if ((t * 7 + 3) % 5 != 0) {\n"
+"        o[9]  = uint(quad_vote::vote_t(quad_active_threads_mask()));\n"
+"        o[10] = uint(quad_vote::vote_t(quad_ballot(t % 3 == 0)));\n"
+"        o[11] = quad_is_first();\n"
+"        o[12] = quad_broadcast_first(t);\n"
+"    }\n"
+"    o[13] = simd_all(t < 1000000u);\n"
+"    o[14] = simd_any(lane == 3);\n"
+"}\n"
+"kernel void simd2_ballot(device uint *out [[buffer(0)]], uint t [[thread_position_in_grid]],\n"
+"    ushort lane [[thread_index_in_simdgroup]], ushort w [[threads_per_simdgroup]]) {\n"
+"    device uint *o = out + 8 * t;\n"
+"    o[0] = lane; o[1] = w;\n"
+"    ulong v = simd_vote::vote_t(simd_ballot(t % 3 == 0));\n"
+"    o[2] = uint(v); o[3] = uint(v >> 32);\n"
+"    if (t % 5 != 2) {\n"
+"        ulong a = simd_vote::vote_t(simd_active_threads_mask());\n"
+"        o[4] = uint(a); o[5] = uint(a >> 32);\n"
+"    }\n"
+"    o[6] = simd_ballot(true).all();\n"
+"    o[7] = simd_ballot(lane == 0).any();\n"
+"}\n";
+
+/* simd_shuffle_and_fill_down / _up over segments of m lanes: the lane the value comes from, and whether it is the
+   filling data */
+static unsigned
+fill_lane(unsigned lane, unsigned delta, unsigned m, BOOL down, BOOL *filling)
+{
+	unsigned segment = lane & ~(m - 1), at = lane & (m - 1);
+
+	if (down) {
+		*filling = at + delta >= m;
+		return segment + (at + delta) % m;
+	}
+	*filling = at < delta;
+	return segment + (at + m - delta) % m;
+}
+
+/* metal.simd2's first pipeline: nil when every answer is right, else what was wrong (the first of each kind) */
+static NSString *
+simd2_plain(MetalTest *t, id<MTLLibrary> lib, unsigned *width)
+{
+	enum { N = 256, F = 16, K = 15 };
+	static const char *const names[K] = { "lane", "width", "fill_down(3, modulo 4)", "fill_up(1, modulo 4)",
+	    "fill_down(5)", "fill_up(2)", "fill_down(half, 2, modulo 8)", "rotate_down(3)", "rotate_up(5)",
+	    "quad_active_threads_mask", "quad_ballot(t % 3 == 0)", "quad_is_first", "quad_broadcast_first",
+	    "simd_all", "simd_any" };
+	NSError *error = nil;
+	NSString *problem = nil;
+	id<MTLComputePipelineState> k = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"simd2"]
+	    error:&error];
+
+	if (k == nil) {
+		return [NSString stringWithFormat:@"simd2: the pipeline was refused: %@", error.localizedDescription ?:
+		    @"nil, no error"];
+	}
+	id<MTLBuffer> out = [g_device newBufferWithLength:N * F * 4 options:MTLResourceStorageModeShared];
+
+	if (!simd_dispatch(k, out, N, &problem)) {
+		return [NSString stringWithFormat:@"simd2: %@", problem];
+	}
+	const uint32_t *o = out.contents;
+	unsigned W = o[1], bad = 0, kinds = 0, wrong[K] = { 0 };
+	NSMutableString *first = [NSMutableString string];
+
+	*width = W;
+	[t note:@"simd2: threads_per_simdgroup %u, threadExecutionWidth %lu, %lu threads a group", W,
+	    (unsigned long)k.threadExecutionWidth, (unsigned long)group_of(k)];
+	if (W < 32 || W > 128 || (W & (W - 1)) != 0) {
+		return [NSString stringWithFormat:@"simd2: thread 0 read threads_per_simdgroup %#x, not a power of two in "
+		    "32..128", W];
+	}
+	for (unsigned ti = 0; ti < N; ti++) {
+		const uint32_t *r = o + ti * F;
+		unsigned lane = ti % W, base = ti - lane, q = ti & ~3u, mask = 0, ballot = 0, s;
+		BOOL active = (ti * 7 + 3) % 5 != 0, filling;
+		uint32_t want[K];
+
+		want[0] = lane;
+		want[1] = W;
+		s = base + fill_lane(lane, 3, 4, YES, &filling);
+		want[2] = filling ? 1000 + s : 2 * s + 1;
+		s = base + fill_lane(lane, 1, 4, NO, &filling);
+		want[3] = filling ? 1000 + s : 2 * s + 1;
+		s = base + fill_lane(lane, 5, W, YES, &filling);
+		want[4] = filling ? 1000 + s : 2 * s + 1;
+		s = base + fill_lane(lane, 2, W, NO, &filling);
+		want[5] = filling ? 1000 + s : 2 * s + 1;
+		s = base + fill_lane(lane, 2, 8, YES, &filling);
+		want[6] = filling ? 0x8000u | half_of((float)s) : half_of((float)s);   /* (-half(0) is -0: 0x8000) */
+		want[7] = 2 * (base + (lane + 3) % W) + 1;
+		want[8] = 2 * (base + (lane + W - 5) % W) + 1;
+		for (unsigned x = q; x < q + 4; x++) {
+			if ((x * 7 + 3) % 5 != 0) {
+				mask |= 1u << (x - q);
+				ballot |= (x % 3 == 0 ? 1u : 0u) << (x - q);
+			}
+		}
+		/* (a thread out of the vote leaves its four words as they were: 0xFFFFFFFF) */
+		want[9] = active ? mask : UINT32_MAX;
+		want[10] = active ? ballot : UINT32_MAX;
+		want[11] = active ? (ti - q == (unsigned)__builtin_ctz(mask)) : UINT32_MAX;
+		want[12] = active ? q + (unsigned)__builtin_ctz(mask) : UINT32_MAX;
+		want[13] = 1;
+		want[14] = 1;
+		for (unsigned f = 0; f < K; f++) {
+			if (r[f] == want[f]) {
+				continue;
+			}
+			bad++;
+			if (wrong[f]++ == 0) {
+				kinds++;
+				if (first.length < 400) {
+					[first appendFormat:@"%s: thread %u (lane %u) %#x, not %#x; ", names[f], ti, r[0], r[f], want[f]];
+				}
+			}
+		}
+	}
+	if (bad != 0) {
+		return [NSString stringWithFormat:@"simd2: %u wrong values of %u kinds at width %u, the first of each: %@", bad,
+		    kinds, W, first];
+	}
+	return nil;
+}
+
+/* metal.simd2's ballot pipeline: nil when right, else what was wrong */
+static NSString *
+simd2_ballots(MetalTest *t, id<MTLLibrary> lib, unsigned *width, NSUInteger *execution)
+{
+	enum { N = 256, F = 8, K = 6 };
+	static const char *const names[K] = { "lane", "width", "simd_ballot(t % 3 == 0)",
+	    "simd_active_threads_mask (t % 5 != 2)", "simd_ballot(true).all()", "simd_ballot(lane == 0).any()" };
+	NSError *error = nil;
+	NSString *problem = nil, *widths = nil;
+	id<MTLComputePipelineState> k = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:
+	    @"simd2_ballot"] error:&error];
+	BOOL port = port_device();
+
+	if (k == nil) {
+		return [NSString stringWithFormat:@"simd2_ballot: the pipeline was refused: %@", error.localizedDescription ?:
+		    @"nil, no error"];
+	}
+	id<MTLBuffer> out = [g_device newBufferWithLength:N * F * 4 options:MTLResourceStorageModeShared];
+
+	if (!simd_dispatch(k, out, N, &problem)) {
+		return [NSString stringWithFormat:@"simd2_ballot: %@", problem];
+	}
+	const uint32_t *o = out.contents;
+	unsigned W = o[1], bad = 0, kinds = 0, wrong[K] = { 0 };
+	NSMutableString *first = [NSMutableString string];
+
+	*width = W;
+	*execution = k.threadExecutionWidth;
+	[t note:@"simd2_ballot: threads_per_simdgroup %u, threadExecutionWidth %lu (%s), %lu threads a group", W,
+	    (unsigned long)k.threadExecutionWidth, port ? "64 wanted of both on the port" : "the two must agree",
+	    (unsigned long)group_of(k)];
+	if (W < 32 || W > 64 || (W & (W - 1)) != 0) {
+		return [NSString stringWithFormat:@"simd2_ballot: thread 0 read threads_per_simdgroup %#x, not 32 or 64 (a "
+		    "ballot has 64 bits)", W];
+	}
+	if (port ? (k.threadExecutionWidth != 64 || W != 64) : k.threadExecutionWidth != W) {
+		widths = [NSString stringWithFormat:@"simd2_ballot: threadExecutionWidth %lu, threads_per_simdgroup %u (%@)",
+		    (unsigned long)k.threadExecutionWidth, W, port ? @"64 and 64 wanted: one 64-lane wave" : @"they differ"];
+	}
+	for (unsigned ti = 0; ti < N; ti++) {
+		const uint32_t *r = o + ti * F;
+		unsigned lane = ti % W, base = ti - lane;
+		uint64_t v = 0, a = 0, got[K];
+		uint64_t want[K];
+
+		for (unsigned j = 0; j < W; j++) {
+			v |= (uint64_t)((base + j) % 3 == 0) << j;
+			a |= (uint64_t)((base + j) % 5 != 2) << j;
+		}
+		got[0] = r[0], got[1] = r[1], got[2] = r[2] | (uint64_t)r[3] << 32, got[3] = r[4] | (uint64_t)r[5] << 32;
+		got[4] = r[6], got[5] = r[7];
+		want[0] = lane, want[1] = W, want[2] = v, want[3] = ti % 5 != 2 ? a : UINT64_MAX, want[4] = 1, want[5] = 1;
+		for (unsigned f = 0; f < K; f++) {
+			if (got[f] == want[f]) {
+				continue;
+			}
+			bad++;
+			if (wrong[f]++ == 0) {
+				kinds++;
+				if (first.length < 400) {
+					[first appendFormat:@"%s: thread %u (lane %u) %#llx, not %#llx; ", names[f], ti, r[0],
+					    (unsigned long long)got[f], (unsigned long long)want[f]];
+				}
+			}
+		}
+	}
+	if (bad != 0 || widths != nil) {
+		return [NSString stringWithFormat:@"%@%@%@", widths ?: @"", widths != nil && bad != 0 ? @"; " : @"", bad == 0 ?
+		    @"" : [NSString stringWithFormat:@"simd2_ballot: %u wrong values of %u kinds at width %u, the first of "
+		    "each: %@", bad, kinds, W, first]];
+	}
+	return nil;
+}
+
+static void
+test_metal_simd2(MetalTest *t)
+{
+	NSError *error = nil;
+	NSString *plain, *ballots;
+	unsigned w = 0, wb = 0;
+	NSUInteger execution = 0;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kSimd2Source options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the kernels did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	/* (both pipelines, whatever the first says: a refusal of one is no reason not to look at the other) */
+	plain = simd2_plain(t, lib, &w);
+	ballots = simd2_ballots(t, lib, &wb, &execution);
+	if (plain != nil || ballots != nil) {
+		[t fail:@"%@%@%@", plain ?: @"", plain != nil && ballots != nil ? @"; " : @"", ballots ?: @""];
+		return;
+	}
+	[t pass:@"fill down/up (modulo 4, 8, the width), rotate, quad votes with 1 thread in 5 out, simd_all/any right over "
+	    "256 threads at width %u; ballots and active masks right at width %u (threadExecutionWidth %lu)", w, wb,
+	    (unsigned long)execution];
+}
+
+/*
+ * metal.simdmatrix (W10 P3.4): SIMD-group matrices, 8x8, in one SIMD-group of 32 threads (the port holds matrix
+ * pipelines to 32 lanes): A B + C with B loaded transposed, 2 A through a diagonal matrix, a block loaded at an origin
+ * from a 12x12 matrix, A stored transposed, and H H + 0.5 in halves -- against the arithmetic done here. A B + C within
+ * 9 ulp of the sum of the products' magnitudes, H H + 0.5 within 9 half ulp of the same, the rest exactly.
+ */
+static NSString *const kSimdMatrixSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"kernel void simdmatrix(device const float *A [[buffer(0)]], device const float *Bt [[buffer(1)]],\n"
+"    device const float *C [[buffer(2)]], device float *D [[buffer(3)]],\n"
+"    device const half *H [[buffer(4)]], device half *G [[buffer(5)]],\n"
+"    device const float *Big [[buffer(6)]], device uint *info [[buffer(7)]],\n"
+"    ushort lane [[thread_index_in_simdgroup]], ushort w [[threads_per_simdgroup]],\n"
+"    ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
+"    info[lane] = w | (uint(sg) << 16);\n"
+"    simdgroup_float8x8 a, b, c, d;\n"
+"    simdgroup_load(a, A);\n"
+"    simdgroup_load(b, Bt, 8, ulong2(0), true);\n"
+"    simdgroup_load(c, C);\n"
+"    simdgroup_multiply_accumulate(d, a, b, c);\n"
+"    simdgroup_store(d, D);\n"
+"    simdgroup_float8x8 e(2.0f), f;\n"
+"    simdgroup_multiply(f, e, a);\n"
+"    simdgroup_store(f, D + 64);\n"
+"    simdgroup_float8x8 g;\n"
+"    simdgroup_load(g, Big, 12, ulong2(3, 2), false);\n"
+"    simdgroup_store(g, D + 128);\n"
+"    simdgroup_store(a, D + 192, 8, ulong2(0), true);\n"
+"    simdgroup_half8x8 h, hh;\n"
+"    simdgroup_load(h, H);\n"
+"    simdgroup_multiply_accumulate(hh, h, h, make_filled_simdgroup_matrix<half, 8>(0.5h));\n"
+"    simdgroup_store(hh, G);\n"
+"}\n";
+
+/* the same numbers every run (xorshift32), in [0, 1) */
+static double
+matrix_rnd(uint32_t *s)
+{
+	*s ^= *s << 13;
+	*s ^= *s >> 17;
+	*s ^= *s << 5;
+	return *s / 4294967296.0;
+}
+
+static void
+test_metal_simdmatrix(MetalTest *t)
+{
+	static const char *const names[5] = { "A B + C", "2 A", "Big's block at (3, 2)", "A stored transposed",
+	    "H H + 0.5 (half)" };
+	float A[64], B[64], Bt[64], C[64], Big[144];
+	uint16_t H[64];
+	uint32_t seed = 0x2545f491u;
+	unsigned wrong[5] = { 0 }, lanes = 0;
+	double worst = 0, worst_h = 0;          /* the largest error as a share of its bound */
+	NSMutableString *first = [NSMutableString string];
+	NSError *error = nil;
+	NSString *problem = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kSimdMatrixSource options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the kernel did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	id<MTLComputePipelineState> k = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:
+	    @"simdmatrix"] error:&error];
+	if (k == nil) {
+		[t fail:@"the pipeline was refused: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	for (int i = 0; i < 64; i++) {
+		A[i] = (float)(matrix_rnd(&seed) * 4 - 2);
+		B[i] = (float)(matrix_rnd(&seed) * 4 - 2);
+		C[i] = (float)(matrix_rnd(&seed) * 4 - 2);
+		H[i] = half_of((float)((int)(matrix_rnd(&seed) * 2048) - 1024) / 1024.0f);      /* k/1024: exact in a half */
+	}
+	for (int i = 0; i < 8; i++) {
+		for (int j = 0; j < 8; j++) {
+			Bt[j * 8 + i] = B[i * 8 + j];
+		}
+	}
+	for (int i = 0; i < 144; i++) {
+		Big[i] = (float)i;
+	}
+	id<MTLBuffer> bA = [g_device newBufferWithBytes:A length:sizeof(A) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bBt = [g_device newBufferWithBytes:Bt length:sizeof(Bt) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bC = [g_device newBufferWithBytes:C length:sizeof(C) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bH = [g_device newBufferWithBytes:H length:sizeof(H) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bBig = [g_device newBufferWithBytes:Big length:sizeof(Big) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bD = [g_device newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bG = [g_device newBufferWithLength:64 * 2 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bInfo = [g_device newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> e = [b computeCommandEncoder];
+
+	memset(bD.contents, 0xff, bD.length);
+	memset(bG.contents, 0xff, bG.length);
+	memset(bInfo.contents, 0xff, bInfo.length);
+	[e setComputePipelineState:k];
+	[e setBuffer:bA offset:0 atIndex:0];
+	[e setBuffer:bBt offset:0 atIndex:1];
+	[e setBuffer:bC offset:0 atIndex:2];
+	[e setBuffer:bD offset:0 atIndex:3];
+	[e setBuffer:bH offset:0 atIndex:4];
+	[e setBuffer:bG offset:0 atIndex:5];
+	[e setBuffer:bBig offset:0 atIndex:6];
+	[e setBuffer:bInfo offset:0 atIndex:7];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const float *D = bD.contents;
+	const uint16_t *G = bG.contents;
+	const uint32_t *info = bInfo.contents;
+
+	for (unsigned l = 0; l < 32; l++) {
+		lanes += info[l] == 32;
+	}
+	[t note:@"threadExecutionWidth %lu; lane 0 read threads_per_simdgroup %u, simdgroup %u; %u of 32 lanes read 32 and "
+	    "simdgroup 0", (unsigned long)k.threadExecutionWidth, info[0] & 0xffff, info[0] >> 16, lanes];
+	for (int r = 0; r < 8; r++) {
+		for (int c = 0; c < 8; c++) {
+			double ref = C[r * 8 + c], size = fabs((double)C[r * 8 + c]), href = 0.5, hsize = 0.5, bound, hbound;
+			double got[5], want[5];
+
+			for (int x = 0; x < 8; x++) {
+				ref += (double)A[r * 8 + x] * B[x * 8 + c];
+				size += fabs((double)A[r * 8 + x] * B[x * 8 + c]);
+				href += half_value(H[r * 8 + x]) * half_value(H[x * 8 + c]);
+				hsize += fabs(half_value(H[r * 8 + x]) * half_value(H[x * 8 + c]));
+			}
+			bound = 9 * ldexp(1.0, -24) * size;
+			hbound = 9 * ldexp(1.0, -11) * hsize;
+			got[0] = D[r * 8 + c], want[0] = ref;
+			got[1] = D[64 + r * 8 + c], want[1] = 2.0 * A[r * 8 + c];
+			got[2] = D[128 + r * 8 + c], want[2] = Big[(2 + r) * 12 + 3 + c];
+			got[3] = D[192 + r * 8 + c], want[3] = A[c * 8 + r];
+			got[4] = half_value(G[r * 8 + c]), want[4] = href;
+			worst = fmax(worst, fabs(got[0] - ref) / bound);
+			worst_h = fmax(worst_h, fabs(got[4] - href) / hbound);
+			for (int s = 0; s < 5; s++) {
+				double allowed = s == 0 ? bound : s == 4 ? hbound : 0;
+
+				/* (a NaN -- a value never stored -- is wrong too: the comparison is false) */
+				if (fabs(got[s] - want[s]) <= allowed) {
+					continue;
+				}
+				if (wrong[s]++ == 0 && first.length < 400) {
+					[first appendFormat:@"%s [%d][%d]: %.9g, not %.9g (within %.3g); ", names[s], r, c, got[s],
+					    want[s], allowed];
+				}
+			}
+		}
+	}
+	[t note:@"the largest error of A B + C %.3g of its bound, of H H + 0.5 %.3g of its bound", worst, worst_h];
+	if (k.threadExecutionWidth != 32 || lanes != 32) {
+		[t fail:@"threadExecutionWidth %lu and %u of 32 lanes reading width 32 in simdgroup 0 (32 and 32 wanted: one "
+		    "SIMD-group of 32)%@%@", (unsigned long)k.threadExecutionWidth, lanes, first.length != 0 ? @"; " : @"", first];
+		return;
+	}
+	if (first.length != 0) {
+		[t fail:@"%u + %u + %u + %u + %u wrong (%s, %s, %s, %s, %s): %@", wrong[0], wrong[1], wrong[2], wrong[3],
+		    wrong[4], names[0], names[1], names[2], names[3], names[4], first];
+		return;
+	}
+	[t pass:@"8x8 matrices in one SIMD-group of 32: A B + C (B loaded transposed), 2 A, a block loaded at an origin, A "
+	    "stored transposed exactly or within their bounds, and H H + 0.5 in halves"];
+}
+
+/*
+ * metal.samplepos (W10 P3.4): get_sample_position at 4x, in a fragment function run per sample ([[sample_id]]) that
+ * writes what it reads into a buffer -- once over the left half of a 1x1 target (the samples with x < 0.5 only) and
+ * once over all of it. Metal's sample positions are in [0, 1) of the pixel (MTLSamplePosition's convention; an offset
+ * convention would give [-0.5, 0.5), negative for the covered ones). [[position]], which per-sample shading puts at
+ * the sample, and the device's getDefaultSamplePositions are logged beside them.
+ */
+static NSString *const kSamplePosSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct VOut { float4 pos [[position]]; };\n"
+"vertex VOut samplepos_v(uint vid [[vertex_id]], constant float4 *quad [[buffer(0)]]) { return { quad[vid] }; }\n"
+"fragment float4 samplepos_f(VOut in [[stage_in]], uint sid [[sample_id]], device float4 *out [[buffer(0)]],\n"
+"    constant uint &pass [[buffer(1)]]) {\n"
+"    float2 p = get_sample_position(sid);\n"
+"    out[pass * 4 + sid] = float4(p, fract(in.pos.xy));\n"
+"    return float4(p, 0, 1);\n"
+"}\n";
+
+static void
+test_metal_samplepos(MetalTest *t)
+{
+	static const float left[16] = { -1, -1, 0, 1, 0, -1, 0, 1, -1, 1, 0, 1, 0, 1, 0, 1 };     /* x in [-1, 0]: strip */
+	static const float whole[16] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:1 height:1 mipmapped:NO];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	NSMutableString *seen = [NSMutableString string], *at = [NSMutableString string], *dev = [NSMutableString string];
+	NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+	NSError *error = nil;
+	NSString *problem = nil;
+	unsigned written0 = 0, left_of_half = 0;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t skip:@"the device does not offer 4 samples"];
+		return;
+	}
+	if ([g_device respondsToSelector:@selector(getDefaultSamplePositions:count:)]) {
+		MTLSamplePosition sp[4];
+
+		memset(sp, 0, sizeof(sp));
+		[g_device getDefaultSamplePositions:sp count:4];
+		for (int s = 0; s < 4; s++) {
+			[dev appendFormat:@" %d:%.4g,%.4g", s, sp[s].x, sp[s].y];
+		}
+	} else {
+		[dev appendString:@" (no getDefaultSamplePositions:count:)"];
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kSamplePosSource options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	pd.vertexFunction = [lib newFunctionWithName:@"samplepos_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"samplepos_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	pd.rasterSampleCount = 4;
+	id<MTLRenderPipelineState> pipe = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (pipe == nil) {
+		[t fail:@"the pipeline was refused: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	/* (BGRA8, the 4x format the tab's other tests use: the answers go to the buffer, the target is not read) */
+	d.textureType = MTLTextureType2DMultisample;
+	d.sampleCount = 4;
+	d.usage = MTLTextureUsageRenderTarget;
+	d.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> samples = [g_device newTextureWithDescriptor:d];
+	id<MTLBuffer> out = [g_device newBufferWithLength:8 * 16 options:MTLResourceStorageModeShared];
+	if (samples == nil || out == nil) {
+		[t fail:@"no 1x1 4x target or no buffer"];
+		return;
+	}
+	float *o = out.contents;
+
+	for (int i = 0; i < 32; i++) {
+		o[i] = -9;                      /* (a sample not shaded keeps -9) */
+	}
+	pass.colorAttachments[0].texture = samples;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+
+	[e setRenderPipelineState:pipe];
+	[e setFragmentBuffer:out offset:0 atIndex:0];
+	for (uint32_t p = 0; p < 2; p++) {
+		[e setVertexBytes:p == 0 ? left : whole length:sizeof(left) atIndex:0];
+		[e setFragmentBytes:&p length:sizeof(p) atIndex:1];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	}
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	for (int s = 0; s < 4; s++) {
+		const float *p0 = o + s * 4, *p1 = o + (4 + s) * 4;
+		BOOL in0 = p0[0] != -9, in1 = p1[0] != -9;
+
+		[seen appendFormat:@" %d:%s%.4g,%.4g", s, in0 ? "*" : "", p1[0], p1[1]];
+		[at appendFormat:@" %d:%.4g,%.4g", s, p1[2], p1[3]];
+		written0 += in0;
+		left_of_half += in1 && p1[0] < 0.5f;
+		if (!in1) {
+			[wrong addObject:[NSString stringWithFormat:@"sample %d not shaded over the whole pixel", s]];
+			continue;
+		}
+		if (!(p1[0] >= 0 && p1[0] < 1 && p1[1] >= 0 && p1[1] < 1)) {
+			[wrong addObject:[NSString stringWithFormat:@"sample %d at %.4g,%.4g: outside [0, 1)", s, p1[0], p1[1]]];
+		}
+		if (in0 != (p1[0] < 0.5f)) {
+			[wrong addObject:[NSString stringWithFormat:@"sample %d (x %.4g) %s over the left half", s, p1[0],
+			    in0 ? "shaded" : "not shaded"]];
+		}
+		if (in0 && (p0[0] != p1[0] || p0[1] != p1[1])) {
+			[wrong addObject:[NSString stringWithFormat:@"sample %d at %.4g,%.4g in the left half, %.4g,%.4g over the "
+			    "whole", s, p0[0], p0[1], p1[0], p1[1]]];
+		}
+	}
+	[t note:@"get_sample_position (* = shaded over the left half):%@", seen];
+	[t note:@"fract([[position]]) per sample:%@; getDefaultSamplePositions:%@", at, dev];
+	if (written0 == 0) {
+		[wrong addObject:@"no sample shaded over the left half of the pixel"];
+	}
+	if (wrong.count != 0) {
+		[t fail:@"%@", [wrong componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"4x: the %u samples left of x 0.5 and only they shaded over the pixel's left half, every position in [0, 1) "
+	    "and the same in both passes", left_of_half];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -9465,6 +10076,10 @@ static const struct {
 	{ "metal.msaa.chain.screen", test_metal_msaa_chain_screen },
 	{ "metal.msaa.vsout", test_metal_msaa_vsout },
 	{ "metal.api", test_metal_api },
+	/* (build 32, W10 P3.4: last, so that one of them taking the application down hides none of the others) */
+	{ "metal.simd2", test_metal_simd2 },
+	{ "metal.simdmatrix", test_metal_simdmatrix },
+	{ "metal.samplepos", test_metal_samplepos },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
 
