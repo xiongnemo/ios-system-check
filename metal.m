@@ -9587,15 +9587,17 @@ simd2_ballots(MetalTest *t, id<MTLLibrary> lib, unsigned *width, NSUInteger *exe
 	*width = W;
 	*execution = k.threadExecutionWidth;
 	[t note:@"simd2_ballot: threads_per_simdgroup %u, threadExecutionWidth %lu (%s), %lu threads a group", W,
-	    (unsigned long)k.threadExecutionWidth, port ? "64 wanted of both on the port" : "the two must agree",
+	    (unsigned long)k.threadExecutionWidth, port ? "the two must agree: 64 = one 64-lane wave, 32 = metal_simd32=1" : "the two must agree",
 	    (unsigned long)group_of(k)];
 	if (W < 32 || W > 64 || (W & (W - 1)) != 0) {
 		return [NSString stringWithFormat:@"simd2_ballot: thread 0 read threads_per_simdgroup %#x, not 32 or 64 (a "
 		    "ballot has 64 bits)", W];
 	}
-	if (port ? (k.threadExecutionWidth != 64 || W != 64) : k.threadExecutionWidth != W) {
+	/* (build 33, 12-10) on the port 64 (the ballot held to one 64-lane wave) or 32 (metal_simd32=1: Metal's exact
+	 * 32-lane SIMD-group) -- the two widths agreeing */
+	if (k.threadExecutionWidth != W || (port && W != 64 && W != 32)) {
 		widths = [NSString stringWithFormat:@"simd2_ballot: threadExecutionWidth %lu, threads_per_simdgroup %u (%@)",
-		    (unsigned long)k.threadExecutionWidth, W, port ? @"64 and 64 wanted: one 64-lane wave" : @"they differ"];
+		    (unsigned long)k.threadExecutionWidth, W, port ? @"equal and 64 (one wave) or 32 (metal_simd32=1) wanted" : @"they differ"];
 	}
 	for (unsigned ti = 0; ti < N; ti++) {
 		const uint32_t *r = o + ti * F;
