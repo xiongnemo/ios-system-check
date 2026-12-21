@@ -67,6 +67,18 @@
 //   - the uber pass itself on eight known colours, with the LUT and without (within 3 of 255).
 // Each a "known:" line; a wrong one FAILs the run. And ?lut=off, ?tonemap=off, ?bloom=off, ?vignette=off, ?fxaa=off
 // leave a stage out; at the checked frames the post pass's output (scene-NNNN-post.png) and the bloom's numbers too.
+//
+// (build 40) Build 39's run: the LUT right every way it was read, the colour paths right but half4 [[flat]] (the
+// driver's, as build 38's probes showed), and the uber pass writing 0 0 0 on every known colour, with the LUT and
+// without -- while in the scene its output was a near-uniform pink and the bloom it added near-uniform too (mean 0.006,
+// max 0.0074, under a scene whose highlights reach 113). So its pieces, each a pipeline of its own on the same known
+// colours, the same bindings (source texture 0, bloom 1, LUT 2, the sampler state at 1, constants 0..2), each into
+// RGBA8Unorm_sRGB, RGBA8Unorm and RGBA16Float: the whole pass; the whole pass without its 3D texture; the source as it
+// is, by the bound sampler and by a constexpr one; a constant from a function with the pass's arguments and from a
+// one-line pipeline; ACES alone; the vignette alone; the bloom texture as it is; the LUT on the source (a 2D and a 3D
+// texture in one function); the source's get_width / get_height (the bloom's prefilter and upsample space their taps
+// by them); the bloom's blur with a step of 0 and its prefilter; and the whole pass and the constant again with the
+// target cleared first (the scene's pass does not load its target). A line a format.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -146,6 +158,45 @@ static const float kKnownColour[4] = { 0.5f, 0.25f, 0.125f, 1.0f };
 #define LUT_PROBES              12
 static const unsigned kLutProbe[LUT_PROBES][3] = { { 0, 0, 0 }, { 31, 31, 31 }, { 31, 0, 0 }, { 0, 31, 0 }, { 0, 0, 31 },
 	{ 16, 8, 4 }, { 5, 20, 27 }, { 10, 10, 10 }, { 31, 15, 0 }, { 3, 29, 12 }, { 24, 24, 8 }, { 1, 2, 3 } };
+/* (build 40) the uber pass taken apart: each piece on the 8 known colours, into each of three formats */
+#define UBER_PIECES             13
+#define UBER_FORMATS            3
+static const struct {
+	const char *fs, *what;
+} kUberPieces[UBER_PIECES] = {
+	{ "fs_uber", "the whole pass (ACES, the LUT)" },
+	{ "fs_kv_nolut", "the whole pass without its 3D texture" },
+	{ "fs_kv_src", "the source as it is" },
+	{ "fs_kv_src_k", "the source by a constexpr sampler" },
+	{ "fs_kv_const", "a constant (the pass's arguments unused)" },
+	{ "fs_trivial", "a constant (a one-line pipeline)" },
+	{ "fs_kv_aces", "ACES alone" },
+	{ "fs_kv_vig", "the vignette alone" },
+	{ "fs_kv_bloom", "the bloom texture as it is" },
+	{ "fs_kv_lut", "the LUT on the source (a 2D and a 3D texture)" },
+	{ "fs_kv_size", "the source's get_width and get_height" },
+	{ "fs_blur", "the bloom's blur, its step 0 (the source again)" },
+	{ "fs_prefilter", "the bloom's prefilter (its taps a texel apart by get_width)" },
+};
+static const MTLPixelFormat kUberFormat[UBER_FORMATS] = { MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGBA8Unorm,
+	MTLPixelFormatRGBA16Float };
+static const char *const kUberFormatName[UBER_FORMATS] = { "RGBA8Unorm_sRGB", "RGBA8Unorm", "RGBA16Float" };
+static const float kUberBloom[3] = { 0.25f, 0.5f, 0.125f };
+/* the rows: every piece with the target not loaded (as the scene's pass), then the whole pass and the one-line constant
+   with the target cleared first */
+#define UBER_ROWS               (UBER_PIECES + 2)
+
+static int
+uber_row_piece(int row)
+{
+	return row < UBER_PIECES ? row : row == UBER_PIECES ? 0 : 5;
+}
+
+static BOOL
+uber_row_cleared(int row)
+{
+	return row >= UBER_PIECES;
+}
 #define UBER_PROBES             8
 static const float kUberIn[UBER_PROBES][3] = { { 0, 0, 0 }, { 0.25f, 0.25f, 0.25f }, { 0.5f, 0.25f, 0.125f }, { 1, 1, 1 },
 	{ 2, 1, 0.5f }, { 0.125f, 0.5f, 1 }, { 4, 4, 4 }, { 0.0625f, 0.03125f, 0.25f } };
@@ -1564,6 +1615,112 @@ static NSString *const kSceneSource = @
 "{\n"
 "    return input.COLOR0;\n"
 "}\n"
+"/* ---- (build 40) the uber pass taken apart: each piece alone, on the known colours, into three formats ---- */\n"
+"\n"
+"/* the source as it is */\n"
+"fragment float4 fs_kv_src(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]])\n"
+"{\n"
+"    return float4(_SourceTex.sample(sampler_LinearClamp, input.TEXCOORD0).xyz, 1.0);\n"
+"}\n"
+"\n"
+"/* a constant, from a function with the uber pass's arguments (unused) */\n"
+"fragment float4 fs_kv_const(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]] ,\n"
+"    texture3d<float, access::sample > _InternalLut [[ texture(2) ]] ,\n"
+"    constant float4& _Params [[ buffer(0) ]])\n"
+"{\n"
+"    return float4(0.5, 0.25, 0.125, 1.0);\n"
+"}\n"
+"\n"
+"/* ACES alone, on the source times the exposure */\n"
+"fragment float4 fs_kv_aces(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]] ,\n"
+"    constant float4& _Params [[ buffer(0) ]])\n"
+"{\n"
+"    float3 c = _SourceTex.sample(sampler_LinearClamp, input.TEXCOORD0).xyz * _Params.x;\n"
+"    c = saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));\n"
+"    return float4(c, 1.0);\n"
+"}\n"
+"\n"
+"/* the vignette alone (_Params.z) */\n"
+"fragment float4 fs_kv_vig(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    constant float4& _Params [[ buffer(0) ]])\n"
+"{\n"
+"    float2 v = input.TEXCOORD0 - 0.5;\n"
+"    return float4(float3(saturate(1.0 - _Params.z * dot(v, v) * 2.0)), 1.0);\n"
+"}\n"
+"\n"
+"/* the bloom texture as it is (texture 1) */\n"
+"fragment float4 fs_kv_bloom(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _Bloom_Texture [[ texture(1) ]])\n"
+"{\n"
+"    return float4(_Bloom_Texture.sample(sampler_LinearClamp, input.TEXCOORD0).xyz, 1.0);\n"
+"}\n"
+"\n"
+"/* the LUT on the source: a 2D and a 3D texture in one function */\n"
+"fragment float4 fs_kv_lut(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]] ,\n"
+"    texture3d<float, access::sample > _InternalLut [[ texture(2) ]] ,\n"
+"    constant float4& _Params [[ buffer(0) ]])\n"
+"{\n"
+"    float3 c = saturate(_SourceTex.sample(sampler_LinearClamp, input.TEXCOORD0).xyz);\n"
+"    float n = _Params.w;\n"
+"    return float4(_InternalLut.sample(sampler_LinearClamp, c * ((n - 1.0) / n) + 0.5 / n, level(0.0)).xyz, 1.0);\n"
+"}\n"
+"\n"
+"/* the whole uber pass without its 3D texture (no LUT): source and bloom, exposure, ACES, vignette, luma in alpha */\n"
+"fragment float4 fs_kv_nolut(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]] ,\n"
+"    texture2d<float, access::sample > _Bloom_Texture [[ texture(1) ]] ,\n"
+"    constant float4& _Params [[ buffer(0) ]],\n"
+"    constant float4& _Bloom_Tint [[ buffer(1) ]])\n"
+"{\n"
+"    float2 uv = input.TEXCOORD0;\n"
+"    float3 c = _SourceTex.sample(sampler_LinearClamp, uv).xyz * _Params.x;\n"
+"    c += _Bloom_Texture.sample(sampler_LinearClamp, uv).xyz * (_Params.y * _Params.x) * _Bloom_Tint.xyz;\n"
+"    c = saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));\n"
+"    float2 v = uv - 0.5;\n"
+"    c = c * saturate(1.0 - _Params.z * dot(v, v) * 2.0);\n"
+"    float luma = dot(sqrt(max(c, float3(0.0))), float3(0.299, 0.587, 0.114));\n"
+"    return float4(c, luma);\n"
+"}\n"
+"\n"
+"/* the source's size, as the bloom's prefilter and upsample ask for it: width / 16, height / 16 */\n"
+"fragment float4 fs_kv_size(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]])\n"
+"{\n"
+"    return float4(float(_SourceTex.get_width()) / 16.0, float(_SourceTex.get_height()) / 16.0, 0.0, 1.0);\n"
+"}\n"
+"\n"
+"/* the source through a sampler declared in the shader (constexpr): no sampler state bound */\n"
+"fragment float4 fs_kv_src_k(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]])\n"
+"{\n"
+"    constexpr sampler linearS(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    return float4(_SourceTex.sample(linearS, input.TEXCOORD0).xyz, 1.0);\n"
+"}\n"
+"\n"
+"/* a pipeline of its own, one line: a constant */\n"
+"fragment float4 fs_trivial()\n"
+"{\n"
+"    return float4(0.5, 0.25, 0.125, 1.0);\n"
+"}\n"
 ;
 
 #pragma mark what the CPU gives the shaders (the same layout as theirs)
@@ -2111,7 +2268,7 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	/* (build 39) the post stages that can be left out (?lut=off ...), and the known answers outside the scene */
 	BOOL _lutOff, _tonemapOff, _bloomOff, _vignetteOff, _fxaaOff;
 	id<MTLComputePipelineState> _kLutProbe;
-	id<MTLRenderPipelineState> _pLutFrag, _pKnown[KNOWN_PATHS][2];
+	id<MTLRenderPipelineState> _pLutFrag, _pKnown[KNOWN_PATHS][2], _pPiece[UBER_PIECES][UBER_FORMATS];
 	NSData *_lutData;                      /* what was put into the LUT, its texels' four halves */
 	NSMutableArray<NSString *> *_knownLines;
 	unsigned _knownWrong;
@@ -2287,6 +2444,12 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	_pProbeInst = [self pipe:@"vs_probe_inst" fragment:@"fs_probe_k" colour:hdr samples:4 depth:ds vertices:vd blend:0];
 	_pLutFrag = [self pipe:@"vs_blit" fragment:@"fs_lut_probe" colour:MTLPixelFormatRGBA32Float samples:1 depth:none
 	    vertices:nil blend:0];
+	for (int up = 0; up < UBER_PIECES; up++) {
+		for (int f = 0; f < UBER_FORMATS; f++) {
+			_pPiece[up][f] = [self pipe:@"vs_blit" fragment:@(kUberPieces[up].fs) colour:kUberFormat[f] samples:1
+			    depth:none vertices:nil blend:0];
+		}
+	}
 	for (int kp = 0; kp < KNOWN_PATHS; kp++) {
 		for (int f = 0; f < 2; f++) {
 			_pKnown[kp][f] = [self pipe:@(kKnownPaths[kp].vs) fragment:@(kKnownPaths[kp].fs) colour:f == 0 ?
@@ -3586,44 +3749,89 @@ f3(const float *c)
 	}
 }
 
-/* what the uber pass should make of c (bloom 0, vignette 0), as RGBA8Unorm_sRGB bytes: ACES, then the LUT's trilinear
-   filter (its texel space is c x 31) or not */
-- (void)uber:(const float *)in lut:(BOOL)lut into:(uint8_t *)o
+/* the LUT's trilinear filter at c (each 0..1; its texel space is c x 31), as the uber pass samples it */
+- (void)lutAt:(const float *)c into:(float *)out
 {
-	float c[3];
+	unsigned i0[3], i1[3];
+	float f[3];
 
 	for (int k = 0; k < 3; k++) {
-		c[k] = aces_fitted(in[k]);
-	}
-	if (lut) {
-		unsigned i0[3], i1[3];
-		float f[3], out[3] = { 0, 0, 0 };
+		float t = fminf(fmaxf(c[k], 0), 1) * (SCENE_LUT - 1);
 
+		i0[k] = MIN((unsigned)floorf(t), (unsigned)SCENE_LUT - 1);
+		i1[k] = MIN(i0[k] + 1, (unsigned)SCENE_LUT - 1);
+		f[k] = t - (float)i0[k];
+		out[k] = 0;
+	}
+	for (int corner = 0; corner < 8; corner++) {
+		unsigned t[3] = { corner & 1 ? i1[0] : i0[0], corner & 2 ? i1[1] : i0[1], corner & 4 ? i1[2] : i0[2] };
+		float w = (corner & 1 ? f[0] : 1 - f[0]) * (corner & 2 ? f[1] : 1 - f[1]) * (corner & 4 ? f[2] : 1 - f[2]);
+		float texel[4];
+
+		[self lutTexel:t into:texel];
 		for (int k = 0; k < 3; k++) {
-			float t = c[k] * (SCENE_LUT - 1);
-
-			i0[k] = (unsigned)floorf(t);
-			i0[k] = MIN(i0[k], (unsigned)SCENE_LUT - 1);
-			i1[k] = MIN(i0[k] + 1, (unsigned)SCENE_LUT - 1);
-			f[k] = t - (float)i0[k];
+			out[k] += w * texel[k];
 		}
-		for (int corner = 0; corner < 8; corner++) {
-			unsigned t[3] = { corner & 1 ? i1[0] : i0[0], corner & 2 ? i1[1] : i0[1], corner & 4 ? i1[2] : i0[2] };
-			float w = (corner & 1 ? f[0] : 1 - f[0]) * (corner & 2 ? f[1] : 1 - f[1]) * (corner & 4 ? f[2] : 1 - f[2]);
-			float texel[4];
-
-			[self lutTexel:t into:texel];
-			for (int k = 0; k < 3; k++) {
-				out[k] += w * texel[k];
-			}
-		}
-		memcpy(c, out, sizeof(c));
-	}
-	for (int k = 0; k < 3; k++) {
-		o[k] = srgb_byte(c[k]);
 	}
 }
 
+/* (build 40) what piece p of the uber pass should write for known colour i (pixel i of 8), linear RGBA: bloom 0 and
+   no vignette in the whole passes, the vignette alone at 0.35, the bloom texture kUberBloom */
+- (void)piece:(int)p colour:(int)i into:(float *)w
+{
+	const float *in = kUberIn[i];
+	const char *fs = kUberPieces[p].fs;
+	float c[3];
+
+	w[3] = 1;
+	for (int k = 0; k < 3; k++) {
+		c[k] = in[k];
+	}
+	if (strcmp(fs, "fs_uber") == 0 || strcmp(fs, "fs_kv_nolut") == 0 || strcmp(fs, "fs_kv_aces") == 0) {
+		for (int k = 0; k < 3; k++) {
+			c[k] = aces_fitted(in[k]);
+		}
+		if (strcmp(fs, "fs_uber") == 0) {
+			float l[3];
+
+			[self lutAt:c into:l];
+			memcpy(c, l, sizeof(c));
+		}
+		if (strcmp(fs, "fs_kv_aces") != 0) {
+			w[3] = sqrtf(fmaxf(c[0], 0)) * 0.299f + sqrtf(fmaxf(c[1], 0)) * 0.587f + sqrtf(fmaxf(c[2], 0)) * 0.114f;
+		}
+	} else if (strcmp(fs, "fs_kv_const") == 0 || strcmp(fs, "fs_trivial") == 0) {
+		memcpy(c, kKnownColour, sizeof(c));
+	} else if (strcmp(fs, "fs_kv_vig") == 0) {
+		float v = (i + 0.5f) / UBER_PROBES - 0.5f, f = fminf(fmaxf(1 - 0.35f * v * v * 2, 0), 1);
+
+		c[0] = c[1] = c[2] = f;
+	} else if (strcmp(fs, "fs_kv_bloom") == 0) {
+		memcpy(c, kUberBloom, sizeof(c));
+	} else if (strcmp(fs, "fs_kv_lut") == 0) {
+		[self lutAt:in into:c];
+	} else if (strcmp(fs, "fs_prefilter") == 0) {
+		/* four taps a texel apart (the edge's texel at the ends), then the threshold 1 with a knee of 0.5 */
+		const float *l = kUberIn[i > 0 ? i - 1 : 0], *r = kUberIn[i < UBER_PROBES - 1 ? i + 1 : i];
+		float br, soft, contrib;
+
+		for (int k = 0; k < 3; k++) {
+			c[k] = (l[k] + r[k]) * 0.5f;
+		}
+		br = fmaxf(c[0], fmaxf(c[1], c[2]));
+		soft = fminf(fmaxf(br - 1 + 0.5f, 0), 1);
+		soft = soft * soft / (4 * 0.5f + 1e-4f);
+		contrib = fmaxf(soft, br - 1) / fmaxf(br, 1e-4f);
+		for (int k = 0; k < 3; k++) {
+			c[k] *= contrib;
+		}
+	} else if (strcmp(fs, "fs_kv_size") == 0) {
+		c[0] = UBER_PROBES / 16.0f;
+		c[1] = 1 / 16.0f;
+		c[2] = 0;
+	}
+	memcpy(w, c, sizeof(c));
+}
 - (void)known:(BOOL)right line:(NSString *)line
 {
 	[_knownLines addObject:line];
@@ -3642,10 +3850,10 @@ f3(const float *c)
 	id<MTLBuffer> coords = [_dev newBufferWithLength:LUT_PROBES * 16 options:MTLResourceStorageModeShared];
 	id<MTLBuffer> lutOut = [_dev newBufferWithLength:LUT_PROBES * 3 * 16 options:MTLResourceStorageModeShared];
 	id<MTLBuffer> lutFrag = [_dev newBufferWithLength:LUT_PROBES * 16 options:MTLResourceStorageModeShared];
-	id<MTLBuffer> paths[2], uberOut[2];
+	id<MTLBuffer> paths[2], rowOut[UBER_ROWS][UBER_FORMATS];
 	id<MTLTexture> lutTarget = [self target:MTLPixelFormatRGBA32Float width:LUT_PROBES height:1 samples:1
 	    usage:MTLTextureUsageRenderTarget];
-	id<MTLTexture> pathTarget[2], uberTarget[2], uberIn, black;
+	id<MTLTexture> pathTarget[2], rowTarget[UBER_ROWS][UBER_FORMATS], uberIn, bloomIn;
 	const MTLPixelFormat pathFormat[2] = { MTLPixelFormatRGBA16Float, MTLPixelFormatRG11B10Float };
 	const unsigned pathBytes[2] = { 8, 4 };
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -3714,49 +3922,61 @@ f3(const float *c)
 		}
 		[e endEncoding];
 	}
-	/* the uber pass on known input: 8 colours exact in RG11B10Float, no bloom (a black texel), no vignette */
+	/* (build 40) the uber pass and its pieces on known input: 8 colours exact in RG11B10Float, a bloom texel of its own
+	   (the whole passes add none of it), into three formats -- the target not loaded (as the scene's pass), and the
+	   whole pass and a one-line constant once more with the target cleared first */
 	{
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
 		    width:UBER_PROBES height:1 mipmapped:NO];
-		uint32_t words[UBER_PROBES], zero = 0;
+		uint32_t words[UBER_PROBES], bloomWord;
 
 		d.usage = MTLTextureUsageShaderRead;
 		uberIn = [_dev newTextureWithDescriptor:d];
 		d.width = 1;
-		black = [_dev newTextureWithDescriptor:d];
+		bloomIn = [_dev newTextureWithDescriptor:d];
 		for (int i = 0; i < UBER_PROBES; i++) {
 			words[i] = small_float_bits(kUberIn[i][0], 6) | small_float_bits(kUberIn[i][1], 6) << 11 |
 			    small_float_bits(kUberIn[i][2], 5) << 22;
 		}
+		bloomWord = small_float_bits(kUberBloom[0], 6) | small_float_bits(kUberBloom[1], 6) << 11 |
+		    small_float_bits(kUberBloom[2], 5) << 22;
 		[uberIn replaceRegion:MTLRegionMake2D(0, 0, UBER_PROBES, 1) mipmapLevel:0 withBytes:words
 		    bytesPerRow:sizeof(words)];
-		[black replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+		[bloomIn replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&bloomWord bytesPerRow:4];
 	}
-	for (int l = 0; l < 2; l++) {
-		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-		id<MTLRenderCommandEncoder> e;
-		const simd_float4 params = { 1, 0, 0, SCENE_LUT }, tint = { 1, 1, 1, 1 }, switches = { l == 0 ? 1 : 0, 1, 0, 0 };
+	for (int row = 0; row < UBER_ROWS; row++) {
+		const int piece = uber_row_piece(row);
+		const BOOL vignette = strcmp(kUberPieces[piece].fs, "fs_kv_vig") == 0;
+		const BOOL blur = strcmp(kUberPieces[piece].fs, "fs_blur") == 0, pre = strcmp(kUberPieces[piece].fs, "fs_prefilter") == 0;
+		const simd_float4 params = pre ? (simd_float4){ 1, 0.5f, 60000, 0 } : blur ? (simd_float4){ 0, 0, 0, 0 } :
+		    (simd_float4){ 1, 0, vignette ? 0.35f : 0, SCENE_LUT };
+		const simd_float4 tint = { 1, 1, 1, 1 }, switches = { 1, 1, 0, 0 };
 
-		uberTarget[l] = [self target:MTLPixelFormatRGBA8Unorm_sRGB width:UBER_PROBES height:1 samples:1
-		    usage:MTLTextureUsageRenderTarget];
-		uberOut[l] = [_dev newBufferWithLength:UBER_PROBES * 4 options:MTLResourceStorageModeShared];
-		p.colorAttachments[0].texture = uberTarget[l];
-		p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-		p.colorAttachments[0].storeAction = MTLStoreActionStore;
-		e = [b renderCommandEncoderWithDescriptor:p];
-		e.label = @"scene.known.uber";
-		[e setRenderPipelineState:_pUber];
-		[e setFragmentTexture:uberIn atIndex:0];
-		[e setFragmentTexture:black atIndex:1];
-		[e setFragmentTexture:_tLut atIndex:2];
-		[e setFragmentSamplerState:_sClamp atIndex:1];
-		[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
-		[e setFragmentBytes:&tint length:sizeof(tint) atIndex:1];
-		[e setFragmentBytes:&switches length:sizeof(switches) atIndex:2];
-		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-		[e endEncoding];
-	}
-	{
+		for (int f = 0; f < UBER_FORMATS; f++) {
+			MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+			id<MTLRenderCommandEncoder> e;
+
+			rowTarget[row][f] = [self target:kUberFormat[f] width:UBER_PROBES height:1 samples:1
+			    usage:MTLTextureUsageRenderTarget];
+			rowOut[row][f] = [_dev newBufferWithLength:UBER_PROBES * 8 options:MTLResourceStorageModeShared];
+			p.colorAttachments[0].texture = rowTarget[row][f];
+			p.colorAttachments[0].loadAction = uber_row_cleared(row) ? MTLLoadActionClear : MTLLoadActionDontCare;
+			p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			p.colorAttachments[0].storeAction = MTLStoreActionStore;
+			e = [b renderCommandEncoderWithDescriptor:p];
+			e.label = [NSString stringWithFormat:@"scene.known.%s", kUberPieces[piece].fs];
+			[e setRenderPipelineState:_pPiece[piece][f]];
+			[e setFragmentTexture:uberIn atIndex:0];
+			[e setFragmentTexture:bloomIn atIndex:1];
+			[e setFragmentTexture:_tLut atIndex:2];
+			[e setFragmentSamplerState:_sClamp atIndex:1];
+			[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
+			[e setFragmentBytes:&tint length:sizeof(tint) atIndex:1];
+			[e setFragmentBytes:&switches length:sizeof(switches) atIndex:2];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[e endEncoding];
+		}
+	}	{
 		id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
 
 		blit.label = @"scene.known.readback";
@@ -3768,10 +3988,14 @@ f3(const float *c)
 			    sourceSize:MTLSizeMake(8, 1, 1) toBuffer:paths[f] destinationOffset:0
 			    destinationBytesPerRow:8 * pathBytes[f] destinationBytesPerImage:8 * pathBytes[f]];
 		}
-		for (int l = 0; l < 2; l++) {
-			[blit copyFromTexture:uberTarget[l] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-			    sourceSize:MTLSizeMake(UBER_PROBES, 1, 1) toBuffer:uberOut[l] destinationOffset:0
-			    destinationBytesPerRow:UBER_PROBES * 4 destinationBytesPerImage:UBER_PROBES * 4];
+		for (int row = 0; row < UBER_ROWS; row++) {
+			for (int f = 0; f < UBER_FORMATS; f++) {
+				const NSUInteger bpp = f == 2 ? 8 : 4;
+
+				[blit copyFromTexture:rowTarget[row][f] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+				    sourceSize:MTLSizeMake(UBER_PROBES, 1, 1) toBuffer:rowOut[row][f] destinationOffset:0
+				    destinationBytesPerRow:UBER_PROBES * bpp destinationBytesPerImage:UBER_PROBES * bpp];
+			}
 		}
 		[blit endEncoding];
 	}
@@ -3856,30 +4080,54 @@ f3(const float *c)
 		}
 		[self known:all line:line];
 	}
-	/* the uber pass */
-	for (int l = 0; l < 2; l++) {
-		const uint8_t *g = uberOut[l].contents;
-		NSMutableString *line = [NSMutableString stringWithFormat:@"known: the uber pass (ACES%s) on %d colours:",
-		    l == 0 ? ", the LUT" : ", no LUT", UBER_PROBES];
-		int bad = 0;
+	/* the uber pass and its pieces: a line a format, each row right or the first pixel it got wrong */
+	for (int f = 0; f < UBER_FORMATS; f++) {
+		NSMutableString *line = [NSMutableString stringWithFormat:@"known: the uber pass's pieces into %s on %d colours:",
+		    kUberFormatName[f], UBER_PROBES];
+		BOOL all = YES;
 
-		for (int i = 0; i < UBER_PROBES; i++) {
-			uint8_t w[3];
+		for (int row = 0; row < UBER_ROWS; row++) {
+			const int piece = uber_row_piece(row);
+			int bad = -1;
+			float got[4] = { 0 }, want[4] = { 0 };
 
-			[self uber:kUberIn[i] lut:l == 0 into:w];
-			if (abs((int)g[i * 4] - w[0]) > 3 || abs((int)g[i * 4 + 1] - w[1]) > 3 || abs((int)g[i * 4 + 2] - w[2]) > 3) {
-				[line appendFormat:@" %@ -> %u %u %u WRONG (want %u %u %u);", f3(kUberIn[i]), g[i * 4], g[i * 4 + 1],
-				    g[i * 4 + 2], w[0], w[1], w[2]];
-				bad++;
+			for (int i = 0; i < UBER_PROBES && bad < 0; i++) {
+				float w[4], g[4];
+				BOOL off = NO;
+
+				[self piece:piece colour:i into:w];
+				if (f == 2) {
+					const __fp16 *h = (const __fp16 *)rowOut[row][f].contents + i * 4;
+
+					for (int c = 0; c < 4; c++) {
+						g[c] = (float)h[c];
+						off |= fabsf(g[c] - w[c]) > 0.004f + 0.004f * fabsf(w[c]);
+					}
+				} else {
+					const uint8_t *px = (const uint8_t *)rowOut[row][f].contents + i * 4;
+
+					for (int c = 0; c < 4; c++) {
+						uint8_t want8 = f == 0 && c < 3 ? srgb_byte(w[c]) : u8(fminf(fmaxf(w[c], 0), 1) * 255);
+
+						g[c] = px[c];
+						w[c] = want8;
+						off |= abs((int)px[c] - (int)want8) > 3;
+					}
+				}
+				if (off) {
+					bad = i;
+					memcpy(got, g, sizeof(got));
+					memcpy(want, w, sizeof(want));
+				}
 			}
+			all &= bad < 0;
+			[line appendFormat:@" %s%s %@;", kUberPieces[piece].what, uber_row_cleared(row) ? ", the target cleared first" :
+			    "", bad < 0 ? @"right" : [NSString stringWithFormat:@"WRONG (colour %@ -> %@ %.4g, want %@ %.4g)",
+			    f3(kUberIn[bad]), f3(got), got[3], f3(want), want[3]]];
 		}
-		if (bad == 0) {
-			[line appendString:@" right (sRGB bytes within 3 of the arithmetic here)"];
-		}
-		[self known:bad == 0 line:line];
+		[self known:all line:line];
 	}
 }
-
 @end
 
 #pragma mark a run: its frames, what they took, the checked pictures

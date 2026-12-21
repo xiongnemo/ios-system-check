@@ -55,9 +55,11 @@
   - 场景之外的已知答案（build 39），在画帧之前做一次，每项在记录里一行 `known:`：32^3 的 3D 纹理 LUT 回读它的纹素
     （read、在纹素中心用最近点和线性采样，以及在片段着色器里线性采样）；同一个颜色经五条路径（片段常量；half4 和 float4
     varying，flat 和平滑）写进 RGBA16Float 和 RG11B10Float，逐位核对；还有色调映射 / LUT 那一遍本身，用八个已知颜色，
-    带 LUT 和不带 LUT 各一次。有一项不对就判 FAIL。`lut=off`、`tonemap=off`、`bloom=off`、`vignette=off`、`fxaa=off`
-    去掉对应的那一级；每个回读的帧还另存色调映射 / LUT 那一遍的输出（`scene-0120-post.png`），记录里写 bloom 的均值和
-    最大值。
+    带 LUT 和不带 LUT 各一次。有一项不对就判 FAIL。从 build 40 起这一遍还拆开来测：每一块（原样输出输入、常量、只做
+    ACES、只做暗角、bloom 纹理、LUT、输入纹理的尺寸、bloom 的模糊和预滤波、带和不带 3D 纹理的整遍、先清目标再画）各是
+    一条管线，用同样的颜色分别写进 RGBA8Unorm_sRGB、RGBA8Unorm、RGBA16Float，每种格式一行 `known:`。
+    `lut=off`、`tonemap=off`、`bloom=off`、`vignette=off`、`fxaa=off` 去掉对应的那一级；每个回读的帧还另存
+    色调映射 / LUT 那一遍的输出（`scene-0120-post.png`），记录里写 bloom 的均值和最大值。
   - `view=` 显示某一级而不是成品画面：`hdr`（resolve 出来的场景，只做简单的色调映射：没有 bloom、LUT、暗角、FXAA）、
     `post`（色调映射 / LUT 那一遍，FXAA 之前）、`depth`、`normal`、`albedo`、`nodepth`（关掉深度测试的纯色：到底画出了
     什么）、`shadow`（阴影图集）。`resolve=opaque` 在不透明 pass 里就做 MSAA resolve，跳过透明 pass。每张画面旁边另存

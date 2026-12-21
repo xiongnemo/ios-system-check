@@ -66,9 +66,12 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     3D-texture LUT's texels read back (read, sampled nearest and linear at their centres, and linear in a fragment
     shader); one colour through five paths (a fragment constant; half4 and float4 varyings, flat and smooth) into
     RGBA16Float and RG11B10Float, exactly; and the tonemap/LUT pass itself on eight known colours, with and without
-    the LUT. A wrong one fails the run. `lut=off`, `tonemap=off`, `bloom=off`, `vignette=off` and `fxaa=off` leave
-    that stage out, and each checked frame also saves the tonemap/LUT pass's output (`scene-0120-post.png`) with the
-    bloom's mean and maximum in the log.
+    the LUT. A wrong one fails the run. Since build 40 that pass is also taken apart: each piece (the source as it is,
+    a constant, ACES alone, the vignette alone, the bloom texture, the LUT, the source's size, the bloom's blur and
+    prefilter, the whole pass with and without its 3D texture, and with the target cleared first) is a pipeline of its
+    own, run on the same colours into RGBA8Unorm_sRGB, RGBA8Unorm and RGBA16Float, a `known:` line per format.
+    `lut=off`, `tonemap=off`, `bloom=off`, `vignette=off` and `fxaa=off` leave that stage out, and each checked
+    frame also saves the tonemap/LUT pass's output (`scene-0120-post.png`) with the bloom's mean and maximum in the log.
   - `view=` shows one stage instead of the finished picture: `hdr` (the resolved scene, plainly tonemapped: no bloom,
     LUT, vignette or FXAA), `post` (the tonemap/LUT pass before FXAA), `depth`, `normal`, `albedo`, `nodepth` (flat
     colours with the depth test off: what is drawn at all), `shadow` (the shadow atlas). `resolve=opaque` resolves the
