@@ -196,14 +196,30 @@ crash_where(int signal, void *context)
 static void
 crash_signal(int signal, siginfo_t *info, void *context)
 {
+	static volatile sig_atomic_t g_in_crash;
+
 	(void)info;
+	/* (build 36) once only: on the K40 port a libdispatch trap (SIGTRAP from a brk) came back into this handler 1,936
+	 * times in a row -- returning to the brk raised it again although SA_RESETHAND should have made it fatal -- and
+	 * filled metalcheck.log with 130 MB of the same lines. A second entry ends the application at once. */
+	if (g_in_crash) {
+		_exit(128 + signal);
+	}
+	g_in_crash = 1;
 	crash_where(signal, context);
 	for (int i = 0; i < g_hooks; i++) {
 		if (g_on_signal[i] != NULL) {
 			g_on_signal[i](signal);
 		}
 	}
-	/* (SA_RESETHAND: the default action again; the signal, blocked in here, takes the application down on return) */
+	/* (SA_RESETHAND: the default action again -- and once more by hand, build 36; the signal, blocked in here, takes the
+	 * application down on return; should it come back here instead, the guard above ends it) */
+	struct sigaction dfl;
+
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	(void)sigaction(signal, &dfl, NULL);
 	raise(signal);
 }
 

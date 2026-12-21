@@ -11526,7 +11526,14 @@ test_metal_stress(MetalTest *t)
 		[outs addObject:[g_device newBufferWithLength:N * 32 options:MTLResourceStorageModeShared]];
 	}
 	MetalStressTally *tally = [MetalStressTally new];
-	dispatch_semaphore_t slots = dispatch_semaphore_create(STRESS_IN_FLIGHT), over = dispatch_semaphore_create(0);
+	/* (build 36) made at 0 and given its STRESS_IN_FLIGHT after: a semaphore made with a count traps in libdispatch
+	 * ("deallocated while in use") when it goes away below that count -- build 35's metal.stress took all its slots back
+	 * at the end and died of SIGTRAP as the function returned (12-22, the K40 port) */
+	dispatch_semaphore_t slots = dispatch_semaphore_create(0), over = dispatch_semaphore_create(0);
+
+	for (unsigned i = 0; i < STRESS_IN_FLIGHT; i++) {
+		dispatch_semaphore_signal(slots);
+	}
 	__block unsigned committed = 0;
 	__block NSString *stuck = nil;
 	CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
