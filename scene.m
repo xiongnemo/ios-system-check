@@ -34,6 +34,25 @@
 // bits), with a 64-pixel-wide PNG; one that the measured run reached is then drawn twice, and both must be the same bytes.
 // Written: Documents/scene.log (appended), scene.csv (a line a frame), scene-0120.png, scene-0600.png, scene-1200.png;
 // "scene: ..." lines on /dev/console and in NSLog. The Metal tab's Run is not changed by any of it.
+//
+// (build 38) The K40 port's first run of build 37 drew no 3D world at all -- a flat field, the UI over it -- with no
+// error anywhere, so what follows tells an application's bug from a driver's:
+//   - four known-answer patches drawn first in the opaque pass, at the left edge, read back from the resolved scene at
+//     the checked frames and compared exactly (their colours are exact in RG11B10Float): A, the depth test rejecting
+//     a patch behind one already drawn (Greater, reversed Z); B, letting one in front through; C, a patch whose
+//     corners and colour come through the scene's vertex descriptor (buffer 6, an indexed draw); D, one placed by an
+//     instance's rows in the scene's 47 KB instance buffer. The sky, drawn last at depth 0, must cover none of them;
+//     the transparent pass is scissored off their column. A wrong one is a FAIL that says what it got.
+//   - ?view=hdr (the resolved scene, plainly tonemapped: no bloom, LUT, vignette or FXAA), post (the uber pass's output
+//     before FXAA and the upscale), depth, normal, albedo, nodepth (albedo with the depth test off: what is rasterised at
+//     all), shadow (the shadow atlas); the four debug views draw the world with one debug fragment function and no sky.
+//     ?resolve=opaque: the opaque pass resolves, no transparent pass (the 4x samples are not stored and loaded again).
+//   - a thumbnail of the resolved scene as well (scene-0120-hdr.png ...) and its statistics in the log.
+//   - ?cbs=1: the whole frame in one command buffer. The port's driver takes a buffer's GPUStartTime / GPUEndTime from
+//     when it saw the work flushed (or the buffer before done) and done: a buffer's time is a completion interval, not
+//     its passes' GPU time, and when several finish together one carries the frame -- said in the log. Each frame's
+//     span (the first buffer's start to the last one's end) is given in every mode; per-pass GPU times: the driver's
+//     metal_gpu_trace=1.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -77,6 +96,25 @@
 
 static const unsigned kSceneChecks[SCENE_CHECKS] = { 120, 600, 1200 };
 static const char *const kGroupNames[SCENE_GROUPS] = { "shadow", "opaque", "transparent", "bloom", "post", "final" };
+
+/* (build 38) ?view=: what the drawable shows */
+enum { VIEW_FINAL, VIEW_HDR, VIEW_DEPTH, VIEW_NORMAL, VIEW_ALBEDO, VIEW_NODEPTH, VIEW_SHADOW, VIEW_POST, VIEW_COUNT };
+static const char *const kViewNames[VIEW_COUNT] = { "final", "hdr", "depth", "normal", "albedo", "nodepth", "shadow",
+	"post" };
+#define VIEW_DEBUG(v)           ((v) >= VIEW_DEPTH && (v) <= VIEW_NODEPTH)     /* the world drawn by fs_debug */
+
+/* the known-answer patches, in NDC at the left edge: A (depth rejects), B (depth passes), C (vertex descriptor),
+   D (instance buffer); each one colour exact in RG11B10Float */
+#define PROBES                  4
+#define PROBE_X0                -0.98f
+#define PROBE_X1                -0.84f
+#define PROBE_INSTANCE          (SCENE_INSTANCES - 1)
+static const float kProbeY[PROBES][2] = { { 0.30f, 0.40f }, { 0.16f, 0.26f }, { 0.02f, 0.12f }, { -0.12f, -0.02f } };
+static const float kProbeWant[PROBES][3] = {
+	{ 0.5f, 0.25f, 0.125f }, { 0.25f, 0.125f, 0.5f }, { 0.25f, 0.5f, 0.125f }, { 0.125f, 0.25f, 0.5f } };
+static const char *const kProbeWhat[PROBES] = {
+	"A (a patch behind one drawn: rejected by Greater)", "B (a patch in front: let through)",
+	"C (through the vertex descriptor, buffer 6, indexed)", "D (placed by the instance buffer)" };
 
 /* the world, in metres */
 #define TRACK_RX                420.0   /* the loop: an ellipse, 2.2 km round */
@@ -1281,6 +1319,113 @@ static NSString *const kSceneSource = @
 "    }\n"
 "    return float4(input.COLOR0.xyz, input.COLOR0.w * a);\n"
 "}\n"
+"\n"
+"/* ---- (build 38) what tells an application's bug from a driver's: known answers and views of the buffers ---- */\n"
+"\n"
+"/* a known-answer patch: rect (x0 y0 x1 y1, NDC) at depth.x, of one colour; info.x the instance its transform is in */\n"
+"struct Probe_Type {\n"
+"    float4 rect;\n"
+"    float4 colour;\n"
+"    float4 depth;\n"
+"    int4 info;\n"
+"};\n"
+"\n"
+"struct Mtl_ProbeOut {\n"
+"    float4 mtl_Position [[ position ]];\n"
+"    half4 COLOR0 [[ flat ]];\n"
+"};\n"
+"\n"
+"/* from the vertex number alone (no vertex descriptor, no buffers of the scene's) */\n"
+"vertex Mtl_ProbeOut vs_probe(\n"
+"    uint mtl_VertexID [[ vertex_id ]],\n"
+"    constant Probe_Type& probe [[ buffer(1) ]])\n"
+"{\n"
+"    Mtl_ProbeOut output;\n"
+"    float2 k = float2(float(mtl_VertexID & 1u), float((mtl_VertexID >> 1u) & 1u));\n"
+"    output.mtl_Position = float4(mix(probe.rect.xy, probe.rect.zw, k), probe.depth.x, 1.0);\n"
+"    output.COLOR0 = half4(probe.colour);\n"
+"    return output;\n"
+"}\n"
+"\n"
+"/* through the scene's vertex descriptor (buffer 6, an indexed draw): the corners and their colour (white) are the\n"
+"   mesh's own, in NDC */\n"
+"vertex Mtl_ProbeOut vs_probe_vd(\n"
+"    constant Probe_Type& probe [[ buffer(1) ]],\n"
+"    Mtl_VertexIn input [[ stage_in ]])\n"
+"{\n"
+"    Mtl_ProbeOut output;\n"
+"    output.mtl_Position = float4(input.POSITION0, 1.0);\n"
+"    output.COLOR0 = half4(probe.colour * float4(input.COLOR0));\n"
+"    return output;\n"
+"}\n"
+"\n"
+"/* through the scene's instance buffer (as vs_world reads it): a unit quad placed in NDC by the instance's rows */\n"
+"vertex Mtl_ProbeOut vs_probe_inst(\n"
+"    constant Probe_Type& probe [[ buffer(1) ]],\n"
+"    constant UnityInstancing_PerDraw0_Type& UnityInstancing_PerDraw0 [[ buffer(2) ]],\n"
+"    uint mtl_InstanceID [[ instance_id ]],\n"
+"    Mtl_VertexIn input [[ stage_in ]])\n"
+"{\n"
+"    Mtl_ProbeOut output;\n"
+"    int i = int(mtl_InstanceID) + probe.info.x;\n"
+"    float4 p = float4(input.POSITION0, 1.0);\n"
+"    constant float4 *R = UnityInstancing_PerDraw0.unity_Builtins0Array[i].unity_ObjectToWorldRows;\n"
+"    output.mtl_Position = float4(dot(R[0], p), dot(R[1], p), dot(R[2], p), 1.0);\n"
+"    output.COLOR0 = half4(probe.colour);\n"
+"    return output;\n"
+"}\n"
+"\n"
+"fragment half4 fs_probe(Mtl_ProbeOut input [[ stage_in ]])\n"
+"{\n"
+"    return input.COLOR0;\n"
+"}\n"
+"\n"
+"/* the debug views of the opaque pass (_View.x): 1 depth (red: the window depth x 100, reversed so near is bright;\n"
+"   green: rings every 25 m from the camera), 2 the world normal, 3 albedo-like flat colours (the draw's tint by the\n"
+"   vertex colour, a checker of the uv), 4 the same with no depth test (what is rasterised at all) */\n"
+"fragment Mtl_FragmentOut fs_debug(\n"
+"    constant FrameGlobals_Type& FrameGlobals [[ buffer(0) ]],\n"
+"    constant UnityPerDraw_Type& UnityPerDraw [[ buffer(1) ]],\n"
+"    constant int4& _View [[ buffer(4) ]],\n"
+"    Mtl_VertexOut input [[ stage_in ]])\n"
+"{\n"
+"    Mtl_FragmentOut output;\n"
+"    float3 c;\n"
+"    if (_View.x == 1) {\n"
+"        float d = length(input.TEXCOORD0 - FrameGlobals._WorldSpaceCameraPos.xyz);\n"
+"        c = float3(saturate(input.mtl_Position.z * 100.0), fract(d / 25.0), 0.15);\n"
+"    } else if (_View.x == 2) {\n"
+"        c = normalize(input.TEXCOORD1) * 0.5 + 0.5;\n"
+"    } else {\n"
+"        float2 g = floor(input.TEXCOORD2.xy * 4.0);\n"
+"        float checker = fmod(abs(g.x + g.y), 2.0) * 0.25 + 0.75;\n"
+"        c = UnityPerDraw._BaseColor.xyz * (float3(input.COLOR0.xyz) * 0.5 + 0.5) * checker;\n"
+"        c = float3(c.x * 0.6 + 0.2 * float(UnityPerDraw._DrawInfo.z), c.y, c.z * 0.6 + 0.08 * float(UnityPerDraw._DrawInfo.y));\n"
+"    }\n"
+"    output.SV_Target0 = half4(half3(c), half(1.0));\n"
+"    return output;\n"
+"}\n"
+"\n"
+"/* a buffer onto the screen as it is (_View.x): 0 as it is (the debug views), 1 the shadow atlas (raw depth, point\n"
+"   sampled), 2 the resolved scene tonemapped plainly (x / (1 + x): no bloom, no LUT, no vignette, no FXAA) */\n"
+"fragment float4 fs_view(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    sampler sampler_Point [[ sampler (0) ]],\n"
+"    sampler sampler_LinearClamp [[ sampler (1) ]],\n"
+"    texture2d<float, access::sample > _SourceTex [[ texture(0) ]] ,\n"
+"    depth2d<float, access::sample > _ShadowTex [[ texture(1) ]] ,\n"
+"    constant int4& _View [[ buffer(0) ]])\n"
+"{\n"
+"    if (_View.x == 1) {\n"
+"        float d = _ShadowTex.sample(sampler_Point, input.TEXCOORD0);\n"
+"        return float4(d, d * d, d > 0.0 ? 0.25 : 0.0, 1.0);\n"
+"    }\n"
+"    float3 c = _SourceTex.sample(sampler_LinearClamp, input.TEXCOORD0).xyz;\n"
+"    if (_View.x == 2) {\n"
+"        c = c / (1.0 + c);\n"
+"    }\n"
+"    return float4(c, 1.0);\n"
+"}\n"
 ;
 
 #pragma mark what the CPU gives the shaders (the same layout as theirs)
@@ -1322,6 +1467,11 @@ typedef struct {
 	uint32_t first, count;                  /* in the index buffer (32-bit, absolute vertex numbers) */
 } SceneRange;
 
+typedef struct {
+	simd_float4 rect, colour, depth;        /* rect x0 y0 x1 y1 in NDC; depth.x */
+	simd_int4 info;                         /* x the instance (vs_probe_inst) */
+} SceneProbe;                           /* Probe_Type */
+
 /* what a frame took (seconds) */
 typedef struct {
 	double start;                           /* its slot free: its encoding starts */
@@ -1329,6 +1479,7 @@ typedef struct {
 	double present;                         /* when its last command buffer (with the present) was committed */
 	double presented;                       /* the drawable's presentedTime; 0: never said */
 	double gpu[SCENE_GROUPS];               /* each command buffer's GPUEndTime - GPUStartTime; < 0: none */
+	double gs[SCENE_GROUPS], ge[SCENE_GROUPS];      /* ... its GPUStartTime and GPUEndTime themselves (0: none) */
 	double longest;                         /* its command buffers' longest commit to completion */
 	int status;                             /* 0, or the first status of a command buffer that did not complete */
 	unsigned frame;
@@ -1419,6 +1570,26 @@ fnv1a64(const uint8_t *p, size_t n)
 		h *= 0x100000001b3ULL;
 	}
 	return h;
+}
+
+/* one of RG11B10Float's unsigned small floats (5 bits of exponent over `bits` of mantissa), and a texel of it */
+static float
+small_float(unsigned v, unsigned bits)
+{
+	unsigned e = v >> bits, m = v & ((1u << bits) - 1);
+
+	if (e == 31) {
+		return m != 0 ? NAN : INFINITY;
+	}
+	return e == 0 ? ldexpf((float)m, -14 - (int)bits) : ldexpf((float)(m | 1u << bits), (int)e - 15 - (int)bits);
+}
+
+static void
+rg11b10(uint32_t w, float c[3])
+{
+	c[0] = small_float(w & 0x7ff, 6);
+	c[1] = small_float((w >> 11) & 0x7ff, 6);
+	c[2] = small_float(w >> 22, 5);
 }
 
 static const simd_float3 kUp = { 0, 1, 0 };
@@ -1796,6 +1967,12 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	id<MTLRenderPipelineState> _pShadow, _pShadowCut, _pShadowTrain, _pToon, _pOutline, _pBuilding, _pTerrain, _pFoliage;
 	id<MTLRenderPipelineState> _pSky, _pGlass, _pHalo, _pSmoke, _pSpark, _pPrefilter, _pBlur, _pUpsample, _pUber, _pFinal;
 	id<MTLRenderPipelineState> _pUI;
+	/* (build 38) the known answers and the views */
+	int _view;
+	BOOL _resolveOpaque;
+	id<MTLRenderPipelineState> _pProbe, _pProbeVD, _pProbeInst, _pDebugWorld, _pDebugTrain, _pView;
+	SceneRange _probeQuad, _unitQuad;
+	id<MTLDepthStencilState> _dsAlways;
 	id<MTLDepthStencilState> _dsShadow, _dsOpaque, _dsTrain, _dsSky, _dsTransparent, _dsHalo;
 	id<MTLSamplerState> _sAniso, _sClamp, _sRepeat, _sPoint;
 	id<MTLTexture> _tFacade, _tNormal, _tNoise, _tLeaf, _tGrass, _tRock, _tLivery, _tRamp, _tFont, _tSky, _tLut;
@@ -1958,6 +2135,13 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	    vertices:nil blend:0];
 	_pUI = [self pipe:@"vs_ui" fragment:@"fs_ui" colour:MTLPixelFormatBGRA8Unorm_sRGB samples:1 depth:none vertices:nil
 	    blend:1];
+	_pProbe = [self pipe:@"vs_probe" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:nil blend:0];
+	_pProbeVD = [self pipe:@"vs_probe_vd" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pProbeInst = [self pipe:@"vs_probe_inst" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pDebugWorld = [self pipe:@"vs_world" fragment:@"fs_debug" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pDebugTrain = [self pipe:@"vs_train" fragment:@"fs_debug" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pView = [self pipe:@"vs_blit" fragment:@"fs_view" colour:MTLPixelFormatBGRA8Unorm_sRGB samples:1 depth:none
+	    vertices:nil blend:0];
 	_pipelineCount++;       /* (the kernel's) */
 
 	/* reversed Z: cleared to 0, nearer is greater */
@@ -1971,6 +2155,8 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	_dsTransparent = [self depth:MTLCompareFunctionGreater write:NO stencil:MTLCompareFunctionAlways
 	    pass:MTLStencilOperationKeep];
 	_dsHalo = [self depth:MTLCompareFunctionGreater write:NO stencil:MTLCompareFunctionNotEqual
+	    pass:MTLStencilOperationKeep];
+	_dsAlways = [self depth:MTLCompareFunctionAlways write:NO stencil:MTLCompareFunctionAlways
 	    pass:MTLStencilOperationKeep];
 
 	MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
@@ -2048,6 +2234,28 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	mesh_card(&m, (simd_float3){ -1.53f, 2.65f, 0 }, (simd_float3){ 0, 0, 8.6f }, (simd_float3){ 0, 0.5f, 0 },
 	    (simd_float3){ -1, 0, 0 }, (simd_float2){ 0, 0 }, (simd_float2){ 1, 1 }, plain);
 	_glass = mesh_since(&m, first);
+	/* (build 38) the known answers' meshes: patch C's corners in NDC at depth 0.5, white (the vertex descriptor's own);
+	   a unit quad for patch D, which the instance's rows place */
+	{
+		const uint8_t white[4] = { 255, 255, 255, 255 };
+		const float y0 = kProbeY[2][0], y1 = kProbeY[2][1];
+		uint32_t q[4];
+
+		first = m.ni;
+		q[0] = mesh_vertex(&m, (simd_float3){ PROBE_X0, y0, 0.5f }, kUp, (simd_float2){ 0, 0 }, white);
+		q[1] = mesh_vertex(&m, (simd_float3){ PROBE_X1, y0, 0.5f }, kUp, (simd_float2){ 1, 0 }, white);
+		q[2] = mesh_vertex(&m, (simd_float3){ PROBE_X1, y1, 0.5f }, kUp, (simd_float2){ 1, 1 }, white);
+		q[3] = mesh_vertex(&m, (simd_float3){ PROBE_X0, y1, 0.5f }, kUp, (simd_float2){ 0, 1 }, white);
+		mesh_quad(&m, q[0], q[1], q[2], q[3]);
+		_probeQuad = mesh_since(&m, first);
+		first = m.ni;
+		q[0] = mesh_vertex(&m, (simd_float3){ 0, 0, 0 }, kUp, (simd_float2){ 0, 0 }, white);
+		q[1] = mesh_vertex(&m, (simd_float3){ 1, 0, 0 }, kUp, (simd_float2){ 1, 0 }, white);
+		q[2] = mesh_vertex(&m, (simd_float3){ 1, 1, 0 }, kUp, (simd_float2){ 1, 1 }, white);
+		q[3] = mesh_vertex(&m, (simd_float3){ 0, 1, 0 }, kUp, (simd_float2){ 0, 1 }, white);
+		mesh_quad(&m, q[0], q[1], q[2], q[3]);
+		_unitQuad = mesh_since(&m, first);
+	}
 	/* the ground: 4 x 4 chunks of 400 m, 33 x 33 vertices each */
 	for (int c = 0; c < 16; c++) {
 		float x0 = -800 + (float)(c % 4) * 400, z0 = -800 + (float)(c / 4) * 400;
@@ -2159,6 +2367,10 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 		    ((simd_float3){ 1, 1, 1 }), ((simd_float4){ 0, 0, 0, 0 }));
 	}
 #undef PLACE
+	/* (build 38) patch D's: the unit quad onto its rectangle in NDC, at depth 0.5 */
+	in[PROBE_INSTANCE].rows[0] = (simd_float4){ PROBE_X1 - PROBE_X0, 0, 0, PROBE_X0 };
+	in[PROBE_INSTANCE].rows[1] = (simd_float4){ 0, kProbeY[3][1] - kProbeY[3][0], 0, kProbeY[3][0] };
+	in[PROBE_INSTANCE].rows[2] = (simd_float4){ 0, 0, 0, 0.5f };
 	for (int d = 0; d < 16; d++) {
 		_buildingTint[d] = (simd_float4){ 0.84f + 0.16f * r01(30000u + d), 0.82f + 0.15f * r01(30100u + d),
 		    0.80f + 0.16f * r01(30200u + d), 1 };
@@ -2863,7 +3075,8 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 
 	p.colorAttachments[0].texture = _msaaColour;
 	p.colorAttachments[0].loadAction = MTLLoadActionClear;
-	p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	p.colorAttachments[0].clearColor = VIEW_DEBUG(_view) ? MTLClearColorMake(0.02, 0.03, 0.08, 1) :
+	    MTLClearColorMake(0, 0, 0, 1);
 	p.colorAttachments[0].storeAction = MTLStoreActionStore;
 	p.depthAttachment.texture = _msaaDepth;
 	p.depthAttachment.loadAction = MTLLoadActionClear;
@@ -2873,9 +3086,37 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	p.stencilAttachment.loadAction = MTLLoadActionClear;
 	p.stencilAttachment.clearStencil = 0;
 	p.stencilAttachment.storeAction = MTLStoreActionStore;
+	if (_resolveOpaque) {
+		/* (?resolve=opaque) resolved here: the samples not stored, no transparent pass */
+		p.colorAttachments[0].resolveTexture = _hdr;
+		p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		p.depthAttachment.storeAction = MTLStoreActionDontCare;
+		p.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	}
 	e = [b renderCommandEncoderWithDescriptor:p];
 	e.label = @"scene.opaque";
 	[self bindWorld:e slot:slot];
+	[self probes:e];
+	if (VIEW_DEBUG(_view)) {
+		/* the debug views: the world through one debug fragment function, no outline, no sky */
+		const simd_int4 mode = { _view == VIEW_DEPTH ? 1 : _view == VIEW_NORMAL ? 2 : 3, 0, 0, 0 };
+
+		[e setFragmentBytes:&mode length:sizeof(mode) atIndex:4];
+		[e setDepthStencilState:_view == VIEW_NODEPTH ? _dsAlways : _dsOpaque];
+		[e setCullMode:MTLCullModeBack];
+		[e setRenderPipelineState:_pDebugTrain];
+		[self cars:e cascade:0 outline:0 glass:NO slot:slot bound:&bound];
+		[e setRenderPipelineState:_pDebugWorld];
+		[self buildings:e cascade:0 slot:slot bound:&bound];
+		[self poles:e cascade:0 slot:slot bound:&bound];
+		[self track:e slot:slot bound:&bound];
+		[self ground:e cascade:0 slot:slot bound:&bound];
+		[e setCullMode:MTLCullModeNone];
+		[self trees:e cascade:0 slot:slot bound:&bound];
+		[e endEncoding];
+		return;
+	}
+	[e setCullMode:MTLCullModeBack];
 	/* the train first (near, as an engine sorts), writing 1 into the stencil; then its outline, front faces culled */
 	[e setRenderPipelineState:_pToon];
 	[e setDepthStencilState:_dsTrain];
@@ -2909,12 +3150,58 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	[e endEncoding];
 }
 
+/* (build 38) one known-answer patch: rectangle k of kProbeY, one colour, at depth z (vs_probe: the vertex number alone) */
+- (void)probe:(id<MTLRenderCommandEncoder>)e at:(int)k colour:(const float *)c depth:(float)z
+{
+	SceneProbe p = { { PROBE_X0, kProbeY[k][0], PROBE_X1, kProbeY[k][1] }, { c[0], c[1], c[2], 1 }, { z, 0, 0, 0 },
+	    { 0, 0, 0, 0 } };
+
+	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+}
+
+/*
+ * (build 38) The known answers, first in the opaque pass (before any draw binds the frame's ring at buffer 1), with the
+ * train's state -- Greater with writes, the stencil set to 1 (the halos' test) -- and no culling: A at 0.5 then a
+ * patch behind it at 0.25, which must not show; B at 0.5 then one in front at 0.75, which must; C through the vertex
+ * descriptor; D through the instance buffer. The sky, last at depth 0, must cover none of them.
+ */
+- (void)probes:(id<MTLRenderCommandEncoder>)e
+{
+	static const float other[3] = { 0.125f, 0.5f, 0.25f };
+	SceneProbe p = { { 0, 0, 0, 0 }, { kProbeWant[2][0], kProbeWant[2][1], kProbeWant[2][2], 1 }, { 0.5f, 0, 0, 0 },
+	    { 0, 0, 0, 0 } };
+
+	[e setDepthStencilState:_dsTrain];
+	[e setStencilReferenceValue:1];
+	[e setCullMode:MTLCullModeNone];
+	[e setRenderPipelineState:_pProbe];
+	[self probe:e at:0 colour:kProbeWant[0] depth:0.5f];
+	[self probe:e at:0 colour:other depth:0.25f];
+	[self probe:e at:1 colour:kProbeWant[0] depth:0.5f];
+	[self probe:e at:1 colour:kProbeWant[1] depth:0.75f];
+	[e setRenderPipelineState:_pProbeVD];
+	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_probeQuad.count indexType:MTLIndexTypeUInt32
+	    indexBuffer:_indices indexBufferOffset:_probeQuad.first * sizeof(uint32_t) instanceCount:1];
+	p.colour = (simd_float4){ kProbeWant[3][0], kProbeWant[3][1], kProbeWant[3][2], 1 };
+	p.info.x = PROBE_INSTANCE;
+	[e setRenderPipelineState:_pProbeInst];
+	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_unitQuad.count indexType:MTLIndexTypeUInt32
+	    indexBuffer:_indices indexBufferOffset:_unitQuad.first * sizeof(uint32_t) instanceCount:1];
+}
+
 - (void)encodeTransparent:(id<MTLCommandBuffer>)b slot:(unsigned)slot
 {
 	MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
 	id<MTLRenderCommandEncoder> e;
 	BOOL bound = NO;
+	const NSUInteger sx = (NSUInteger)ceil((1 - 0.82) / 2 * _rw);    /* (the probes' column left out) */
 
+	if (_resolveOpaque) {
+		return;
+	}
 	p.colorAttachments[0].texture = _msaaColour;
 	p.colorAttachments[0].resolveTexture = _hdr;
 	p.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -2927,7 +3214,13 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	p.stencilAttachment.storeAction = MTLStoreActionDontCare;
 	e = [b renderCommandEncoderWithDescriptor:p];
 	e.label = @"scene.transparent";
+	if (VIEW_DEBUG(_view)) {
+		/* (the debug views: the samples loaded and resolved, nothing drawn over them) */
+		[e endEncoding];
+		return;
+	}
 	[self bindWorld:e slot:slot];
+	[e setScissorRect:(MTLScissorRect){ sx, 0, _rw - sx, _rh }];
 	[e setRenderPipelineState:_pGlass];
 	[e setDepthStencilState:_dsTransparent];
 	[self cars:e cascade:0 outline:0 glass:YES slot:slot bound:&bound];
@@ -2971,6 +3264,9 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 
 - (void)encodeBloom:(id<MTLCommandBuffer>)b
 {
+	if (_view != VIEW_FINAL && _view != VIEW_POST) {
+		return;         /* (a view shows a buffer as it is: no post) */
+	}
 	[self blit:b into:_down[0] pipe:_pPrefilter from:_hdr and:nil params:(simd_float4){ 1.0f, 0.5f, 60000, 0 }
 	    label:@"scene.bloom.prefilter"];
 	for (int i = 1; i < SCENE_BLOOM; i++) {
@@ -2991,6 +3287,9 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	id<MTLRenderCommandEncoder> e;
 	const simd_float4 params = { 1.0f, 0.6f, 0.35f, SCENE_LUT }, tint = { 1.0f, 0.95f, 0.9f, 1 };
 
+	if (_view != VIEW_FINAL && _view != VIEW_POST) {
+		return;
+	}
 	p.colorAttachments[0].texture = _ldr;
 	p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
 	p.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -3040,10 +3339,22 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	p.colorAttachments[0].storeAction = MTLStoreActionStore;
 	e = [b renderCommandEncoderWithDescriptor:p];
 	e.label = label;
-	[e setRenderPipelineState:_pFinal];
-	[e setFragmentTexture:_ldr atIndex:0];
-	[e setFragmentSamplerState:_sClamp atIndex:1];
-	[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
+	if (_view == VIEW_FINAL) {
+		[e setRenderPipelineState:_pFinal];
+		[e setFragmentTexture:_ldr atIndex:0];
+		[e setFragmentSamplerState:_sClamp atIndex:1];
+		[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
+	} else {
+		/* (a view: the resolved scene, the shadow atlas, or the post pass's output before FXAA, as it is) */
+		const simd_int4 mode = { _view == VIEW_SHADOW ? 1 : _view == VIEW_HDR ? 2 : 0, 0, 0, 0 };
+
+		[e setRenderPipelineState:_pView];
+		[e setFragmentTexture:_view == VIEW_POST ? _ldr : _hdr atIndex:0];
+		[e setFragmentTexture:_shadow atIndex:1];
+		[e setFragmentSamplerState:_sPoint atIndex:0];
+		[e setFragmentSamplerState:_sClamp atIndex:1];
+		[e setFragmentBytes:&mode length:sizeof(mode) atIndex:0];
+	}
 	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[e setRenderPipelineState:_pUI];
 	[e setVertexBuffer:_ui[slot] offset:0 atIndex:0];
@@ -3063,7 +3374,8 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	SceneRenderer *_r;
 	CAMetalLayer *_layer;
 	double _seconds;
-	BOOL _split, _stuck;
+	int _cbs;                               /* command buffers a frame: 6 (one a part), 2, 1 */
+	BOOL _stuck;
 	SceneFrame *_rec;
 	unsigned _recCount, _recRoom, _seq;
 	dispatch_semaphore_t _slots;
@@ -3077,18 +3389,24 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	BOOL _have[SCENE_CHECKS][2];
 	NSData *_thumb[SCENE_CHECKS];
 	unsigned _thumbW, _thumbH;
+	/* (build 38) the known answers of each readback, and the resolved scene's thumbnail and numbers */
+	NSString *_probeText[SCENE_CHECKS][2];
+	BOOL _probeRight[SCENE_CHECKS][2];
+	NSData *_hdrThumb[SCENE_CHECKS];
+	NSString *_hdrStats[SCENE_CHECKS];
+	unsigned _hdrThumbH;
 }
 @end
 
 @implementation SceneRun
 
-- (instancetype)initWithRenderer:(SceneRenderer *)r layer:(CAMetalLayer *)layer seconds:(double)seconds split:(BOOL)split
+- (instancetype)initWithRenderer:(SceneRenderer *)r layer:(CAMetalLayer *)layer seconds:(double)seconds cbs:(int)cbs
 {
 	if ((self = [super init]) != nil) {
 		_r = r;
 		_layer = layer;
 		_seconds = seconds;
-		_split = split;
+		_cbs = cbs;
 		_recRoom = (unsigned)((SCENE_WARMUP + seconds) * SCENE_FPS_ROOM) + 16 + SCENE_CHECKS;
 		_rec = calloc(_recRoom, sizeof(*_rec));
 		/* (made at 0 and given its slots after: a semaphore made with a count traps in libdispatch when it goes away
@@ -3100,6 +3418,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		_hashQueue = dispatch_queue_create("scene.hash", DISPATCH_QUEUE_SERIAL);
 		_thumbW = 64;
 		_thumbH = (unsigned)lround(64.0 * r->_sh / r->_sw);
+		_hdrThumbH = (unsigned)lround(64.0 * r->_rh / r->_rw);
 	}
 	return self;
 }
@@ -3120,6 +3439,8 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		double took = CACurrentMediaTime() - at, start = done.GPUStartTime, end = done.GPUEndTime;
 
 		rec->gpu[g] = start > 0 && end >= start ? end - start : -1;
+		rec->gs[g] = start > 0 && end >= start ? start : 0;
+		rec->ge[g] = start > 0 && end >= start ? end : 0;
 		@synchronized (self) {
 			self->_completed++;
 			rec->longest = fmax(rec->longest, took);
@@ -3181,12 +3502,105 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 			}
 			thumb = t;
 		}
+
+		/* (build 38) the resolved scene: the known answers, exactly; a thumbnail (x / (1 + x), sRGB); its numbers */
+		const unsigned rw = self->_r->_rw, rh = self->_r->_rh;
+		const uint32_t *words = scene.contents;
+		NSMutableString *probes = [NSMutableString string];
+		BOOL right = YES;
+
+		for (int k = 0; k < PROBES; k++) {
+			unsigned cx = (unsigned)(((PROBE_X0 + PROBE_X1) * 0.5f + 1) * 0.5f * rw);
+			unsigned cy = (unsigned)((1 - (kProbeY[k][0] + kProbeY[k][1]) * 0.5f) * 0.5f * rh), bad = 0;
+			float got[3] = { 0, 0, 0 };
+
+			for (unsigned y = cy - 2; y <= cy + 2; y++) {
+				for (unsigned x = cx - 2; x <= cx + 2; x++) {
+					float c[3];
+
+					rg11b10(words[(size_t)y * rw + x], c);
+					if (c[0] != kProbeWant[k][0] || c[1] != kProbeWant[k][1] || c[2] != kProbeWant[k][2]) {
+						if (bad++ == 0) {
+							memcpy(got, c, sizeof(got));
+						}
+					}
+				}
+			}
+			if (bad != 0) {
+				right = NO;
+				[probes appendFormat:@"%s%s WRONG: %u of 25 pixels at (%u, %u), the first %.4g %.4g %.4g, want %.4g "
+				    "%.4g %.4g", probes.length != 0 ? "; " : "", kProbeWhat[k], bad, cx, cy, got[0], got[1], got[2],
+				    kProbeWant[k][0], kProbeWant[k][1], kProbeWant[k][2]];
+			}
+		}
+		if (right) {
+			[probes appendString:@"the four known answers (A depth rejects, B depth passes, C vertex descriptor, D "
+			    "instance buffer) right"];
+		}
+
+		const unsigned tw = self->_thumbW, th = self->_hdrThumbH;
+		NSMutableData *hdrThumb = [NSMutableData dataWithLength:tw * th * 4];
+		uint8_t *o = hdrThumb.mutableBytes;
+		double mean[3] = { 0, 0, 0 }, lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { 0, 0, 0 };
+		unsigned long nonfinite = 0, differ = 0;
+		const uint32_t centre = words[(size_t)(rh / 2) * rw + rw / 2];
+
+		for (size_t i = 0; i < (size_t)rw * rh; i++) {
+			float c[3];
+
+			rg11b10(words[i], c);
+			differ += words[i] != centre;
+			for (int ch = 0; ch < 3; ch++) {
+				if (!isfinite(c[ch])) {
+					nonfinite++;
+					continue;
+				}
+				mean[ch] += c[ch];
+				lo[ch] = fmin(lo[ch], c[ch]);
+				hi[ch] = fmax(hi[ch], c[ch]);
+			}
+		}
+		for (unsigned y = 0; y < th; y++) {
+			for (unsigned x = 0; x < tw; x++) {
+				unsigned x0 = x * rw / tw, x1 = MAX(x0 + 1, (x + 1) * rw / tw), y0 = y * rh / th;
+				unsigned y1 = MAX(y0 + 1, (y + 1) * rh / th), n = 0;
+				double sum[3] = { 0, 0, 0 };
+
+				for (unsigned yy = y0; yy < y1; yy++) {
+					for (unsigned xx = x0; xx < x1; xx++, n++) {
+						float c[3];
+
+						rg11b10(words[(size_t)yy * rw + xx], c);
+						for (int ch = 0; ch < 3; ch++) {
+							sum[ch] += isfinite(c[ch]) ? c[ch] : 0;
+						}
+					}
+				}
+				for (int ch = 0; ch < 3; ch++) {
+					double v = sum[ch] / n;
+
+					v = v / (1 + v);
+					v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
+					o[(y * tw + x) * 4 + ch] = u8((float)(v * 255));
+				}
+				o[(y * tw + x) * 4 + 3] = 255;
+			}
+		}
+		NSString *stats = [NSString stringWithFormat:@"the resolved scene: mean %.3f %.3f %.3f, min %.3g %.3g %.3g, max "
+		    "%.3g %.3g %.3g, %lu not finite, %.1f%% of its pixels not the centre's", mean[0] / ((double)rw * rh),
+		    mean[1] / ((double)rw * rh), mean[2] / ((double)rw * rh), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], nonfinite,
+		    100.0 * differ / ((double)rw * rh)];
+
 		@synchronized (self) {
 			self->_hashFinal[check][again] = hf;
 			self->_hashScene[check][again] = hs;
 			self->_have[check][again] = status == MTLCommandBufferStatusCompleted;
+			self->_probeText[check][again] = probes;
+			self->_probeRight[check][again] = right;
 			if (thumb != nil) {
 				self->_thumb[check] = thumb;
+				self->_hdrThumb[check] = hdrThumb;
+				self->_hdrStats[check] = stats;
 			}
 		}
 	});
@@ -3233,24 +3647,27 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		for (int g = 0; g < 5; g++) {
 			if (b == nil) {
 				b = [r->_queue commandBuffer];
-				b.label = _split ? [NSString stringWithFormat:@"scene.%s %u", kGroupNames[g], index] :
-				    [NSString stringWithFormat:@"scene.scene %u", index];
+				b.label = _cbs == 6 ? [NSString stringWithFormat:@"scene.%s %u", kGroupNames[g], index] :
+				    [NSString stringWithFormat:@"scene.%s %u", _cbs == 2 ? "scene" : "frame", index];
 			}
 			[r encodeGroup:g into:b slot:slot];
-			if (_split) {
+			if (_cbs == 6) {
 				[self commit:b group:g record:rec last:NO];
 				b = nil;
 			}
 		}
-		if (b != nil) {
+		if (_cbs == 2) {
 			[self commit:b group:0 record:rec last:NO];
+			b = nil;
 		}
-		/* the drawable as late as a game takes it */
+		/* the drawable as late as a game takes it (cbs=1: into the same command buffer) */
 		t2 = CACurrentMediaTime();
 		drawable = [_layer nextDrawable];
 		rec->drawable_wait = CACurrentMediaTime() - t2;
-		b = [r->_queue commandBuffer];
-		b.label = [NSString stringWithFormat:@"scene.final %u", index];
+		if (b == nil) {
+			b = [r->_queue commandBuffer];
+			b.label = [NSString stringWithFormat:@"scene.final %u", index];
+		}
 		if (drawable != nil) {
 			[r encodeFinal:b into:drawable.texture slot:slot label:@"scene.final"];
 		} else {
@@ -3284,7 +3701,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 			}];
 			[b presentDrawable:drawable];
 		}
-		[self commit:b group:SCENE_GROUPS - 1 record:rec last:YES];
+		[self commit:b group:_cbs == 1 ? 0 : SCENE_GROUPS - 1 record:rec last:YES];
 		rec->present = CACurrentMediaTime();
 		rec->encode = rec->present - t1 - rec->drawable_wait;
 	}
@@ -3379,11 +3796,58 @@ ms(double s)
 	return [self percentile:0.5 of:field count:count];
 }
 
-/* the numbers, the CSV, the pictures, the verdict: said, written, and returned for the tab (*images: the thumbnails) */
+/* whether group g has a command buffer of its own (its GPU time) with cbs command buffers a frame, and its name */
+static BOOL
+group_timed(int cbs, int g)
+{
+	return cbs == 6 || g == 0 || (cbs == 2 && g == SCENE_GROUPS - 1);
+}
+
+static const char *
+group_name(int cbs, int g)
+{
+	return g == 0 && cbs != 6 ? (cbs == 2 ? "scene" : "frame") : kGroupNames[g];
+}
+
+/* a frame's GPU span: its first command buffer's GPUStartTime to its last one's GPUEndTime (s); < 0: none */
+static double
+gpu_span(const SceneFrame *f)
+{
+	double s = 0, e = 0;
+
+	for (int g = 0; g < SCENE_GROUPS; g++) {
+		if (f->gs[g] > 0) {
+			s = s == 0 ? f->gs[g] : fmin(s, f->gs[g]);
+			e = fmax(e, f->ge[g]);
+		}
+	}
+	return s > 0 && e >= s ? e - s : -1;
+}
+
+/* RGBA8 (sRGB) into Documents/name; the image */
+static UIImage *
+png_save(NSData *rgba, unsigned w, unsigned h, NSString *name)
+{
+	CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
+	CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, cs, kCGBitmapByteOrderDefault | kCGImageAlphaNoneSkipLast,
+	    provider, NULL, false, kCGRenderingIntentDefault);
+	UIImage *ui = [UIImage imageWithCGImage:image];
+
+	[UIImagePNGRepresentation(ui) writeToFile:docs_path(name) atomically:YES];
+	CGImageRelease(image);
+	CGDataProviderRelease(provider);
+	CGColorSpaceRelease(cs);
+	return ui;
+}
+
+/* the numbers, the CSV, the pictures, the verdict: said, written, and returned for the tab (*images: the thumbnails,
+   the final pictures' then the resolved scene's) */
 - (NSString *)reportWith:(NSString *)setup images:(NSMutableArray<UIImage *> *)images
 {
 	NSMutableString *text = [NSMutableString string];
 	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSMutableArray<UIImage *> *scenes = [NSMutableArray array];
 	SceneRenderer *r = _r;
 	double *ft = malloc(sizeof(double) * (_recCount + 1)), first = -1, last = -1, fps = 0;
 	int nf = 0, measured = 0;
@@ -3408,7 +3872,7 @@ ms(double s)
 	double fmax = ms(percentile(ft, nf, 1.0));
 
 	free(ft);
-	double gpu[SCENE_GROUPS], gpu95[SCENE_GROUPS], sum = 0;
+	double gpu[SCENE_GROUPS], gpu95[SCENE_GROUPS];
 	int ngpu = 0;
 
 	for (int g = 0; g < SCENE_GROUPS; g++) {
@@ -3416,20 +3880,9 @@ ms(double s)
 
 		gpu[g] = [self median:field count:g == 0 ? &ngpu : NULL];
 		gpu95[g] = [self percentile:0.95 of:field count:NULL];
-		sum += gpu[g] > 0 ? gpu[g] : 0;
 	}
-	double gsum = [self median:^double (const SceneFrame *f) {
-		double s = 0;
-		BOOL any = NO;
-
-		for (int g = 0; g < SCENE_GROUPS; g++) {
-			if (f->gpu[g] >= 0) {
-				s += f->gpu[g];
-				any = YES;
-			}
-		}
-		return any ? s : -1;
-	} count:NULL];
+	double span = [self median:^double (const SceneFrame *f) { return gpu_span(f); } count:NULL];
+	double span95 = [self percentile:0.95 of:^double (const SceneFrame *f) { return gpu_span(f); } count:NULL];
 	double encode = [self median:^double (const SceneFrame *f) { return f->encode; } count:NULL];
 	double dwait = [self median:^double (const SceneFrame *f) { return f->drawable_wait; } count:NULL];
 	double swait = [self median:^double (const SceneFrame *f) { return f->slot_wait; } count:NULL];
@@ -3444,17 +3897,14 @@ ms(double s)
 		NSMutableString *csv = [NSMutableString stringWithString:@"frame,phase,t_s,frame_ms,slot_wait_ms,drawable_wait_ms,"
 		    "encode_ms"];
 
-		if (_split) {
-			for (int g = 0; g < SCENE_GROUPS; g++) {
-				[csv appendFormat:@",gpu_%s_ms", kGroupNames[g]];
+		for (int g = 0; g < SCENE_GROUPS; g++) {
+			if (group_timed(_cbs, g)) {
+				[csv appendFormat:@",gpu_%s_ms", group_name(_cbs, g)];
 			}
-		} else {
-			[csv appendString:@",gpu_scene_ms,gpu_final_ms"];
 		}
-		[csv appendString:@",gpu_sum_ms,longest_ms,presented_ms,drawable,status,capture\n"];
+		[csv appendString:@",gpu_span_ms,longest_ms,presented_ms,drawable,status,capture\n"];
 		for (unsigned i = 0; i < _recCount; i++) {
 			const SceneFrame *f = &_rec[i];
-			double s = 0;
 
 			[csv appendFormat:@"%u,%s,%.4f,", f->frame, f->phase == 0 ? "warmup" : f->phase == 1 ? "run" : "check",
 			    f->start - _began];
@@ -3463,17 +3913,20 @@ ms(double s)
 			}
 			[csv appendFormat:@",%.3f,%.3f,%.3f", ms(f->slot_wait), ms(f->drawable_wait), ms(f->encode)];
 			for (int g = 0; g < SCENE_GROUPS; g++) {
-				if (!_split && g != 0 && g != SCENE_GROUPS - 1) {
+				if (!group_timed(_cbs, g)) {
 					continue;
 				}
 				if (f->gpu[g] >= 0) {
 					[csv appendFormat:@",%.3f", ms(f->gpu[g])];
-					s += f->gpu[g];
 				} else {
 					[csv appendString:@","];
 				}
 			}
-			[csv appendFormat:@",%.3f,%.3f,", ms(s), ms(f->longest)];
+			[csv appendString:@","];
+			if (gpu_span(f) >= 0) {
+				[csv appendFormat:@"%.3f", ms(gpu_span(f))];
+			}
+			[csv appendFormat:@",%.3f,", ms(f->longest)];
 			if (i > 0 && f->presented > 0 && _rec[i - 1].presented > 0) {
 				[csv appendFormat:@"%.3f", ms(f->presented - _rec[i - 1].presented)];
 			}
@@ -3482,9 +3935,10 @@ ms(double s)
 		[csv writeToFile:docs_path(@"scene.csv") atomically:YES encoding:NSUTF8StringEncoding error:nil];
 	}
 
-	/* the checked frames: hashes, pictures, and the same bytes when one was drawn twice */
+	/* the checked frames: hashes, the known answers, pictures, and the same bytes when one was drawn twice */
 	for (int c = 0; c < SCENE_CHECKS; c++) {
 		NSString *name = [NSString stringWithFormat:@"scene-%04u.png", kSceneChecks[c]];
+		NSString *hdrName = [NSString stringWithFormat:@"scene-%04u-hdr.png", kSceneChecks[c]];
 
 		if (!_have[c][1]) {
 			[bad addObject:[NSString stringWithFormat:@"frame %u not read back", kSceneChecks[c]]];
@@ -3506,22 +3960,31 @@ ms(double s)
 			[line appendString:@"; not reached in the run"];
 		}
 		if (_thumb[c] != nil) {
-			CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-			CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)_thumb[c]);
-			CGImageRef image = CGImageCreate(_thumbW, _thumbH, 8, 32, _thumbW * 4, cs,
-			    kCGBitmapByteOrderDefault | kCGImageAlphaNoneSkipLast, provider, NULL, false, kCGRenderingIntentDefault);
-			UIImage *ui = [UIImage imageWithCGImage:image];
-
-			[UIImagePNGRepresentation(ui) writeToFile:docs_path(name) atomically:YES];
-			[images addObject:ui];
-			CGImageRelease(image);
-			CGDataProviderRelease(provider);
-			CGColorSpaceRelease(cs);
+			[images addObject:png_save(_thumb[c], _thumbW, _thumbH, name)];
 			[line appendFormat:@"; Documents/%@", name];
+		}
+		if (_hdrThumb[c] != nil) {
+			[scenes addObject:png_save(_hdrThumb[c], _thumbW, _hdrThumbH, hdrName)];
+			[line appendFormat:@", %@", hdrName];
 		}
 		say(@"%@", line);
 		[text appendFormat:@"%@\n", line];
+		for (int again = 1; again >= 0; again--) {
+			if (!_have[c][again]) {
+				continue;
+			}
+			say(@"frame %u%s: %@", kSceneChecks[c], again ? "" : " (in the run)", _probeText[c][again]);
+			if (!_probeRight[c][again]) {
+				[bad addObject:[NSString stringWithFormat:@"frame %u%s: %@", kSceneChecks[c], again ? "" : " (in the run)",
+				    _probeText[c][again]]];
+			}
+		}
+		if (_hdrStats[c] != nil) {
+			say(@"frame %u: %@", kSceneChecks[c], _hdrStats[c]);
+			[text appendFormat:@"%@\n", _hdrStats[c]];
+		}
 	}
+	[images addObjectsFromArray:scenes];
 	if (_stuck) {
 		[bad insertObject:[NSString stringWithFormat:@"a frame not back in %.0f s (the GPU hung?)", SCENE_STUCK_S] atIndex:0];
 	}
@@ -3539,35 +4002,40 @@ ms(double s)
 	NSMutableString *gpuText = [NSMutableString string], *gpu95Text = [NSMutableString string];
 
 	for (int g = 0; g < SCENE_GROUPS; g++) {
-		const char *name = !_split && g == 0 ? "scene" : kGroupNames[g];
-
-		if (!_split && g != 0 && g != SCENE_GROUPS - 1) {
+		if (!group_timed(_cbs, g)) {
 			continue;
 		}
-		[gpuText appendFormat:@"%s%s %.2f", gpuText.length != 0 ? " " : "", name, gpu[g]];
-		[gpu95Text appendFormat:@"%s%s %.2f", gpu95Text.length != 0 ? " " : "", name, gpu95[g]];
+		[gpuText appendFormat:@"%s%s %.2f", gpuText.length != 0 ? " " : "", group_name(_cbs, g), gpu[g]];
+		[gpu95Text appendFormat:@"%s%s %.2f", gpu95Text.length != 0 ? " " : "", group_name(_cbs, g), gpu95[g]];
 	}
 	NSString *summary = [NSString stringWithFormat:@"%@ %.1f s, %d frames, %.1f fps; frame ms p50 %.1f p95 %.1f p99 %.1f "
-	    "max %.1f; GPU ms (median) %@ = %.1f (a frame's sum %.1f); encode %.2f ms, drawable wait %.2f ms, slot wait %.2f "
-	    "ms; %u errors, %u over %.0f s, %u without a drawable; %ux%u 4x of %ux%u, %s",
-	    bad.count == 0 ? @"PASS" : @"FAIL", _measuredEnd - _began - SCENE_WARMUP, measured, fps, p50, p95, p99, fmax,
-	    gpuText, sum, gsum, encode, dwait, swait, _errors, _slow, SCENE_SLOW_S, noDrawable, r->_rw, r->_rh, r->_sw, r->_sh,
-	    _split ? "a command buffer a pass" : "two command buffers a frame"];
+	    "max %.1f; GPU ms (median) a frame's span %.1f, per command buffer %@; encode %.2f ms, drawable wait %.2f ms, slot "
+	    "wait %.2f ms; %u errors, %u over %.0f s, %u without a drawable; %ux%u 4x of %ux%u, view %s%s, %d command "
+	    "buffer%s a frame", bad.count == 0 ? @"PASS" : @"FAIL", _measuredEnd - _began - SCENE_WARMUP, measured, fps, p50,
+	    p95, p99, fmax, span, gpuText, encode, dwait, swait, _errors, _slow, SCENE_SLOW_S, noDrawable, r->_rw, r->_rh,
+	    r->_sw, r->_sh, kViewNames[r->_view], r->_resolveOpaque ? ", resolved in the opaque pass" : "", _cbs,
+	    _cbs == 1 ? "" : "s"];
 
 	say(@"%@", summary);
-	say(@"GPU ms p95: %@; encode p95 %.2f ms, drawable wait p95 %.2f ms", gpu95Text,
-	    [self percentile:0.95 of:^double (const SceneFrame *f) { return f->encode; } count:NULL],
+	say(@"GPU ms p95: a frame's span %.2f, per command buffer %@; encode p95 %.2f ms, drawable wait p95 %.2f ms", span95,
+	    gpu95Text, [self percentile:0.95 of:^double (const SceneFrame *f) { return f->encode; } count:NULL],
 	    [self percentile:0.95 of:^double (const SceneFrame *f) { return f->drawable_wait; } count:NULL]);
 	if (ngpu == 0 && measured > 0) {
 		say(@"(no GPU times: the command buffers gave GPUStartTime / GPUEndTime 0)");
+	} else if ([r->_dev.name rangeOfString:@"Adreno"].location != NSNotFound && _cbs != 1) {
+		say(@"(the GPU times per command buffer are not the passes' own on this driver: it takes a buffer's GPUStartTime "
+		    "from when it flushed the work or saw the buffer before it done, and its GPUEndTime from when it saw it done "
+		    "-- a completion interval, and where several buffers finish together one carries the frame. The frame's span "
+		    "is right; per-pass GPU times: the driver's metal_gpu_trace=1; ?cbs=1 times the frame as one buffer)");
 	}
 	if (bad.count != 0) {
 		say(@"FAIL: %@", [bad componentsJoinedByString:@"; "]);
 	}
-	say(@"done: Documents/scene.log, scene.csv (%u frames), scene-*.png (%ux%u); %@", _recCount, _thumbW, _thumbH, setup);
+	say(@"done: Documents/scene.log, scene.csv (%u frames), scene-*.png (%ux%u, the resolved scene's %ux%u); %@",
+	    _recCount, _thumbW, _thumbH, _thumbW, _hdrThumbH, setup);
 	[text insertString:[NSString stringWithFormat:@"%@\n%@\n\n", summary, bad.count != 0 ? [NSString
 	    stringWithFormat:@"FAIL: %@\n", [bad componentsJoinedByString:@"; "]] : @""] atIndex:0];
-	[text appendFormat:@"\n%@\nDocuments/scene.log, scene.csv, scene-0120.png, -0600, -1200", setup];
+	[text appendFormat:@"\n%@\nDocuments/scene.log, scene.csv, scene-0120.png and -hdr.png, -0600, -1200", setup];
 	return text;
 }
 
@@ -3588,17 +4056,31 @@ ms(double s)
 
 @end
 
+/* what a run is asked for (the Run button: the defaults; the URL: its query) */
+typedef struct {
+	double seconds, scale;
+	int cbs;                                /* command buffers a frame: 6, 2 or 1 */
+	int view;                               /* VIEW_* */
+	BOOL resolveOpaque;
+} SceneOptions;
+
 @interface SceneController : UIViewController
 @property (strong) UITextView *results;
-@property (strong) NSArray<UIImageView *> *thumbs;
+@property (strong) NSArray<UIImageView *> *thumbs;     /* the final pictures', then the resolved scene's */
 @property (strong) SceneView *stage;
 @property (assign) BOOL running;
 @property (assign) BOOL pending;
-@property (assign) double pendingSeconds, pendingScale;
-@property (assign) BOOL pendingSplit;
+@property (assign) SceneOptions pendingOptions;
+- (void)start:(SceneOptions)options;
 @end
 
 static SceneController *g_scene;
+
+static SceneOptions
+scene_defaults(void)
+{
+	return (SceneOptions){ SCENE_SECONDS, SCENE_SCALE, 6, VIEW_FINAL, NO };
+}
 
 @implementation SceneController
 
@@ -3618,12 +4100,14 @@ static SceneController *g_scene;
 	    "full screen: a train on a loop line through a city, all made here.\n\n"
 	    "A frame: a compute kernel (particles), a 4096x2048 shadow atlas (two cascades), the opaque pass at %.0f%% of "
 	    "the screen with 4x MSAA (RG11B10Float, Depth32Float_Stencil8), a transparent pass and the resolve, a bloom chain, "
-	    "tonemap and a 3D LUT, FXAA with the upscale, a UI; each part its own command buffer, timed.\n\n"
+	    "tonemap and a 3D LUT, FXAA with the upscale, a UI; each part its own command buffer.\n\n"
 	    "Then frames 120, 600 and 1200 are read back and hashed: the same build on the same phone must give the same "
-	    "bytes every run.\n\nsystemcheck://scene/run?seconds=N&scale=S&cbs=2\n"
-	    "Documents/scene.log, scene.csv, scene-0120.png...", SCENE_SECONDS, SCENE_WARMUP, SCENE_SCALE * 100];
+	    "bytes every run. Four known-answer patches at the left edge are checked exactly in each.\n\n"
+	    "systemcheck://scene/run?seconds=N&scale=S&cbs=6|2|1&view=final|hdr|depth|normal|albedo|nodepth|shadow|post"
+	    "&resolve=opaque\nDocuments/scene.log, scene.csv, scene-0120.png, scene-0120-hdr.png...", SCENE_SECONDS,
+	    SCENE_WARMUP, SCENE_SCALE * 100];
 	[self.view addSubview:self.results];
-	for (int i = 0; i < SCENE_CHECKS; i++) {
+	for (int i = 0; i < 2 * SCENE_CHECKS; i++) {
 		UIImageView *v = [UIImageView new];
 
 		v.layer.magnificationFilter = kCAFilterNearest;
@@ -3639,10 +4123,10 @@ static SceneController *g_scene;
 {
 	CGRect b = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
 	BOOL shown = !self.thumbs[0].hidden;
-	CGFloat w = MIN(96, (b.size.width - 32) / SCENE_CHECKS), h = shown ? w * 2.2 : 0;
+	CGFloat w = MIN(96, (b.size.width - 8) / (2 * SCENE_CHECKS) - 8), h = shown ? w * 2.2 : 0;
 
 	[super viewDidLayoutSubviews];
-	for (int i = 0; i < SCENE_CHECKS; i++) {
+	for (int i = 0; i < 2 * SCENE_CHECKS; i++) {
 		self.thumbs[i].frame = CGRectMake(b.origin.x + 8 + i * (w + 8), b.origin.y + 8, w, h);
 	}
 	self.results.frame = CGRectMake(b.origin.x, b.origin.y + (shown ? h + 16 : 0), b.size.width,
@@ -3654,7 +4138,7 @@ static SceneController *g_scene;
 	[super viewDidAppear:animated];
 	if (self.pending) {
 		self.pending = NO;
-		[self startSeconds:self.pendingSeconds scale:self.pendingScale split:self.pendingSplit];
+		[self start:self.pendingOptions];
 	}
 }
 
@@ -3670,7 +4154,7 @@ static SceneController *g_scene;
 
 - (void)runButton
 {
-	[self startSeconds:SCENE_SECONDS scale:SCENE_SCALE split:YES];
+	[self start:scene_defaults()];
 }
 
 /* the bars of the screen hidden (a game's full screen) or back */
@@ -3686,7 +4170,7 @@ static SceneController *g_scene;
 	[self setNeedsUpdateOfHomeIndicatorAutoHidden];
 }
 
-- (void)startSeconds:(double)seconds scale:(double)scale split:(BOOL)split
+- (void)start:(SceneOptions)o
 {
 	UIWindow *window = self.view.window;
 	NSString *how = nil;
@@ -3700,14 +4184,13 @@ static SceneController *g_scene;
 	if (window == nil) {
 		/* (the URL's tab not on the screen yet: when it is) */
 		self.pending = YES;
-		self.pendingSeconds = seconds;
-		self.pendingScale = scale;
-		self.pendingSplit = split;
+		self.pendingOptions = o;
 		return;
 	}
 	device = check_metal_device(&how);
-	say(@"run: %.0f s after %.0f s of warm-up, scale %.2f, %@; iOS %@; device %@ (%@)", seconds, SCENE_WARMUP, scale,
-	    split ? @"a command buffer a pass" : @"two command buffers a frame", UIDevice.currentDevice.systemVersion,
+	say(@"run: %.0f s after %.0f s of warm-up, scale %.2f, %d command buffer%s a frame, view %s%s; iOS %@; device %@ "
+	    "(%@)", o.seconds, SCENE_WARMUP, o.scale, o.cbs, o.cbs == 1 ? "" : "s", kViewNames[o.view],
+	    o.resolveOpaque ? ", resolved in the opaque pass" : "", UIDevice.currentDevice.systemVersion,
 	    device != nil ? device.name : @"none", how);
 	if (device == nil) {
 		say(@"FAIL: no Metal device: %@", how);
@@ -3734,9 +4217,12 @@ static SceneController *g_scene;
 	NSThread *thread = [[NSThread alloc] initWithBlock:^{
 		SceneRenderer *r = [SceneRenderer new];
 		CFTimeInterval began = CACurrentMediaTime();
-		NSString *problem = [r setUp:device drawable:drawable scale:scale], *text, *setup;
+		NSString *problem, *text, *setup;
 		NSMutableArray<UIImage *> *images = [NSMutableArray array];
 
+		r->_view = o.view;
+		r->_resolveOpaque = o.resolveOpaque;
+		problem = [r setUp:device drawable:drawable scale:o.scale];
 		setup = [NSString stringWithFormat:@"setup %.2f s (the library %.2f s, %u pipelines, %u textures, %u triangles a "
 		    "frame's world); shadow %ux%u, render %ux%u 4x, drawable %ux%u", CACurrentMediaTime() - began,
 		    r->_libraryTime, r->_pipelineCount, r->_textureCount, r->_triangles, SCENE_SHADOW_W, SCENE_SHADOW_H, r->_rw,
@@ -3746,7 +4232,7 @@ static SceneController *g_scene;
 			say(@"FAIL: setup: %@", problem);
 			text = [NSString stringWithFormat:@"FAIL: setup: %@\n\n%@", problem, setup];
 		} else {
-			SceneRun *run = [[SceneRun alloc] initWithRenderer:r layer:layer seconds:seconds split:split];
+			SceneRun *run = [[SceneRun alloc] initWithRenderer:r layer:layer seconds:o.seconds cbs:o.cbs];
 
 			[run run];
 			text = [run reportWith:[NSString stringWithFormat:@"%@; draws a frame %u", setup, r->_drawsMost]
@@ -3758,7 +4244,7 @@ static SceneController *g_scene;
 			self.stage = nil;
 			[self fullScreen:NO];
 			self.results.text = text;
-			for (int i = 0; i < SCENE_CHECKS; i++) {
+			for (int i = 0; i < 2 * SCENE_CHECKS; i++) {
 				self.thumbs[i].image = i < (int)images.count ? images[i] : nil;
 				self.thumbs[i].hidden = images.count == 0;
 			}
@@ -3786,11 +4272,25 @@ scene_controller(void)
 }
 
 void
-scene_run(double seconds, double scale, int cbs)
+scene_run(NSDictionary<NSString *, NSString *> *query)
 {
-	seconds = seconds < 0 ? SCENE_SECONDS : fmin(seconds, 600);
-	scale = scale <= 0 ? SCENE_SCALE : fmin(fmax(scale, 0.25), 1.0);
+	SceneOptions o = scene_defaults();
+	NSString *view = query[@"view"];
+
+	if (query[@"seconds"] != nil && query[@"seconds"].doubleValue >= 0) {
+		o.seconds = fmin(query[@"seconds"].doubleValue, 600);
+	}
+	if (query[@"scale"] != nil && query[@"scale"].doubleValue > 0) {
+		o.scale = fmin(fmax(query[@"scale"].doubleValue, 0.25), 1.0);
+	}
+	o.cbs = query[@"cbs"].intValue == 1 ? 1 : query[@"cbs"].intValue == 2 ? 2 : 6;
+	for (int v = 0; v < VIEW_COUNT && view != nil; v++) {
+		if ([view isEqualToString:@(kViewNames[v])]) {
+			o.view = v;
+		}
+	}
+	o.resolveOpaque = [query[@"resolve"] isEqualToString:@"opaque"];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		[(SceneController *)scene_controller() startSeconds:seconds scale:scale split:cbs != 2];
+		[(SceneController *)scene_controller() start:o];
 	});
 }

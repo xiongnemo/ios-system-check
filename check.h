@@ -26,10 +26,11 @@ void effects_camera(void);                      /* systemcheck://effects/camera:
    "effectscheck: still NAME ready" and held HOLD seconds (<= 0: 2) for a screenshot */
 void effects_still(NSString *scene, double hold);
 void pixels_run(void);                          /* every case of the Pixels tab, on a thread of its own */
-/* systemcheck://scene/run[?seconds=N][&scale=S][&cbs=2]: the Scene tab's Run -- 1 s of warm-up, N s measured (< 0: 30;
-   0: only the checked frames), the 3D passes at S of the screen's size (<= 0: 0.6; 0.25..1), cbs 2: the frame in two
-   command buffers (as a Unity game commits it) instead of one a pass */
-void scene_run(double seconds, double scale, int cbs);
+/* systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque], the query as names and
+   values: the Scene tab's Run -- 1 s of warm-up, N s measured (30; 0: only the checked frames), the 3D passes at S of
+   the screen's size (0.6; 0.25..1), the frame in 6 command buffers (one a part), 2 (as a Unity game commits it) or 1;
+   view final (the default), hdr, depth, normal, albedo, nodepth or shadow; resolve=opaque: no transparent pass */
+void scene_run(NSDictionary<NSString *, NSString *> *query);
 
 /*
  * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,

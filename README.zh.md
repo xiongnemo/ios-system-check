@@ -35,7 +35,8 @@
 - `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
   秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
   个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
-- **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=2`）先预热 1 秒，再计时 N 秒（默认
+- **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
+  先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
   帧时间（p50、p95、p99、最大值）；等 drawable 的时间；CPU 编码的时间；一帧每部分的 GPU 时间——shadow（含 compute
   内核）、opaque、transparent（含 resolve）、bloom、post、final（含 UI）——每部分一个命令缓冲区，用 `GPUStartTime` 到
@@ -47,6 +48,16 @@
     （那时就比 PNG）。
   - `scale` 是 3D pass 占屏幕的比例（0.25 到 1；默认 0.6，K40 移植上是 675 x 1462；`0.5985` 就是那款游戏的
     673 x 1458）。`seconds=0` 只画那三帧。
+  - 已知答案（build 38）：不透明 pass 一开始在屏幕左边缘画四小块，每个回读的场景里都逐位核对——A，画在另一块后面的一块
+    必须被深度测试挡住；B，画在前面的一块必须显示；C，经场景的顶点描述符画的一块（索引绘制）；D，由场景的实例缓冲区摆放
+    的一块。最后画的天空不能盖住它们。有一块不对就判 FAIL，记录里写出它实际是什么颜色。
+  - `view=` 显示某一级而不是成品画面：`hdr`（resolve 出来的场景，只做简单的色调映射：没有 bloom、LUT、暗角、FXAA）、
+    `post`（色调映射 / LUT 那一遍，FXAA 之前）、`depth`、`normal`、`albedo`、`nodepth`（关掉深度测试的纯色：到底画出了
+    什么）、`shadow`（阴影图集）。`resolve=opaque` 在不透明 pass 里就做 MSAA resolve，跳过透明 pass。每张画面旁边另存
+    一张 resolve 出来的场景缩略图（`scene-0120-hdr.png`），记录里写它的均值、范围，以及有多少像素跟中心不同。
+  - GPU 时间：K40 移植的驱动里，命令缓冲区的 `GPUStartTime`/`GPUEndTime` 是处理器记下的（从工作提交、或前一个缓冲区完成，
+    到看到这一个完成），几个缓冲区一起完成时，某一部分的时间并不是它自己的。每帧的跨度（第一个缓冲区开始到最后一个结束）
+    在各种模式下都会记录；`cbs=1` 把整帧放进一个命令缓冲区。各 pass 的 GPU 时间要用驱动的 `metal_gpu_trace=1`。
   - 写入：`Documents/scene.log`（追加）、`scene.csv`（每帧一行：上面那些时间、每个命令缓冲区的 GPU 时间、错误）、
     `scene-0120.png`、`scene-0600.png`、`scene-1200.png`。总结是控制台上的一行 `scene: PASS ...` 或
     `scene: FAIL ...`，前面每个回读的帧各一行（它的哈希）。

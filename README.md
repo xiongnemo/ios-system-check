@@ -40,7 +40,8 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
   dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
   error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
-- The **Scene** tab's Run (or `systemcheck://scene/run`, optionally `?seconds=N&scale=S&cbs=2`) draws 1 s of warm-up,
+- The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
+  `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
   so frame K is the same picture at every run. Measured: fps; the frame time from one present to the next (p50, p95,
   p99, max); the wait for a drawable; the CPU's encoding time; and the GPU time of each part of the frame -- shadow
@@ -56,6 +57,21 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     compiler can change the bytes with no visible difference (then compare the PNGs).
   - `scale` is the 3D passes' share of the screen (0.25 to 1; default 0.6: 675 x 1462 on the K40 port, where `0.5985`
     gives the game's 673 x 1458). `seconds=0` draws only the three checked frames.
+  - Known answers (build 38): four small patches at the left edge are drawn first in the opaque pass and checked
+    exactly in each read-back scene -- A, a patch drawn behind another must be hidden by the depth test; B, one drawn
+    in front must show; C, one drawn through the scene's vertex descriptor (an indexed draw); D, one placed by the
+    scene's instance buffer. The sky, drawn last, must not cover them. A wrong patch fails the run and the log says
+    what colour it found.
+  - `view=` shows one stage instead of the finished picture: `hdr` (the resolved scene, plainly tonemapped: no bloom,
+    LUT, vignette or FXAA), `post` (the tonemap/LUT pass before FXAA), `depth`, `normal`, `albedo`, `nodepth` (flat
+    colours with the depth test off: what is drawn at all), `shadow` (the shadow atlas). `resolve=opaque` resolves the
+    MSAA in the opaque pass and skips the transparent pass. A thumbnail of the resolved scene is saved next to each
+    picture (`scene-0120-hdr.png`), and the log gives its mean, range and how much of it differs from its centre.
+  - GPU times: on the K40 port's driver a command buffer's `GPUStartTime`/`GPUEndTime` are taken by the processor
+    (from when the work was submitted, or the buffer before it finished, to when this one was seen finished), so the
+    time of one part is not that part's own when several finish together. Each frame's span (its first buffer's start
+    to its last buffer's end) is logged in every mode; `cbs=1` puts the whole frame in one command buffer. Per-pass GPU
+    times come from the driver's `metal_gpu_trace=1`.
   - Written: `Documents/scene.log` (appended), `scene.csv` (one line per frame: the times above, each command buffer's
     GPU time, errors), `scene-0120.png`, `scene-0600.png`, `scene-1200.png`. The summary is one line on the console,
     `scene: PASS ...` or `scene: FAIL ...`, with a line per checked frame (its hashes) before it.
