@@ -1583,10 +1583,12 @@ enum { K_UNORM, K_SNORM, K_UINT, K_SINT, K_FLOAT, K_SRGB, K_UFLOAT, K_RGB9E5 };
  * bits (bits 0: the channel is not there). core: the formats every application uses -- a refusal of those in the
  * operations every application does is a FAIL; of the others, a SKIP (the device does not offer it).
  *
- * The packed 16-bit four are laid out as the K40's driver serves them (hk tools/mesa/metal/air/air_metal.c): the
- * colour channels named from the high end -- B5G6R5Unorm is red in bits 0-4, blue in 11-15 -- which is what Apple's own
- * compositor showed on that port's home screen. The packed 32-bit ones name the first channel at the low end, as the
- * standards those formats come from fix them.
+ * The packed 16-bit four (build 41) in Apple's layout, the colour channels named from the low end: B5G6R5Unorm is blue in
+ * bits 0-4 and red in 11-15. The words an Apple M4 stored for clears of (0.5, 0.25, 0.75, a), as metal2vulkan recorded
+ * them (0x8217, 0x822e, 0x84b1, 0xc117 for 40-43), decode to the clear colours with exactly these offsets, and MoltenVK maps
+ * Vulkan's PACK16 formats to these four without a swizzle (the K40 port's driver, hk 65885e8b, serves the same table; up to
+ * build 40 these rows had the high-end table the driver served before it). The packed 32-bit ones name the first channel
+ * at the low end, as the standards those formats come from fix them.
  */
 struct pix_format {
 	MTLPixelFormat format;
@@ -1613,10 +1615,10 @@ static const struct pix_format g_formats[] = {
 	{ MTLPixelFormatRG8Snorm, "rg8snorm", 2, K_SNORM, { 0, 8 }, { 8, 8 }, NO },
 	{ MTLPixelFormatRG8Uint, "rg8uint", 2, K_UINT, { 0, 8 }, { 8, 8 }, NO },
 	{ MTLPixelFormatRG8Sint, "rg8sint", 2, K_SINT, { 0, 8 }, { 8, 8 }, NO },
-	{ MTLPixelFormatB5G6R5Unorm, "b5g6r5unorm", 2, K_UNORM, { 0, 5, 11, 0 }, { 5, 6, 5, 0 }, NO },
-	{ MTLPixelFormatA1BGR5Unorm, "a1bgr5unorm", 2, K_UNORM, { 1, 6, 11, 0 }, { 5, 5, 5, 1 }, NO },
-	{ MTLPixelFormatABGR4Unorm, "abgr4unorm", 2, K_UNORM, { 4, 8, 12, 0 }, { 4, 4, 4, 4 }, NO },
-	{ MTLPixelFormatBGR5A1Unorm, "bgr5a1unorm", 2, K_UNORM, { 0, 5, 10, 15 }, { 5, 5, 5, 1 }, NO },
+	{ MTLPixelFormatB5G6R5Unorm, "b5g6r5unorm", 2, K_UNORM, { 11, 5, 0, 0 }, { 5, 6, 5, 0 }, NO },
+	{ MTLPixelFormatA1BGR5Unorm, "a1bgr5unorm", 2, K_UNORM, { 11, 6, 1, 0 }, { 5, 5, 5, 1 }, NO },
+	{ MTLPixelFormatABGR4Unorm, "abgr4unorm", 2, K_UNORM, { 12, 8, 4, 0 }, { 4, 4, 4, 4 }, NO },
+	{ MTLPixelFormatBGR5A1Unorm, "bgr5a1unorm", 2, K_UNORM, { 10, 5, 0, 15 }, { 5, 5, 5, 1 }, NO },
 	{ MTLPixelFormatR32Uint, "r32uint", 4, K_UINT, { 0 }, { 32 }, NO },
 	{ MTLPixelFormatR32Sint, "r32sint", 4, K_SINT, { 0 }, { 32 }, NO },
 	{ MTLPixelFormatR32Float, "r32float", 4, K_FLOAT, { 0 }, { 32 }, YES },

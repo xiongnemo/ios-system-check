@@ -11649,6 +11649,1478 @@ test_metal_stress(MetalTest *t)
 	}
 }
 
+#pragma mark the Scene's driver bugs of 12-22, each a case (build 41)
+
+/*
+ * Tonight's Scene tab (scene.m) found, with known answers of its own, what no case here had: a 2D texture sampled at
+ * its raw varying through a sampler at another index read zeros (the tonemap pass, the bloom's centre taps -- a
+ * texture and a sampler of the same index read right); a half4 [[flat]] varying written 32 bits a component and read
+ * as 16-bit halves (metal_vs_out32); a float target's value clamped to 1 (the bloom's prefilter, 1.075 -> 1); and the
+ * GPU times of command buffers that finish together landing on one of them. Each bug's class is a case here, with
+ * exact answers computed here and every failure naming what it read and what it wanted; with them the 3D texture's
+ * paths (sound on the phone, a suspect for a night), the four packed 16-bit formats in Apple's layout (hk 65885e8b:
+ * the words an Apple M4 stored for clears, as metal2vulkan recorded them), and linear samples at the edges.
+ */
+
+/* a library of one case's source, compiled once (nil with FAIL said) */
+static id<MTLLibrary>
+gate_library(MetalTest *t, NSString *source, id<MTLLibrary> __strong *cache)
+{
+	NSError *error = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return nil;
+	}
+	if (*cache == nil && (*cache = [g_device newLibraryWithSource:source options:nil error:&error]) == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+	}
+	return *cache;
+}
+
+/* gate_v (or vs) with fs into one colour attachment of format, one sample */
+static id<MTLRenderPipelineState>
+gate_pipe(id<MTLLibrary> lib, NSString *vs, NSString *fs, MTLPixelFormat format, NSString **problem)
+{
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	id<MTLRenderPipelineState> pipe;
+	NSError *error = nil;
+
+	p.label = fs;
+	p.vertexFunction = [lib newFunctionWithName:vs];
+	p.fragmentFunction = [lib newFunctionWithName:fs];
+	p.colorAttachments[0].pixelFormat = format;
+	if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+		*problem = [NSString stringWithFormat:@"no function %@", p.vertexFunction == nil ? vs : fs];
+		return nil;
+	}
+	if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		*problem = [NSString stringWithFormat:@"the %@ pipeline (format %lu) was refused: %@", fs, (unsigned long)format,
+		    error.localizedDescription ?: @"nil, no error"];
+	}
+	return pipe;
+}
+
+static id<MTLComputePipelineState>
+gate_kernel(id<MTLLibrary> lib, NSString *name, NSString **problem)
+{
+	id<MTLFunction> f = [lib newFunctionWithName:name];
+	id<MTLComputePipelineState> k;
+	NSError *error = nil;
+
+	if (f == nil) {
+		*problem = [NSString stringWithFormat:@"no function %@", name];
+		return nil;
+	}
+	if ((k = [g_device newComputePipelineStateWithFunction:f error:&error]) == nil) {
+		*problem = [NSString stringWithFormat:@"the %@ kernel was refused: %@", name,
+		    error.localizedDescription ?: @"nil, no error"];
+	}
+	return k;
+}
+
+static id<MTLTexture>
+gate_texture(MTLPixelFormat format, unsigned w, unsigned h, MTLTextureUsage usage)
+{
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h
+	    mipmapped:NO];
+
+	d.usage = usage;
+	d.storageMode = MTLStorageModeShared;
+	return [g_device newTextureWithDescriptor:d];
+}
+
+static id<MTLSamplerState>
+gate_sampler(MTLSamplerMinMagFilter filter, MTLSamplerAddressMode mode)
+{
+	MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+
+	d.minFilter = d.magFilter = filter;
+	d.sAddressMode = d.tAddressMode = d.rAddressMode = mode;
+	return [g_device newSamplerStateWithDescriptor:d];
+}
+
+/* a render pass over target, cleared (first) or loaded; viewport and pipeline left to the caller */
+static id<MTLRenderCommandEncoder>
+gate_pass(id<MTLCommandBuffer> b, id<MTLTexture> target, BOOL clear)
+{
+	MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+
+	p.colorAttachments[0].texture = target;
+	p.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+	p.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.5, 0.5, 0.5);
+	p.colorAttachments[0].storeAction = MTLStoreActionStore;
+	return [b renderCommandEncoderWithDescriptor:p];
+}
+
+static void
+gate_pixel(id<MTLRenderCommandEncoder> e, unsigned x, unsigned y)
+{
+	[e setViewport:(MTLViewport){ x, y, 1, 1, 0, 1 }];
+}
+
+static NSString *
+gate_f4(const float *v)
+{
+	return [NSString stringWithFormat:@"%.4g %.4g %.4g %.4g", v[0], v[1], v[2], v[3]];
+}
+
+/*
+ * metal.sampler.index: 2D textures of two texels (A, B), each case's texture sampled through a sampler at the index the
+ * case says, the others bound otherwise as decoys, at u = 1.25 nearest -- a clamp reads B, a repeat A, a clamp-to-zero
+ * nothing -- so the texel says which sampler was used. Each case twice: the coordinate the raw varying (what a texture
+ * prefetch takes) and the varying plus a constant 0. The tonemap pass's bug: texture 0 through sampler 1, nothing at
+ * 0, read zeros at the raw varying.
+ */
+static NSString *const kGateSamplerSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct GateQuad {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"\n"
+"/* a triangle over the viewport with the same uv at each vertex: wherever it is read, the uv the constant says */\n"
+"vertex GateQuad gate_v(uint vid [[vertex_id]], constant float4& uv [[buffer(0)]])\n"
+"{\n"
+"    GateQuad o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.uv = uv.xy;\n"
+"    return o;\n"
+"}\n"
+"\n"
+"/* ---- metal.sampler.index: texture T through sampler S, at the raw varying (_r) and at a computed one (_c) ---- */\n"
+"#define GATE_SI(NAME, T, S) \\\n"
+"fragment float4 gate_si_##NAME##_r(GateQuad in [[stage_in]], texture2d<float> tex [[texture(T)]], \\\n"
+"    sampler smp [[sampler(S)]]) \\\n"
+"{ \\\n"
+"    return tex.sample(smp, in.uv); \\\n"
+"} \\\n"
+"fragment float4 gate_si_##NAME##_c(GateQuad in [[stage_in]], texture2d<float> tex [[texture(T)]], \\\n"
+"    sampler smp [[sampler(S)]], constant float4& off [[buffer(0)]]) \\\n"
+"{ \\\n"
+"    return tex.sample(smp, in.uv + off.xy); \\\n"
+"}\n"
+"GATE_SI(t0s0, 0, 0)\n"
+"GATE_SI(t0s1, 0, 1)\n"
+"GATE_SI(t1s1, 1, 1)\n"
+"GATE_SI(t1s0, 1, 0)\n"
+"GATE_SI(t0s2, 0, 2)\n"
+"GATE_SI(t0s3, 0, 3)\n"
+"GATE_SI(t2s3, 2, 3)\n"
+"GATE_SI(t0s15, 0, 15)\n"
+"\n"
+"/* two textures, each through the other's index; and a bound sampler beside a constexpr one */\n"
+"fragment float4 gate_si_two_r(GateQuad in [[stage_in]], texture2d<float> a [[texture(0)]],\n"
+"    texture2d<float> b [[texture(1)]], sampler sa [[sampler(1)]], sampler sb [[sampler(0)]])\n"
+"{\n"
+"    float4 x = a.sample(sa, in.uv);\n"
+"    float4 y = b.sample(sb, in.uv);\n"
+"    return float4(x.x, x.y, y.x, y.z);\n"
+"}\n"
+"\n"
+"fragment float4 gate_si_two_c(GateQuad in [[stage_in]], texture2d<float> a [[texture(0)]],\n"
+"    texture2d<float> b [[texture(1)]], sampler sa [[sampler(1)]], sampler sb [[sampler(0)]],\n"
+"    constant float4& off [[buffer(0)]])\n"
+"{\n"
+"    float4 x = a.sample(sa, in.uv + off.xy);\n"
+"    float4 y = b.sample(sb, in.uv + off.xy);\n"
+"    return float4(x.x, x.y, y.x, y.z);\n"
+"}\n"
+"\n"
+"fragment float4 gate_si_mixed_r(GateQuad in [[stage_in]], texture2d<float> a [[texture(0)]],\n"
+"    texture2d<float> b [[texture(1)]], sampler sa [[sampler(1)]])\n"
+"{\n"
+"    constexpr sampler k(coord::normalized, filter::nearest, address::repeat);\n"
+"    float4 x = a.sample(sa, in.uv);\n"
+"    float4 y = b.sample(k, in.uv);\n"
+"    return float4(x.x, x.y, y.x, y.z);\n"
+"}\n"
+"\n"
+"fragment float4 gate_si_mixed_c(GateQuad in [[stage_in]], texture2d<float> a [[texture(0)]],\n"
+"    texture2d<float> b [[texture(1)]], sampler sa [[sampler(1)]], constant float4& off [[buffer(0)]])\n"
+"{\n"
+"    constexpr sampler k(coord::normalized, filter::nearest, address::repeat);\n"
+"    float4 x = a.sample(sa, in.uv + off.xy);\n"
+"    float4 y = b.sample(k, in.uv + off.xy);\n"
+"    return float4(x.x, x.y, y.x, y.z);\n"
+"}\n";
+
+enum { GS_NONE, GS_CLAMP, GS_REPEAT, GS_ZERO };
+
+static void
+test_metal_sampler_index(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateSamplerSource, &cache);
+	static const uint8_t texels[3][2][4] = { { { 255, 0, 0, 255 }, { 0, 255, 0, 255 } },
+		{ { 0, 0, 255, 255 }, { 255, 255, 0, 255 } }, { { 0, 255, 255, 255 }, { 255, 0, 255, 255 } } };
+	static const struct {
+		const char *fn, *what;
+		int bind[16];
+		int tex[3];
+		uint8_t want[4];
+	} cases[] = {
+		{ "t0s0", "texture 0 by sampler 0", { GS_CLAMP }, { 0, -1, -1 }, { 0, 255, 0, 255 } },
+		{ "t0s1", "texture 0 by sampler 1, nothing at 0", { GS_NONE, GS_CLAMP }, { 0, -1, -1 }, { 0, 255, 0, 255 } },
+		{ "t1s1", "texture 1 by sampler 1", { GS_NONE, GS_REPEAT }, { -1, 1, -1 }, { 0, 0, 255, 255 } },
+		{ "t1s0", "texture 1 by sampler 0 (a clamp at 1)", { GS_REPEAT, GS_CLAMP }, { -1, 1, -1 }, { 0, 0, 255, 255 } },
+		{ "t0s2", "texture 0 by sampler 2, the only one bound", { GS_NONE, GS_NONE, GS_CLAMP }, { 0, -1, -1 },
+		    { 0, 255, 0, 255 } },
+		{ "t0s3", "texture 0 by sampler 3 (a repeat at 0, nothing at 1 and 2)", { GS_REPEAT, GS_NONE, GS_NONE, GS_CLAMP },
+		    { 0, -1, -1 }, { 0, 255, 0, 255 } },
+		{ "t2s3", "texture 2 by sampler 3 (0 and 2 bound otherwise)", { GS_REPEAT, GS_NONE, GS_ZERO, GS_CLAMP },
+		    { -1, -1, 2 }, { 255, 0, 255, 255 } },
+		{ "t0s15", "texture 0 by sampler 15, the last (a clamp at 0)", { GS_CLAMP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		    0, GS_REPEAT }, { 0, -1, -1 }, { 255, 0, 0, 255 } },
+		{ "two", "texture 0 by sampler 1 and texture 1 by sampler 0 in one function", { GS_REPEAT, GS_CLAMP },
+		    { 0, 1, -1 }, { 0, 255, 0, 255 } },
+		{ "mixed", "texture 0 by bound sampler 1 and texture 1 by a constexpr repeat", { GS_NONE, GS_CLAMP },
+		    { 0, 1, -1 }, { 0, 255, 0, 255 } },
+	};
+	const unsigned n = (unsigned)(sizeof(cases) / sizeof(cases[0]));
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	id<MTLTexture> tex[3], target;
+	id<MTLSamplerState> samplers[4];
+	const float uv[4] = { 1.25f, 0.5f, 0, 0 }, off[4] = { 0, 0, 0, 0 };
+	uint8_t px[32 * 4];         /* (2 * n pixels) */
+
+	if (lib == nil) {
+		return;
+	}
+	for (int k = 0; k < 3; k++) {
+		tex[k] = gate_texture(MTLPixelFormatRGBA8Unorm, 2, 1, MTLTextureUsageShaderRead);
+		[tex[k] replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:texels[k] bytesPerRow:8];
+	}
+	samplers[GS_NONE] = nil;
+	samplers[GS_CLAMP] = gate_sampler(MTLSamplerMinMagFilterNearest, MTLSamplerAddressModeClampToEdge);
+	samplers[GS_REPEAT] = gate_sampler(MTLSamplerMinMagFilterNearest, MTLSamplerAddressModeRepeat);
+	samplers[GS_ZERO] = gate_sampler(MTLSamplerMinMagFilterNearest, MTLSamplerAddressModeClampToZero);
+	target = gate_texture(MTLPixelFormatRGBA8Unorm, 2 * n, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	if (target == nil || samplers[GS_ZERO] == nil) {
+		[t fail:@"no target or sampler states"];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> b = [queue commandBuffer];
+
+	/* (each in a pass of its own: what one binds is not left bound for the next) */
+	for (unsigned c = 0; c < 2 * n; c++) {
+		const unsigned k = c / 2;
+		const BOOL raw = c % 2 == 0;
+		NSString *fs = [NSString stringWithFormat:@"gate_si_%s_%s", cases[k].fn, raw ? "r" : "c"];
+		id<MTLRenderPipelineState> pipe = gate_pipe(lib, @"gate_v", fs, MTLPixelFormatRGBA8Unorm, &problem);
+		id<MTLRenderCommandEncoder> e;
+
+		if (pipe == nil) {
+			[t fail:@"%@", problem];
+			return;
+		}
+		e = gate_pass(b, target, c == 0);
+		gate_pixel(e, c, 0);
+		[e setRenderPipelineState:pipe];
+		[e setVertexBytes:uv length:sizeof(uv) atIndex:0];
+		[e setFragmentBytes:off length:sizeof(off) atIndex:0];
+		for (int i = 0; i < 3; i++) {
+			if (cases[k].tex[i] >= 0) {
+				[e setFragmentTexture:tex[cases[k].tex[i]] atIndex:(NSUInteger)i];
+			}
+		}
+		for (int i = 0; i < 16; i++) {
+			if (cases[k].bind[i] != GS_NONE) {
+				[e setFragmentSamplerState:samplers[cases[k].bind[i]] atIndex:(NSUInteger)i];
+			}
+		}
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+	}
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	[target getBytes:px bytesPerRow:sizeof(px) fromRegion:MTLRegionMake2D(0, 0, 2 * n, 1) mipmapLevel:0];
+	for (unsigned c = 0; c < 2 * n; c++) {
+		const unsigned k = c / 2;
+		const uint8_t *g = px + c * 4, *w = cases[k].want;
+
+		if (abs(g[0] - w[0]) > 1 || abs(g[1] - w[1]) > 1 || abs(g[2] - w[2]) > 1 || abs(g[3] - w[3]) > 1) {
+			[bad addObject:[NSString stringWithFormat:@"%s, %s: %u %u %u %u, want %u %u %u %u", cases[k].what,
+			    c % 2 == 0 ? "at the raw varying" : "at a computed coordinate", g[0], g[1], g[2], g[3], w[0], w[1], w[2],
+			    w[3]]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%lu of %u wrong (A/B texels read by a repeat/clamp, 0 0 0 0 by a clamp-to-zero or nothing): %@",
+		    (unsigned long)bad.count, 2 * n, [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"%u samples right: textures 0-2 through samplers 0, 1, 2, 3 and 15 (alone, and with others bound as "
+	    "decoys), two in one function, a bound sampler beside a constexpr one -- each at the raw varying and at a computed "
+	    "coordinate", 2 * n];
+}
+
+/*
+ * metal.varying.matrix: one value of each type vertex to fragment, flat and smooth (and centroid, and without
+ * perspective, for the 4-wide ones), constant over the triangle, so that every interpolation must give it back: the
+ * floating ones into RGBA32Float (half4 and float4 also into RGBA16Float and RG11B10Float), the 16- and 32-bit integers
+ * (flat) into RGBA32Sint / RGBA32Uint. The Scene's bug: half4 [[flat]] read (0, 1.75, 0, 1.625) for (0.5, 0.25,
+ * 0.125, 1) -- each 32-bit float the vertex stage stored read as two halves.
+ */
+static NSString *const kGateVaryingSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.varying.matrix: a value of each type by each interpolation, vertex to fragment ---- */\n"
+"#define GATE_FLAT [[flat]]\n"
+"#define GATE_SMOOTH\n"
+"#define GATE_CENTROID [[centroid_perspective]]\n"
+"#define GATE_NOPERSP [[center_no_perspective]]\n"
+"#define GATE_VARY(NAME, T, ATTR, IN, OUT, RT) \\\n"
+"struct GateV_##NAME { \\\n"
+"    float4 pos [[position]]; \\\n"
+"    T v ATTR; \\\n"
+"}; \\\n"
+"vertex GateV_##NAME gate_vv_##NAME(uint vid [[vertex_id]], constant float4& f [[buffer(0)]], \\\n"
+"    constant int4& i [[buffer(1)]], constant uint4& u [[buffer(2)]]) \\\n"
+"{ \\\n"
+"    GateV_##NAME o; \\\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0; \\\n"
+"    o.pos = float4(p, 0.0, 1.0); \\\n"
+"    o.v = IN; \\\n"
+"    return o; \\\n"
+"} \\\n"
+"fragment RT gate_vf_##NAME(GateV_##NAME in [[stage_in]]) \\\n"
+"{ \\\n"
+"    return OUT; \\\n"
+"}\n"
+"GATE_VARY(half_f, half, GATE_FLAT, half(f.x), float4(float(in.v), 0.0, 0.0, 0.0), float4)\n"
+"GATE_VARY(half_s, half, GATE_SMOOTH, half(f.x), float4(float(in.v), 0.0, 0.0, 0.0), float4)\n"
+"GATE_VARY(half2_f, half2, GATE_FLAT, half2(f.xy), float4(float2(in.v), 0.0, 0.0), float4)\n"
+"GATE_VARY(half2_s, half2, GATE_SMOOTH, half2(f.xy), float4(float2(in.v), 0.0, 0.0), float4)\n"
+"GATE_VARY(half3_f, half3, GATE_FLAT, half3(f.xyz), float4(float3(in.v), 0.0), float4)\n"
+"GATE_VARY(half3_s, half3, GATE_SMOOTH, half3(f.xyz), float4(float3(in.v), 0.0), float4)\n"
+"GATE_VARY(half4_f, half4, GATE_FLAT, half4(f), float4(in.v), float4)\n"
+"GATE_VARY(half4_s, half4, GATE_SMOOTH, half4(f), float4(in.v), float4)\n"
+"GATE_VARY(half4_c, half4, GATE_CENTROID, half4(f), float4(in.v), float4)\n"
+"GATE_VARY(half4_n, half4, GATE_NOPERSP, half4(f), float4(in.v), float4)\n"
+"GATE_VARY(float_f, float, GATE_FLAT, f.x, float4(in.v, 0.0, 0.0, 0.0), float4)\n"
+"GATE_VARY(float_s, float, GATE_SMOOTH, f.x, float4(in.v, 0.0, 0.0, 0.0), float4)\n"
+"GATE_VARY(float2_f, float2, GATE_FLAT, f.xy, float4(in.v, 0.0, 0.0), float4)\n"
+"GATE_VARY(float2_s, float2, GATE_SMOOTH, f.xy, float4(in.v, 0.0, 0.0), float4)\n"
+"GATE_VARY(float3_f, float3, GATE_FLAT, f.xyz, float4(in.v, 0.0), float4)\n"
+"GATE_VARY(float3_s, float3, GATE_SMOOTH, f.xyz, float4(in.v, 0.0), float4)\n"
+"GATE_VARY(float4_f, float4, GATE_FLAT, f, in.v, float4)\n"
+"GATE_VARY(float4_s, float4, GATE_SMOOTH, f, in.v, float4)\n"
+"GATE_VARY(float4_c, float4, GATE_CENTROID, f, in.v, float4)\n"
+"GATE_VARY(float4_n, float4, GATE_NOPERSP, f, in.v, float4)\n"
+"GATE_VARY(short_f, short, GATE_FLAT, short(i.x), int4(int(in.v), 0, 0, 0), int4)\n"
+"GATE_VARY(short2_f, short2, GATE_FLAT, short2(i.xy), int4(int2(in.v), 0, 0), int4)\n"
+"GATE_VARY(short4_f, short4, GATE_FLAT, short4(i), int4(in.v), int4)\n"
+"GATE_VARY(int_f, int, GATE_FLAT, i.x, int4(in.v, 0, 0, 0), int4)\n"
+"GATE_VARY(int4_f, int4, GATE_FLAT, i, in.v, int4)\n"
+"GATE_VARY(ushort_f, ushort, GATE_FLAT, ushort(u.x), uint4(uint(in.v), 0u, 0u, 0u), uint4)\n"
+"GATE_VARY(ushort2_f, ushort2, GATE_FLAT, ushort2(u.xy), uint4(uint2(in.v), 0u, 0u), uint4)\n"
+"GATE_VARY(ushort4_f, ushort4, GATE_FLAT, ushort4(u), uint4(in.v), uint4)\n"
+"GATE_VARY(uint_f, uint, GATE_FLAT, u.x, uint4(in.v, 0u, 0u, 0u), uint4)\n"
+"GATE_VARY(uint4_f, uint4, GATE_FLAT, u, in.v, uint4)\n";
+
+static void
+test_metal_varying_matrix(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateVaryingSource, &cache);
+	static const float fv[4] = { 0.5f, -0.25f, 0.125f, 2.0f };
+	static const int32_t iv[4] = { -3, 7, 30000, -20000 };
+	static const uint32_t uv[4] = { 3, 7, 40000, 65000 };
+	static const struct {
+		const char *name, *what;
+		int kind;               /* 0 floating, 1 signed, 2 unsigned */
+		int n;                  /* components */
+		int interp;             /* 0 flat, 1 smooth, 2 centroid, 3 no perspective */
+		int half;
+	} cases[] = {
+		{ "half_f", "half", 0, 1, 0, 1 }, { "half_s", "half", 0, 1, 1, 1 },
+		{ "half2_f", "half2", 0, 2, 0, 1 }, { "half2_s", "half2", 0, 2, 1, 1 },
+		{ "half3_f", "half3", 0, 3, 0, 1 }, { "half3_s", "half3", 0, 3, 1, 1 },
+		{ "half4_f", "half4", 0, 4, 0, 1 }, { "half4_s", "half4", 0, 4, 1, 1 },
+		{ "half4_c", "half4", 0, 4, 2, 1 }, { "half4_n", "half4", 0, 4, 3, 1 },
+		{ "float_f", "float", 0, 1, 0, 0 }, { "float_s", "float", 0, 1, 1, 0 },
+		{ "float2_f", "float2", 0, 2, 0, 0 }, { "float2_s", "float2", 0, 2, 1, 0 },
+		{ "float3_f", "float3", 0, 3, 0, 0 }, { "float3_s", "float3", 0, 3, 1, 0 },
+		{ "float4_f", "float4", 0, 4, 0, 0 }, { "float4_s", "float4", 0, 4, 1, 0 },
+		{ "float4_c", "float4", 0, 4, 2, 0 }, { "float4_n", "float4", 0, 4, 3, 0 },
+		{ "short_f", "short", 1, 1, 0, 0 }, { "short2_f", "short2", 1, 2, 0, 0 }, { "short4_f", "short4", 1, 4, 0, 0 },
+		{ "int_f", "int", 1, 1, 0, 0 }, { "int4_f", "int4", 1, 4, 0, 0 },
+		{ "ushort_f", "ushort", 2, 1, 0, 0 }, { "ushort2_f", "ushort2", 2, 2, 0, 0 },
+		{ "ushort4_f", "ushort4", 2, 4, 0, 0 }, { "uint_f", "uint", 2, 1, 0, 0 }, { "uint4_f", "uint4", 2, 4, 0, 0 },
+	};
+	static const char *const interps[4] = { "[[flat]]", "smooth", "[[centroid_perspective]]", "[[center_no_perspective]]" };
+	/* the targets: the floating ones (and the same four 4-wide ones into RGBA16Float and RG11B10Float), the integers */
+	static const struct {
+		MTLPixelFormat format;
+		const char *name;
+		int kind;
+		BOOL fourOnly;          /* half4 and float4 flat and smooth only */
+	} targets[] = {
+		{ MTLPixelFormatRGBA32Float, "RGBA32Float", 0, NO }, { MTLPixelFormatRGBA16Float, "RGBA16Float", 0, YES },
+		{ MTLPixelFormatRG11B10Float, "RG11B10Float", 0, YES }, { MTLPixelFormatRGBA32Sint, "RGBA32Sint", 1, NO },
+		{ MTLPixelFormatRGBA32Uint, "RGBA32Uint", 2, NO },
+	};
+	const unsigned n = (unsigned)(sizeof(cases) / sizeof(cases[0]));
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	unsigned checked = 0;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+
+	for (unsigned tg = 0; tg < sizeof(targets) / sizeof(targets[0]); tg++) {
+		int which[64], m = 0;
+
+		for (unsigned k = 0; k < n; k++) {
+			BOOL four = cases[k].n == 4 && cases[k].interp < 2 && cases[k].kind == 0;
+
+			if (cases[k].kind == targets[tg].kind && (!targets[tg].fourOnly || four)) {
+				which[m++] = (int)k;
+			}
+		}
+		id<MTLTexture> target = gate_texture(targets[tg].format, (unsigned)m, 1,
+		    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e;
+
+		if (target == nil) {
+			[bad addObject:[NSString stringWithFormat:@"no %s target", targets[tg].name]];
+			continue;
+		}
+		e = gate_pass(b, target, YES);
+		[e setVertexBytes:fv length:sizeof(fv) atIndex:0];
+		[e setVertexBytes:iv length:sizeof(iv) atIndex:1];
+		[e setVertexBytes:uv length:sizeof(uv) atIndex:2];
+		for (int j = 0; j < m; j++) {
+			NSString *vs = [NSString stringWithFormat:@"gate_vv_%s", cases[which[j]].name];
+			NSString *fs = [NSString stringWithFormat:@"gate_vf_%s", cases[which[j]].name];
+			id<MTLRenderPipelineState> pipe = gate_pipe(lib, vs, fs, targets[tg].format, &problem);
+
+			if (pipe == nil) {
+				[bad addObject:problem];
+				continue;
+			}
+			gate_pixel(e, (unsigned)j, 0);
+			[e setRenderPipelineState:pipe];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", targets[tg].name, problem]];
+			continue;
+		}
+		for (int j = 0; j < m; j++) {
+			const int k = which[j];
+			double got[4] = { 0, 0, 0, 0 }, want[4] = { 0, 0, 0, 0 };
+			BOOL off = NO;
+
+			if (targets[tg].format == MTLPixelFormatRGBA32Float) {
+				float v[4];
+
+				[target getBytes:v bytesPerRow:16 * (NSUInteger)m fromRegion:MTLRegionMake2D((NSUInteger)j, 0, 1, 1)
+				    mipmapLevel:0];
+				for (int c = 0; c < 4; c++) {
+					got[c] = v[c];
+				}
+			} else if (targets[tg].format == MTLPixelFormatRGBA16Float) {
+				__fp16 v[4];
+
+				[target getBytes:v bytesPerRow:8 * (NSUInteger)m fromRegion:MTLRegionMake2D((NSUInteger)j, 0, 1, 1)
+				    mipmapLevel:0];
+				for (int c = 0; c < 4; c++) {
+					got[c] = (float)v[c];
+				}
+			} else if (targets[tg].format == MTLPixelFormatRG11B10Float) {
+				uint32_t w;
+
+				[target getBytes:&w bytesPerRow:4 * (NSUInteger)m fromRegion:MTLRegionMake2D((NSUInteger)j, 0, 1, 1)
+				    mipmapLevel:0];
+				got[0] = small_float(w & 0x7ff, 6);
+				got[1] = small_float((w >> 11) & 0x7ff, 6);
+				got[2] = small_float(w >> 22, 5);
+			} else if (targets[tg].kind == 1) {
+				int32_t v[4];
+
+				[target getBytes:v bytesPerRow:16 * (NSUInteger)m fromRegion:MTLRegionMake2D((NSUInteger)j, 0, 1, 1)
+				    mipmapLevel:0];
+				for (int c = 0; c < 4; c++) {
+					got[c] = v[c];
+				}
+			} else {
+				uint32_t v[4];
+
+				[target getBytes:v bytesPerRow:16 * (NSUInteger)m fromRegion:MTLRegionMake2D((NSUInteger)j, 0, 1, 1)
+				    mipmapLevel:0];
+				for (int c = 0; c < 4; c++) {
+					got[c] = v[c];
+				}
+			}
+			for (int c = 0; c < cases[k].n; c++) {
+				want[c] = cases[k].kind == 0 ? fv[c] : cases[k].kind == 1 ? iv[c] : uv[c];
+			}
+			if (targets[tg].format == MTLPixelFormatRG11B10Float) {
+				want[1] = fmax(want[1], 0);     /* (no sign there) */
+				want[3] = 0;
+				got[3] = 0;
+			}
+			for (int c = 0; c < 4; c++) {
+				double tol = cases[k].interp == 0 || cases[k].kind != 0 ? 0 : (cases[k].half ? 2e-3 : 1e-5) *
+				    fmax(1, fabs(want[c]));
+
+				off |= fabs(got[c] - want[c]) > tol;
+			}
+			checked++;
+			if (off) {
+				[bad addObject:[NSString stringWithFormat:@"%s %s into %s: %.6g %.6g %.6g %.6g, want %.6g %.6g %.6g %.6g",
+				    cases[k].what, interps[cases[k].interp], targets[tg].name, got[0], got[1], got[2], got[3], want[0],
+				    want[1], want[2], want[3]]];
+			}
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%lu of %u wrong: %@", (unsigned long)bad.count, checked, [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"%u right: half..half4, float..float4 flat and smooth (the 4-wide also centroid and without perspective), "
+	    "short/ushort/int/uint flat; RGBA32Float, RGBA16Float, RG11B10Float, RGBA32Sint, RGBA32Uint", checked];
+}
+
+/*
+ * metal.target.float: a value from a constant -- (1.5, -0.5, 3, 2) -- into RGBA16Float, RG11B10Float (no sign: 0 for
+ * -0.5) and RGBA32Float, where nothing may clamp it. The same function first into RGBA8Unorm (where it is clamped, as
+ * it must be), then into the float formats: a driver that keeps one translation of a function whatever its target's
+ * format clamps there too; a second function only ever used with float targets is the control. The Scene's bloom
+ * prefilter read 1 for 1.075 in RGBA16Float.
+ */
+static NSString *const kGateTargetSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct GateQuad {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"\n"
+"/* a triangle over the viewport with the same uv at each vertex: wherever it is read, the uv the constant says */\n"
+"vertex GateQuad gate_v(uint vid [[vertex_id]], constant float4& uv [[buffer(0)]])\n"
+"{\n"
+"    GateQuad o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.uv = uv.xy;\n"
+"    return o;\n"
+"}\n"
+"\n"
+"/* ---- metal.target.float: a value from a constant into float targets, unclamped ---- */\n"
+"fragment float4 gate_float_out(constant float4& c [[buffer(0)]])\n"
+"{\n"
+"    return c;\n"
+"}\n"
+"\n"
+"fragment float4 gate_float_out_b(constant float4& c [[buffer(0)]])\n"
+"{\n"
+"    return c * 2.0 - c;\n"
+"}\n";
+
+static void
+test_metal_target_float(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateTargetSource, &cache);
+	static const float c[4] = { 1.5f, -0.5f, 3.0f, 2.0f };
+	static const struct {
+		const char *fs;
+		MTLPixelFormat format;
+		const char *name;
+	} runs[] = {
+		{ "gate_float_out", MTLPixelFormatRGBA8Unorm, "RGBA8Unorm (first, clamped as it must be)" },
+		{ "gate_float_out", MTLPixelFormatRGBA16Float, "RGBA16Float" },
+		{ "gate_float_out", MTLPixelFormatRG11B10Float, "RG11B10Float" },
+		{ "gate_float_out", MTLPixelFormatRGBA32Float, "RGBA32Float" },
+		{ "gate_float_out_b", MTLPixelFormatRGBA16Float, "RGBA16Float (a function only ever used with floats)" },
+		{ "gate_float_out_b", MTLPixelFormatRG11B10Float, "RG11B10Float (the same)" },
+		{ "gate_float_out_b", MTLPixelFormatRGBA32Float, "RGBA32Float (the same)" },
+	};
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	const float uv[4] = { 0, 0, 0, 0 };
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+
+	for (unsigned r = 0; r < sizeof(runs) / sizeof(runs[0]); r++) {
+		/* (one at a time, the pipeline made just before its draw: the order is the point) */
+		id<MTLRenderPipelineState> pipe = gate_pipe(lib, @"gate_v", @(runs[r].fs), runs[r].format, &problem);
+		id<MTLTexture> target = gate_texture(runs[r].format, 1, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e;
+		float got[4] = { 0, 0, 0, 0 }, want[4] = { c[0], c[1], c[2], c[3] };
+
+		if (pipe == nil || target == nil) {
+			[bad addObject:pipe == nil ? problem : [NSString stringWithFormat:@"no %s target", runs[r].name]];
+			continue;
+		}
+		e = gate_pass(b, target, YES);
+		[e setRenderPipelineState:pipe];
+		[e setVertexBytes:uv length:sizeof(uv) atIndex:0];
+		[e setFragmentBytes:c length:sizeof(c) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", runs[r].name, problem]];
+			continue;
+		}
+		if (runs[r].format == MTLPixelFormatRGBA8Unorm) {
+			uint8_t v[4];
+
+			[target getBytes:v bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+			for (int k = 0; k < 4; k++) {
+				got[k] = v[k] / 255.0f;
+				want[k] = fminf(fmaxf(c[k], 0), 1);
+			}
+		} else if (runs[r].format == MTLPixelFormatRGBA16Float) {
+			__fp16 v[4];
+
+			[target getBytes:v bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+			for (int k = 0; k < 4; k++) {
+				got[k] = (float)v[k];
+			}
+		} else if (runs[r].format == MTLPixelFormatRG11B10Float) {
+			uint32_t w;
+
+			[target getBytes:&w bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+			got[0] = small_float(w & 0x7ff, 6);
+			got[1] = small_float((w >> 11) & 0x7ff, 6);
+			got[2] = small_float(w >> 22, 5);
+			want[1] = 0;
+			want[3] = got[3] = 0;
+		} else {
+			[target getBytes:got bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+		}
+		if (fabsf(got[0] - want[0]) > 2e-3f || fabsf(got[1] - want[1]) > 2e-3f || fabsf(got[2] - want[2]) > 2e-3f ||
+		    fabsf(got[3] - want[3]) > 2e-3f) {
+			[bad addObject:[NSString stringWithFormat:@"%s by %s: %@, want %@", runs[r].name, runs[r].fs, gate_f4(got),
+			    gate_f4(want)]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"(1.5, -0.5, 3, 2) unclamped into RGBA16Float, RG11B10Float (0 for the -0.5) and RGBA32Float, after the same "
+	    "function into RGBA8Unorm and from a function used with floats alone"];
+}
+
+/*
+ * metal.sample.edge: a 4x1 RGBA16Float texture (red 0, 0.25, 0.5, 1) sampled linear at texel centres, between them, at
+ * the edges and past them, by clamp-to-edge, clamp-to-zero, repeat and mirrored repeat -- in a kernel (constexpr
+ * samplers) and in a fragment shader (sampler states bound at the texture's own index, the coordinate from a buffer) --
+ * against the filter's arithmetic done here; then as a full-screen pass reads its source, at the raw varying of a
+ * triangle over a 4- and an 8-pixel viewport (1:1: each pixel its texel exactly; 2x: the bloom's upsample). The Scene's
+ * bloom blur with a step of 0 -- its source again, exactly -- read 0.18 for 0.25.
+ */
+static NSString *const kGateEdgeSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct GateQuad {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"\n"
+"/* a triangle over the viewport with the same uv at each vertex: wherever it is read, the uv the constant says */\n"
+"vertex GateQuad gate_v(uint vid [[vertex_id]], constant float4& uv [[buffer(0)]])\n"
+"{\n"
+"    GateQuad o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.uv = uv.xy;\n"
+"    return o;\n"
+"}\n"
+"\n"
+"/* ---- metal.sample.edge: linear samples at, between and past the texels, by each address mode ---- */\n"
+"kernel void gate_edge_k(\n"
+"    texture2d<float, access::sample> t [[texture(0)]],\n"
+"    constant float2* coords [[buffer(0)]],\n"
+"    device float4* out [[buffer(1)]],\n"
+"    uint id [[thread_position_in_grid]])\n"
+"{\n"
+"    constexpr sampler sc(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    constexpr sampler sz(coord::normalized, filter::linear, address::clamp_to_zero);\n"
+"    constexpr sampler sr(coord::normalized, filter::linear, address::repeat);\n"
+"    constexpr sampler sm(coord::normalized, filter::linear, address::mirrored_repeat);\n"
+"    float2 c = coords[id];\n"
+"    out[id * 4u] = t.sample(sc, c, level(0.0));\n"
+"    out[id * 4u + 1u] = t.sample(sz, c, level(0.0));\n"
+"    out[id * 4u + 2u] = t.sample(sr, c, level(0.0));\n"
+"    out[id * 4u + 3u] = t.sample(sm, c, level(0.0));\n"
+"}\n"
+"\n"
+"/* the same through a bound sampler state, pixel x reading coords[x] */\n"
+"fragment float4 gate_edge_f(GateQuad in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
+"    constant float2* coords [[buffer(0)]])\n"
+"{\n"
+"    return t.sample(s, coords[uint(in.pos.x)]);\n"
+"}\n"
+"\n"
+"/* a full-screen pass's way: a triangle over the viewport, uv 0..1 across it (y down), sampled at the raw varying */\n"
+"struct GateFull {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"\n"
+"vertex GateFull gate_full_v(uint vid [[vertex_id]])\n"
+"{\n"
+"    GateFull o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));\n"
+"    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+"    o.uv = float2(p.x, 1.0 - p.y);\n"
+"    return o;\n"
+"}\n"
+"\n"
+"fragment float4 gate_edge_full(GateFull in [[stage_in]], texture2d<float> t [[texture(0)]],\n"
+"    sampler s [[sampler(0)]])\n"
+"{\n"
+"    return t.sample(s, in.uv);\n"
+"}\n";
+
+#define EDGE_N  10
+
+/* the texture's texel i (red and green) as an address mode m (0 clamp, 1 zero, 2 repeat, 3 mirror) reaches it */
+static void
+edge_texel(int i, int m, const float tex[4][4], float *out)
+{
+	if (m == 0) {
+		i = i < 0 ? 0 : i > 3 ? 3 : i;
+	} else if (m == 1) {
+		if (i < 0 || i > 3) {
+			memset(out, 0, 4 * sizeof(float));
+			return;
+		}
+	} else if (m == 2) {
+		i = ((i % 4) + 4) % 4;
+	} else {
+		int k = ((i % 8) + 8) % 8;
+
+		i = k < 4 ? k : 7 - k;
+	}
+	memcpy(out, tex[i], 4 * sizeof(float));
+}
+
+/* the linear filter at u (v at the row's centre) by address mode m */
+static void
+edge_linear(float u, int m, const float tex[4][4], float *out)
+{
+	float x = u * 4 - 0.5f, f = x - floorf(x), a[4], b[4];
+	int i0 = (int)floorf(x);
+
+	edge_texel(i0, m, tex, a);
+	edge_texel(i0 + 1, m, tex, b);
+	for (int c = 0; c < 4; c++) {
+		out[c] = a[c] + (b[c] - a[c]) * f;
+	}
+}
+
+static void
+test_metal_sample_edge(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateEdgeSource, &cache);
+	static const float tex[4][4] = { { 0, 1, 0, 1 }, { 0.25f, 0.5f, 0.25f, 1 }, { 0.5f, 0.25f, 0.5f, 1 }, { 1, 0, 0.75f, 1 } };
+	static const float us[EDGE_N] = { 0.125f, 0.375f, 0.25f, 0.5f, 0.0f, 1.0f, 1.25f, -0.25f, 0.875f, 0.625f };
+	static const char *const modes[4] = { "clamp-to-edge", "clamp-to-zero", "repeat", "mirrored repeat" };
+	const MTLSamplerAddressMode addr[4] = { MTLSamplerAddressModeClampToEdge, MTLSamplerAddressModeClampToZero,
+		MTLSamplerAddressModeRepeat, MTLSamplerAddressModeMirrorRepeat };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	float coords[EDGE_N][2], want[4][EDGE_N][4];
+
+	if (lib == nil) {
+		return;
+	}
+	for (int i = 0; i < EDGE_N; i++) {
+		coords[i][0] = us[i];
+		coords[i][1] = 0.5f;
+		for (int m = 0; m < 4; m++) {
+			edge_linear(us[i], m, tex, want[m][i]);
+		}
+	}
+	id<MTLTexture> source = gate_texture(MTLPixelFormatRGBA16Float, 4, 1, MTLTextureUsageShaderRead);
+	__fp16 half_texels[16];
+
+	for (int i = 0; i < 16; i++) {
+		half_texels[i] = (__fp16)tex[i / 4][i % 4];
+	}
+	[source replaceRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0 withBytes:half_texels bytesPerRow:32];
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"gate_edge_k", &problem);
+	id<MTLRenderPipelineState> pipe = k != nil ? gate_pipe(lib, @"gate_v", @"gate_edge_f", MTLPixelFormatRGBA32Float,
+	    &problem) : nil;
+	id<MTLRenderPipelineState> full = pipe != nil ? gate_pipe(lib, @"gate_full_v", @"gate_edge_full",
+	    MTLPixelFormatRGBA32Float, &problem) : nil;
+	/* (rows 0-3 the bound samplers by mode; 4 the texture 1:1 at the raw varying of a full-viewport triangle, 5 at 2x) */
+	id<MTLTexture> target = gate_texture(MTLPixelFormatRGBA32Float, EDGE_N, 6,
+	    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+
+	if (full == nil || target == nil) {
+		[t fail:@"%@", problem ?: @"no target"];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> b = [queue commandBuffer];
+	id<MTLBuffer> cb = [g_device newBufferWithBytes:coords length:sizeof(coords) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [g_device newBufferWithLength:EDGE_N * 4 * 16 options:MTLResourceStorageModeShared];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+	const float uv[4] = { 0, 0, 0, 0 };
+
+	[c setComputePipelineState:k];
+	[c setTexture:source atIndex:0];
+	[c setBuffer:cb offset:0 atIndex:0];
+	[c setBuffer:out offset:0 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(EDGE_N, 1, 1)];
+	[c endEncoding];
+	id<MTLRenderCommandEncoder> e = gate_pass(b, target, YES);
+
+	[e setRenderPipelineState:pipe];
+	[e setVertexBytes:uv length:sizeof(uv) atIndex:0];
+	[e setFragmentTexture:source atIndex:0];
+	[e setFragmentBuffer:cb offset:0 atIndex:0];
+	for (int m = 0; m < 4; m++) {
+		[e setViewport:(MTLViewport){ 0, m, EDGE_N, 1, 0, 1 }];
+		[e setFragmentSamplerState:gate_sampler(MTLSamplerMinMagFilterLinear, addr[m]) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e setRenderPipelineState:full];
+	[e setFragmentSamplerState:gate_sampler(MTLSamplerMinMagFilterLinear, MTLSamplerAddressModeClampToEdge) atIndex:0];
+	for (int r = 0; r < 2; r++) {
+		[e setViewport:(MTLViewport){ 0, 4 + r, 4 << r, 1, 0, 1 }];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const float *kv = out.contents;
+	float fv[6][EDGE_N][4];
+
+	[target getBytes:fv bytesPerRow:EDGE_N * 16 fromRegion:MTLRegionMake2D(0, 0, EDGE_N, 6) mipmapLevel:0];
+	for (int r = 0; r < 2; r++) {
+		for (int x = 0; x < 4 << r; x++) {
+			float w[4], u = (x + 0.5f) / (float)(4 << r);
+			const float *h = fv[4 + r][x];
+
+			edge_linear(u, 0, tex, w);
+			if (fabsf(h[0] - w[0]) > 2e-3f || fabsf(h[1] - w[1]) > 2e-3f || fabsf(h[2] - w[2]) > 2e-3f ||
+			    fabsf(h[3] - w[3]) > 2e-3f) {
+				[bad addObject:[NSString stringWithFormat:@"a full-viewport pass %s, pixel %d (u %.4g at the raw "
+				    "varying): %@, want %@", r == 0 ? "at 1:1" : "at 2x", x, u, gate_f4(h), gate_f4(w)]];
+			}
+		}
+	}
+	for (int m = 0; m < 4; m++) {
+		for (int i = 0; i < EDGE_N; i++) {
+			const float *w = want[m][i], *g = kv + (i * 4 + m) * 4, *h = fv[m][i];
+			BOOL kOff = NO, fOff = NO;
+
+			for (int ch = 0; ch < 4; ch++) {
+				kOff |= fabsf(g[ch] - w[ch]) > 2e-3f;
+				fOff |= fabsf(h[ch] - w[ch]) > 2e-3f;
+			}
+			if (kOff) {
+				[bad addObject:[NSString stringWithFormat:@"a kernel's %s at u %.4g: %@, want %@", modes[m], us[i],
+				    gate_f4(g), gate_f4(w)]];
+			}
+			if (fOff) {
+				[bad addObject:[NSString stringWithFormat:@"a fragment shader's bound %s at u %.4g: %@, want %@", modes[m],
+				    us[i], gate_f4(h), gate_f4(w)]];
+			}
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%lu of %d wrong: %@", (unsigned long)bad.count, 2 * 4 * EDGE_N + 12,
+		    [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"%d linear samples right (texel centres, between, at and past both edges) by clamp-to-edge, clamp-to-zero, "
+	    "repeat and mirrored repeat, in a kernel and in a fragment shader; and a full-viewport pass's 12 pixels at the "
+	    "raw varying, 1:1 and 2x", 2 * 4 * EDGE_N + 12];
+}
+
+/*
+ * metal.texture3d: a 4x4x4 RGBA8Unorm texture, texel (x, y, z) = (85x, 85y, 85z, 255 - 16x), uploaded by
+ * -replaceRegion: with rows and images padded (bytesPerRow 32, bytesPerImage 160); every texel read, sampled nearest and
+ * linear at its centre (a kernel); sampled linear in a fragment shader at centres and between them; and a 3D texture
+ * next to a 2D one in one fragment function (the Scene's suspect for a night: its LUT pass).
+ */
+static NSString *const kGate3DSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"struct GateQuad {\n"
+"    float4 pos [[position]];\n"
+"    float2 uv;\n"
+"};\n"
+"\n"
+"/* a triangle over the viewport with the same uv at each vertex: wherever it is read, the uv the constant says */\n"
+"vertex GateQuad gate_v(uint vid [[vertex_id]], constant float4& uv [[buffer(0)]])\n"
+"{\n"
+"    GateQuad o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.uv = uv.xy;\n"
+"    return o;\n"
+"}\n"
+"\n"
+"/* ---- metal.texture3d ---- */\n"
+"kernel void gate_3d_k(\n"
+"    texture3d<float, access::read> r [[texture(0)]],\n"
+"    texture3d<float, access::sample> s [[texture(1)]],\n"
+"    device float4* out [[buffer(0)]],\n"
+"    uint3 id [[thread_position_in_grid]])\n"
+"{\n"
+"    constexpr sampler sn(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+"    constexpr sampler sl(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    uint i = (id.z * 4u + id.y) * 4u + id.x;\n"
+"    float3 c = (float3(id) + 0.5) / 4.0;\n"
+"    out[i * 3u] = r.read(id);\n"
+"    out[i * 3u + 1u] = s.sample(sn, c, level(0.0));\n"
+"    out[i * 3u + 2u] = s.sample(sl, c, level(0.0));\n"
+"}\n"
+"\n"
+"/* a fragment shader: pixel x samples coords[x].xyz, linear */\n"
+"fragment float4 gate_3d_f(GateQuad in [[stage_in]], texture3d<float> v [[texture(0)]], sampler sp [[sampler(0)]],\n"
+"    constant float4* coords [[buffer(0)]])\n"
+"{\n"
+"    return v.sample(sp, coords[uint(in.pos.x)].xyz);\n"
+"}\n"
+"\n"
+"/* a 3D texture next to a 2D one in one function: the 2D's red and green, the 3D's red and green */\n"
+"fragment float4 gate_3d_mix_f(GateQuad in [[stage_in]], texture2d<float> plane [[texture(0)]],\n"
+"    texture3d<float> v [[texture(1)]], sampler sp [[sampler(0)]], constant float4* coords [[buffer(0)]])\n"
+"{\n"
+"    float4 c = coords[uint(in.pos.x)];\n"
+"    float4 a = plane.sample(sp, c.xy);\n"
+"    float4 b = v.sample(sp, c.xyz);\n"
+"    return float4(a.x, a.y, b.x, b.y);\n"
+"}\n";
+
+static void
+tex3d_texel(int x, int y, int z, float *out)
+{
+	x = x < 0 ? 0 : x > 3 ? 3 : x;
+	y = y < 0 ? 0 : y > 3 ? 3 : y;
+	z = z < 0 ? 0 : z > 3 ? 3 : z;
+	out[0] = 85 * x / 255.0f;
+	out[1] = 85 * y / 255.0f;
+	out[2] = 85 * z / 255.0f;
+	out[3] = (255 - 16 * x) / 255.0f;
+}
+
+/* the trilinear filter at c, clamp-to-edge */
+static void
+tex3d_linear(const float *c, float *out)
+{
+	float t[3], f[3];
+	int i0[3];
+
+	for (int k = 0; k < 3; k++) {
+		t[k] = c[k] * 4 - 0.5f;
+		i0[k] = (int)floorf(t[k]);
+		f[k] = t[k] - floorf(t[k]);
+	}
+	memset(out, 0, 4 * sizeof(float));
+	for (int corner = 0; corner < 8; corner++) {
+		float v[4], w = (corner & 1 ? f[0] : 1 - f[0]) * (corner & 2 ? f[1] : 1 - f[1]) * (corner & 4 ? f[2] : 1 - f[2]);
+
+		tex3d_texel(i0[0] + (corner & 1), i0[1] + ((corner >> 1) & 1), i0[2] + ((corner >> 2) & 1), v);
+		for (int k = 0; k < 4; k++) {
+			out[k] += w * v[k];
+		}
+	}
+}
+
+static void
+test_metal_texture3d(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGate3DSource, &cache);
+	static const uint8_t plane[2][2][4] = { { { 255, 0, 0, 255 }, { 0, 255, 0, 255 } },
+		{ { 0, 0, 255, 255 }, { 255, 255, 255, 255 } } };
+	static const float coords[8][4] = {
+		{ 0.125f, 0.125f, 0.125f, 0 }, { 0.875f, 0.375f, 0.625f, 0 }, { 0.25f, 0.125f, 0.125f, 0 },
+		{ 0.5f, 0.5f, 0.5f, 0 }, { 0.375f, 0.625f, 0.875f, 0 }, { 0.75f, 0.25f, 0.25f, 0 },
+		{ 0.625f, 0.875f, 0.375f, 0 }, { 0.875f, 0.875f, 0.875f, 0 } };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+	uint8_t padded[160 * 4];
+	int wrong = 0;
+
+	if (lib == nil) {
+		return;
+	}
+	d.textureType = MTLTextureType3D;
+	d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.width = d.height = d.depth = 4;
+	d.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> v = [g_device newTextureWithDescriptor:d];
+
+	if (v == nil) {
+		[t fail:@"no 4x4x4 RGBA8Unorm 3D texture"];
+		return;
+	}
+	memset(padded, 0xee, sizeof(padded));
+	for (int z = 0; z < 4; z++) {
+		for (int y = 0; y < 4; y++) {
+			for (int x = 0; x < 4; x++) {
+				uint8_t *o = padded + z * 160 + y * 32 + x * 4;
+
+				o[0] = (uint8_t)(85 * x);
+				o[1] = (uint8_t)(85 * y);
+				o[2] = (uint8_t)(85 * z);
+				o[3] = (uint8_t)(255 - 16 * x);
+			}
+		}
+	}
+	[v replaceRegion:MTLRegionMake3D(0, 0, 0, 4, 4, 4) mipmapLevel:0 slice:0 withBytes:padded bytesPerRow:32
+	    bytesPerImage:160];
+	id<MTLTexture> flat = gate_texture(MTLPixelFormatRGBA8Unorm, 2, 2, MTLTextureUsageShaderRead);
+
+	[flat replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:plane bytesPerRow:8];
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"gate_3d_k", &problem);
+	id<MTLRenderPipelineState> fp = k != nil ? gate_pipe(lib, @"gate_v", @"gate_3d_f", MTLPixelFormatRGBA32Float,
+	    &problem) : nil;
+	id<MTLRenderPipelineState> mp = fp != nil ? gate_pipe(lib, @"gate_v", @"gate_3d_mix_f", MTLPixelFormatRGBA32Float,
+	    &problem) : nil;
+	/* (row 0 the fragment shader's linear samples, 1 beside the 2D texture, 2 its nearest ones a little off the centres) */
+	id<MTLTexture> target = gate_texture(MTLPixelFormatRGBA32Float, 8, 3,
+	    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	float near[8][4];
+
+	for (int i = 0; i < 8; i++) {
+		for (int ch = 0; ch < 4; ch++) {
+			near[i][ch] = coords[i][ch] + (ch < 3 ? 0.03f : 0);
+		}
+	}
+
+	if (mp == nil || target == nil) {
+		[t fail:@"%@", problem ?: @"no target"];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> b = [queue commandBuffer];
+	id<MTLBuffer> out = [g_device newBufferWithLength:64 * 3 * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> cb = [g_device newBufferWithBytes:coords length:sizeof(coords) options:MTLResourceStorageModeShared];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+	id<MTLSamplerState> linear = gate_sampler(MTLSamplerMinMagFilterLinear, MTLSamplerAddressModeClampToEdge);
+	const float uv[4] = { 0, 0, 0, 0 };
+
+	[c setComputePipelineState:k];
+	[c setTexture:v atIndex:0];
+	[c setTexture:v atIndex:1];
+	[c setBuffer:out offset:0 atIndex:0];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+	[c endEncoding];
+	id<MTLRenderCommandEncoder> e = gate_pass(b, target, YES);
+
+	[e setVertexBytes:uv length:sizeof(uv) atIndex:0];
+	[e setFragmentBuffer:cb offset:0 atIndex:0];
+	[e setFragmentSamplerState:linear atIndex:0];
+	[e setViewport:(MTLViewport){ 0, 0, 8, 1, 0, 1 }];
+	[e setRenderPipelineState:fp];
+	[e setFragmentTexture:v atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e setViewport:(MTLViewport){ 0, 1, 8, 1, 0, 1 }];
+	[e setRenderPipelineState:mp];
+	[e setFragmentTexture:flat atIndex:0];
+	[e setFragmentTexture:v atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e setViewport:(MTLViewport){ 0, 2, 8, 1, 0, 1 }];
+	[e setRenderPipelineState:fp];
+	[e setFragmentTexture:v atIndex:0];
+	[e setFragmentBytes:near length:sizeof(near) atIndex:0];
+	[e setFragmentSamplerState:gate_sampler(MTLSamplerMinMagFilterNearest, MTLSamplerAddressModeClampToEdge) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const float *kv = out.contents;
+	static const char *const how[3] = { "read", "sampled nearest", "sampled linear at its centre" };
+
+	for (int i = 0; i < 64; i++) {
+		float w[4];
+
+		tex3d_texel(i % 4, (i / 4) % 4, i / 16, w);
+		for (int m = 0; m < 3; m++) {
+			const float *g = kv + (i * 3 + m) * 4;
+
+			if (fabsf(g[0] - w[0]) > 2e-3f || fabsf(g[1] - w[1]) > 2e-3f || fabsf(g[2] - w[2]) > 2e-3f ||
+			    fabsf(g[3] - w[3]) > 2e-3f) {
+				if (wrong++ < 4) {
+					[bad addObject:[NSString stringWithFormat:@"texel %d %d %d %s: %@, want %@", i % 4, (i / 4) % 4,
+					    i / 16, how[m], gate_f4(g), gate_f4(w)]];
+				}
+			}
+		}
+	}
+	float fv[3][8][4];
+
+	[target getBytes:fv bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(0, 0, 8, 3) mipmapLevel:0];
+	for (int i = 0; i < 8; i++) {
+		float w[4], m[4], a[4], n[4];
+
+		tex3d_linear(coords[i], w);
+		tex3d_texel((int)floorf(near[i][0] * 4), (int)floorf(near[i][1] * 4), (int)floorf(near[i][2] * 4), n);
+		if (fabsf(fv[2][i][0] - n[0]) > 2e-3f || fabsf(fv[2][i][1] - n[1]) > 2e-3f || fabsf(fv[2][i][2] - n[2]) > 2e-3f ||
+		    fabsf(fv[2][i][3] - n[3]) > 2e-3f) {
+			wrong++;
+			[bad addObject:[NSString stringWithFormat:@"a fragment shader's nearest sample at %.4g %.4g %.4g: %@, want %@",
+			    near[i][0], near[i][1], near[i][2], gate_f4(fv[2][i]), gate_f4(n)]];
+		}
+		/* (the 2D one sampled linear at its own texels' centres or between them: its texels' mean where between) */
+		for (int ch = 0; ch < 2; ch++) {
+			float sx = coords[i][0] * 2 - 0.5f, sy = coords[i][1] * 2 - 0.5f, fx, fy, v00, v01, v10, v11;
+			int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+
+			fx = sx - floorf(sx);
+			fy = sy - floorf(sy);
+#define PLANE(X, Y) (plane[(Y) < 0 ? 0 : (Y) > 1 ? 1 : (Y)][(X) < 0 ? 0 : (X) > 1 ? 1 : (X)][ch] / 255.0f)
+			v00 = PLANE(x0, y0);
+			v01 = PLANE(x0 + 1, y0);
+			v10 = PLANE(x0, y0 + 1);
+			v11 = PLANE(x0 + 1, y0 + 1);
+#undef PLANE
+			a[ch] = (v00 * (1 - fx) + v01 * fx) * (1 - fy) + (v10 * (1 - fx) + v11 * fx) * fy;
+		}
+		m[0] = a[0];
+		m[1] = a[1];
+		m[2] = w[0];
+		m[3] = w[1];
+		if (fabsf(fv[0][i][0] - w[0]) > 2e-3f || fabsf(fv[0][i][1] - w[1]) > 2e-3f || fabsf(fv[0][i][2] - w[2]) > 2e-3f ||
+		    fabsf(fv[0][i][3] - w[3]) > 2e-3f) {
+			wrong++;
+			[bad addObject:[NSString stringWithFormat:@"a fragment shader's linear sample at %.4g %.4g %.4g: %@, want %@",
+			    coords[i][0], coords[i][1], coords[i][2], gate_f4(fv[0][i]), gate_f4(w)]];
+		}
+		if (fabsf(fv[1][i][0] - m[0]) > 2e-3f || fabsf(fv[1][i][1] - m[1]) > 2e-3f || fabsf(fv[1][i][2] - m[2]) > 2e-3f ||
+		    fabsf(fv[1][i][3] - m[3]) > 2e-3f) {
+			wrong++;
+			[bad addObject:[NSString stringWithFormat:@"a 3D texture next to a 2D one, at %.4g %.4g %.4g: %@ (the 2D's red "
+			    "and green, the 3D's), want %@", coords[i][0], coords[i][1], coords[i][2], gate_f4(fv[1][i]), gate_f4(m)]];
+		}
+	}
+	if (wrong != 0) {
+		[t fail:@"%d wrong: %@%s", wrong, [bad componentsJoinedByString:@"; "], wrong > (int)bad.count ? " ..." : ""];
+		return;
+	}
+	[t pass:@"a 4x4x4 RGBA8Unorm uploaded with padded rows and images: all 64 texels read, sampled nearest and linear at "
+	    "their centres in a kernel; 8 linear and 8 nearest samples in a fragment shader; and beside a 2D texture in one "
+	    "function"];
+}
+
+/*
+ * metal.packed16: the four packed 16-bit formats (40-43) in Apple's layout, the channels named from the low end: the
+ * word an Apple M4 stored for a clear of (0.5, 0.25, 0.75, alpha) -- as metal2vulkan recorded them -- read and sampled
+ * must decode to the clear's codes; and a clear here must store a word whose fields hold the same codes (to one, for
+ * the rounding of the halves). A format the device does not make is a SKIP of that format.
+ */
+static NSString *const kGatePacked16Source = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.packed16: a texel read and sampled ---- */\n"
+"kernel void gate_p16_k(\n"
+"    texture2d<float, access::read> r [[texture(0)]],\n"
+"    texture2d<float, access::sample> s [[texture(1)]],\n"
+"    device float4* out [[buffer(0)]],\n"
+"    uint id [[thread_position_in_grid]])\n"
+"{\n"
+"    constexpr sampler sn(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+"    if (id == 0u) {\n"
+"        out[0] = r.read(uint2(0u, 0u));\n"
+"        out[1] = s.sample(sn, float2(0.25, 0.25), level(0.0));\n"
+"    }\n"
+"}\n";
+
+static void
+test_metal_packed16(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGatePacked16Source, &cache);
+	static const struct {
+		MTLPixelFormat format;
+		const char *name;
+		uint16_t word;          /* what the M4 stored */
+		float alpha;            /* the clear's alpha (here: 0 or 1 where one bit holds it) */
+		unsigned off[4], bits[4];
+	} formats[] = {
+		{ MTLPixelFormatB5G6R5Unorm, "B5G6R5Unorm", 0x8217, 1.0f, { 11, 5, 0, 0 }, { 5, 6, 5, 0 } },
+		{ MTLPixelFormatA1BGR5Unorm, "A1BGR5Unorm", 0x822e, 0.0f, { 11, 6, 1, 0 }, { 5, 5, 5, 1 } },
+		{ MTLPixelFormatABGR4Unorm, "ABGR4Unorm", 0x84b1, 0.1f, { 12, 8, 4, 0 }, { 4, 4, 4, 4 } },
+		{ MTLPixelFormatBGR5A1Unorm, "BGR5A1Unorm", 0xc117, 1.0f, { 10, 5, 0, 15 }, { 5, 5, 5, 1 } },
+	};
+	NSMutableArray<NSString *> *bad = [NSMutableArray array], *skipped = [NSMutableArray array];
+	NSString *problem = nil;
+	unsigned done = 0;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"gate_p16_k", &problem);
+
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+
+	for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		const uint16_t words[4] = { formats[f].word, formats[f].word, formats[f].word, formats[f].word };
+		id<MTLTexture> tex = gate_texture(formats[f].format, 2, 2, MTLTextureUsageShaderRead);
+		id<MTLTexture> target = gate_texture(formats[f].format, 4, 4, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		float want[4];
+
+		if (tex == nil) {
+			[skipped addObject:@(formats[f].name)];
+			continue;
+		}
+		for (int c = 0; c < 4; c++) {
+			unsigned max = (1u << formats[f].bits[c]) - 1;
+
+			want[c] = formats[f].bits[c] == 0 ? (c == 3 ? 1.0f : 0.0f) :
+			    (float)((formats[f].word >> formats[f].off[c]) & max) / (float)max;
+		}
+		[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:words bytesPerRow:4];
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLBuffer> out = [g_device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+		id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+		[c setComputePipelineState:k];
+		[c setTexture:tex atIndex:0];
+		[c setTexture:tex atIndex:1];
+		[c setBuffer:out offset:0 atIndex:0];
+		[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+		[c endEncoding];
+		if (target != nil) {
+			MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+
+			p.colorAttachments[0].texture = target;
+			p.colorAttachments[0].loadAction = MTLLoadActionClear;
+			p.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.25, 0.75, formats[f].alpha);
+			p.colorAttachments[0].storeAction = MTLStoreActionStore;
+			[[b renderCommandEncoderWithDescriptor:p] endEncoding];
+		}
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", formats[f].name, problem]];
+			continue;
+		}
+		const float *g = out.contents;
+
+		for (int m = 0; m < 2; m++) {
+			if (fabsf(g[m * 4] - want[0]) > 2e-3f || fabsf(g[m * 4 + 1] - want[1]) > 2e-3f ||
+			    fabsf(g[m * 4 + 2] - want[2]) > 2e-3f || fabsf(g[m * 4 + 3] - want[3]) > 2e-3f) {
+				[bad addObject:[NSString stringWithFormat:@"%s, the M4's word 0x%04x %s: %@, want %@ (Apple's layout: "
+				    "red at bit %u, blue at %u)", formats[f].name, formats[f].word, m == 0 ? "read" : "sampled",
+				    gate_f4(g + m * 4), gate_f4(want), formats[f].off[0], formats[f].off[2]]];
+			}
+		}
+		if (target != nil) {
+			uint16_t w = 0;
+			const float clear[4] = { 0.5f, 0.25f, 0.75f, formats[f].alpha };
+			BOOL off = NO;
+
+			[target getBytes:&w bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+			for (int ch = 0; ch < 4; ch++) {
+				unsigned max = (1u << formats[f].bits[ch]) - 1;
+
+				if (formats[f].bits[ch] != 0) {
+					int code = (int)((w >> formats[f].off[ch]) & max), wanted = (int)lrintf(clear[ch] * max);
+
+					off |= abs(code - wanted) > 1;
+				}
+			}
+			if (off) {
+				[bad addObject:[NSString stringWithFormat:@"%s, a clear of 0.5 0.25 0.75 %.1f stored 0x%04x (the M4 "
+				    "stored 0x%04x)", formats[f].name, formats[f].alpha, w, formats[f].word]];
+			}
+		}
+		done++;
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], skipped.count != 0 ? [NSString stringWithFormat:@" (not "
+		    "made: %@)", [skipped componentsJoinedByString:@" "]] : @""];
+		return;
+	}
+	if (done == 0) {
+		[t skip:@"the device makes none of the four (%@)", [skipped componentsJoinedByString:@" "]];
+		return;
+	}
+	[t pass:@"%u of 4 in Apple's layout (the M4's words read and sampled to their clear colours, clears stored as its "
+	    "words)%@", done, skipped.count != 0 ? [NSString stringWithFormat:@"; not made: %@",
+	    [skipped componentsJoinedByString:@" "]] : @""];
+}
+
+/*
+ * metal.gputime: six command buffers committed back to back, big and small in turn (a kernel of n rounds a thread, the
+ * small a quarter of the big), then an empty one: the GPUStartTime and GPUEndTime of each that did work > 0, each
+ * buffer after the one before it and not overlapping it, the big ones within 2x of each other, the small ones between
+ * 5 % and 75 % of a big one, the empty one under 2 ms (or no times: it did nothing on the GPU). A driver that takes a
+ * buffer's times from when it saw buffers done -- the K40 port's: where two finish together, one carries both -- fails
+ * it; that is a finding about the times, reported as found, not a crash.
+ */
+static NSString *const kGateTimeSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.gputime: work of a known size (n rounds of a hash a thread) ---- */\n"
+"kernel void gate_spin(\n"
+"    device uint* out [[buffer(0)]],\n"
+"    constant uint& n [[buffer(1)]],\n"
+"    uint id [[thread_position_in_grid]])\n"
+"{\n"
+"    uint x = id * 2654435761u + 1u;\n"
+"    for (uint k = 0u; k < n; k++) {\n"
+"        x ^= x >> 16u;\n"
+"        x *= 0x7feb352du;\n"
+"        x ^= x >> 15u;\n"
+"    }\n"
+"    out[id] = x;\n"
+"}\n";
+
+static void
+test_metal_gputime(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateTimeSource, &cache);
+	enum { THREADS = 4096, RUNS = 7 };
+	NSString *problem = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"gate_spin", &problem);
+
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:THREADS * 4 options:MTLResourceStorageModePrivate];
+	uint32_t n = 2048;
+	CFTimeInterval began;
+
+	/* the big buffer's size: about 8 ms by the wall */
+	for (int round = 0; round < 3; round++) {
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+		[c setComputePipelineState:k];
+		[c setBuffer:out offset:0 atIndex:0];
+		[c setBytes:&n length:sizeof(n) atIndex:1];
+		[c dispatchThreadgroups:MTLSizeMake(THREADS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[c endEncoding];
+		began = CACurrentMediaTime();
+		if (!finish(b, &problem)) {
+			[t fail:@"%@", problem];
+			return;
+		}
+		double took = CACurrentMediaTime() - began;
+
+		n = (uint32_t)fmin(fmax(n * 0.008 / fmax(took, 1e-4), 64), 1 << 22);
+	}
+	id<MTLCommandBuffer> runs[RUNS];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+
+	for (int r = 0; r < RUNS; r++) {
+		uint32_t rounds = r % 2 == 0 ? n : n / 4;
+
+		runs[r] = [queue commandBuffer];
+		if (r < RUNS - 1) {
+			id<MTLComputeCommandEncoder> c = [runs[r] computeCommandEncoder];
+
+			[c setComputePipelineState:k];
+			[c setBuffer:out offset:0 atIndex:0];
+			[c setBytes:&rounds length:sizeof(rounds) atIndex:1];
+			[c dispatchThreadgroups:MTLSizeMake(THREADS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[c endEncoding];
+		}
+		[runs[r] addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			dispatch_semaphore_signal(done);
+		}];
+	}
+	for (int r = 0; r < RUNS; r++) {
+		[runs[r] commit];
+	}
+	for (int r = 0; r < RUNS; r++) {
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) != 0) {
+			[t fail:@"the command buffers had not all come back after 10 s"];
+			return;
+		}
+	}
+	double s[RUNS], e[RUNS], d[RUNS], bigs[3], big;
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSMutableString *times = [NSMutableString string];
+
+	for (int r = 0; r < RUNS; r++) {
+		s[r] = runs[r].GPUStartTime;
+		e[r] = runs[r].GPUEndTime;
+		d[r] = e[r] - s[r];
+		[times appendFormat:@"%s%s %.3f ms", r != 0 ? ", " : "", r == RUNS - 1 ? "empty" : r % 2 == 0 ? "big" : "small",
+		    d[r] * 1000];
+		if (runs[r].status != MTLCommandBufferStatusCompleted) {
+			[bad addObject:[NSString stringWithFormat:@"buffer %d ended with status %ld", r + 1, (long)runs[r].status]];
+		}
+	}
+	for (int r = 0; r < 3; r++) {
+		bigs[r] = d[r * 2];
+	}
+	qsort(bigs, 3, sizeof(double), perf_order);
+	big = bigs[1];
+	for (int r = 0; r < RUNS; r++) {
+		/* (the empty one: times of 0 are an answer -- it did nothing on the GPU -- but not times out of order) */
+		if (r < RUNS - 1 && (!(s[r] > 0) || !(e[r] > 0))) {
+			[bad addObject:[NSString stringWithFormat:@"buffer %d: GPUStartTime %.6f, GPUEndTime %.6f", r + 1, s[r], e[r]]];
+		} else if (r < RUNS - 1 && !(d[r] > 0)) {
+			[bad addObject:[NSString stringWithFormat:@"buffer %d did work and took %.3f ms", r + 1, d[r] * 1000]];
+		}
+		if (r > 0 && s[r] > 0 && e[r - 1] > 0 && s[r] < e[r - 1] - 1e-4) {
+			[bad addObject:[NSString stringWithFormat:@"buffer %d starts %.3f ms before buffer %d ends", r + 1,
+			    (e[r - 1] - s[r]) * 1000, r]];
+		}
+		if (r < RUNS - 1 && r % 2 == 0 && (d[r] < big * 0.5 || d[r] > big * 2)) {
+			[bad addObject:[NSString stringWithFormat:@"big buffer %d took %.3f ms against a median of %.3f", r + 1,
+			    d[r] * 1000, big * 1000]];
+		}
+		if (r < RUNS - 1 && r % 2 == 1 && (d[r] < big * 0.05 || d[r] > big * 0.75)) {
+			[bad addObject:[NSString stringWithFormat:@"small buffer %d (a quarter of the work) took %.3f ms, a big one "
+			    "%.3f", r + 1, d[r] * 1000, big * 1000]];
+		}
+	}
+	if (s[RUNS - 1] > 0 && (d[RUNS - 1] < 0 || d[RUNS - 1] > 0.002)) {
+		[bad addObject:[NSString stringWithFormat:@"the empty buffer took %.3f ms", d[RUNS - 1] * 1000]];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@ (times: %@; %u rounds a thread in a big one)", [bad componentsJoinedByString:@"; "], times, n];
+		return;
+	}
+	[t pass:@"ordered, none overlapping, each the size of its work: %@ (%u rounds a thread in a big one)", times, n];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -11763,6 +13235,14 @@ static const struct {
 	{ "metal.perf.control", test_metal_perf_control },
 	{ "metal.perf.arrays", test_metal_perf_arrays },
 	{ "metal.perf.toon", test_metal_perf_toon },
+	/* (build 41: the driver bugs the Scene tab found on 12-22, each bug's class a case) */
+	{ "metal.sampler.index", test_metal_sampler_index },
+	{ "metal.varying.matrix", test_metal_varying_matrix },
+	{ "metal.target.float", test_metal_target_float },
+	{ "metal.sample.edge", test_metal_sample_edge },
+	{ "metal.texture3d", test_metal_texture3d },
+	{ "metal.packed16", test_metal_packed16 },
+	{ "metal.gputime", test_metal_gputime },
 	{ "metal.stress", test_metal_stress },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))

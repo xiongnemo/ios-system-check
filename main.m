@@ -9,6 +9,7 @@
 //     systemcheck://metal/stress                                 (the Metal tab's Stress button: ~30 s of heavy frames)
 //     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque][&lut=off]...
 //                                                                (the Scene tab's Run: 30 s at 0.6 by default)
+//     systemcheck://scene/pattern[?seconds=N][&pattern=anim]     (a fixed test pattern full screen, 10 s: README)
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,
 // and their lines on /dev/console ("gpucheck: ...", "metalcheck: ...", "videocheck: ...") are what they were in the
@@ -378,7 +379,8 @@ query_value(NSURL *url, NSString *name)
 				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
 			} else if ([url.path isEqualToString:@"/stress"] && [tabs[i].name isEqualToString:@"metal"]) {
 				metal_stress();
-			} else if ([url.path isEqualToString:@"/run"] && [tabs[i].name isEqualToString:@"scene"]) {
+			} else if (([url.path isEqualToString:@"/run"] || [url.path isEqualToString:@"/pattern"]) &&
+			    [tabs[i].name isEqualToString:@"scene"]) {
 				NSMutableDictionary<NSString *, NSString *> *query = [NSMutableDictionary dictionary];
 
 				for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url
@@ -387,7 +389,11 @@ query_value(NSURL *url, NSString *name)
 						query[item.name] = item.value;
 					}
 				}
-				scene_run(query);
+				if ([url.path isEqualToString:@"/pattern"]) {
+					scene_pattern(query);
+				} else {
+					scene_run(query);
+				}
 			}
 			return YES;
 		}

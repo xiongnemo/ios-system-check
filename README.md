@@ -8,7 +8,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
 | Tab | Was | What it does |
 |---|---|---|
 | GPU | GPU Check | Every graphics capability an iOS game may use, one test at a time: OpenGL ES 1/2/3, texture and compressed formats, extensions, presenting, GLKit, CADisplayLink, Core Image, Metal, SceneKit, SpriteKit. Each is PASS / FAIL / SKIP; one that crashes or hangs the app is marked CRASHED / HUNG and skipped from then on |
-| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Since 1.6 also what a frame costs (`metal.perf.*`, below): a game's scene pass at a Unity game's size and formats (673 x 1458, 4x MSAA RG11B10Float + Depth32Float_Stencil8, 100 draws) with 16 local arrays a pixel, written the way Unity's HLSLcc writes D3D's indexable temporaries, and with a heavy toon-like shader (32 texture samples with a 4x4 PCF shadow, 25 dfdx/dfdy pairs), each timed and checked pixel by pixel; stencil-only texture views (X32_Stencil8, Stencil8), 8- and 16-bit integer vertex formats read into floats (not normalised), local arrays on every road of the port's translator; and, only when asked, 30 seconds of such frames (`metal.stress`). Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone (all of 1.6's). MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
+| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Since 1.6 also what a frame costs (`metal.perf.*`, below): a game's scene pass at a Unity game's size and formats (673 x 1458, 4x MSAA RG11B10Float + Depth32Float_Stencil8, 100 draws) with 16 local arrays a pixel, written the way Unity's HLSLcc writes D3D's indexable temporaries, and with a heavy toon-like shader (32 texture samples with a 4x4 PCF shadow, 25 dfdx/dfdy pairs), each timed and checked pixel by pixel; stencil-only texture views (X32_Stencil8, Stencil8), 8- and 16-bit integer vertex formats read into floats (not normalised), local arrays on every road of the port's translator; and, only when asked, 30 seconds of such frames (`metal.stress`). Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone (all of 1.6's). Since 1.8 there is also a case for each class of driver bug the Scene tab found (`metal.sampler.index`, `metal.varying.matrix`, `metal.target.float`, `metal.sample.edge`, `metal.texture3d`, `metal.packed16`, `metal.gputime`; below), each with exact answers. MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
 | Video | VideoCheck | A 6-second test video (ffmpeg's testsrc2) looped with AVPlayer and AVPlayerLayer, with the player's state |
 | Sensors | Sensor Check | Every sensor and hardware input, live: light, proximity, accelerometer, gyroscope, magnetometer, barometer, pedometer, compass, location, battery, microphone, cameras, Bluetooth, orientation, volume buttons, the display's frame rate, touch, haptics |
 | Motion | Motion Test | A 3D phone that turns with this one (Core Motion's attitude), with the accelerometer, gyroscope and device-motion values below it |
@@ -40,6 +40,35 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
   dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
   error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
+- Since 1.8 (build 41) the Metal tab's Run also has a case for each class of driver bug the Scene tab's known answers
+  found on the K40 port. Each checks exact answers worked out in the app, and each failure says what it read and what
+  it expected:
+  - `metal.sampler.index`: 2D textures sampled through a sampler state bound at an index other than the texture's: 1
+    with nothing at 0 (the bug: it read zeros), 2 alone, 3 with 0 bound as a decoy, 15 (the last), two textures with
+    swapped sampler indices in one function, and a bound sampler beside a `constexpr` one. Each is sampled at the raw
+    varying and at a computed coordinate.
+  - `metal.varying.matrix`: vertex-to-fragment varyings of every width -- half to half4 and float to float4, flat and
+    smooth (the 4-wide ones also centroid and without perspective), and short, ushort, int and uint (flat) -- into
+    RGBA32Float, RGBA16Float, RG11B10Float, RGBA32Sint and RGBA32Uint. (The bug: half4 `[[flat]]` read as packed
+    halves.)
+  - `metal.target.float`: (1.5, -0.5, 3, 2) into RGBA16Float, RG11B10Float and RGBA32Float, unclamped. The same
+    function is drawn into RGBA8Unorm first, and a second function is drawn only into float formats. (The bug: 1.075
+    read as 1.0.)
+  - `metal.sample.edge`: linear samples at texel centres, between them, at the edges and past them, with
+    clamp-to-edge, clamp-to-zero, repeat and mirrored repeat, in a kernel and in a fragment shader. Also a
+    full-viewport pass sampling its source at the raw varying, at 1:1 and 2x. (The bug: a blur with a step of 0 read
+    0.18 for 0.25.)
+  - `metal.texture3d`: a 4x4x4 texture uploaded with `replaceRegion` with padded rows and images (`bytesPerImage`).
+    Every texel is read and sampled nearest and linear in a kernel; there are linear and nearest samples in a fragment
+    shader, and a 3D texture next to a 2D one in one function.
+  - `metal.packed16`: B5G6R5Unorm, A1BGR5Unorm, ABGR4Unorm and BGR5A1Unorm (40-43) in Apple's layout, colour channels
+    named from the low bit (B5G6R5Unorm: blue in bits 0-4, red in 11-15). The test samples the words an Apple GPU
+    stored for a clear of (0.5, 0.25, 0.75) (0x8217, 0x822e, 0x84b1, 0xc117) and expects the colour back, then clears
+    and reads the word back. The Pixels tab's rows for these four formats use the same layout.
+  - `metal.gputime`: six command buffers of known work (big and small in turn), then an empty one. Their
+    `GPUStartTime`/`GPUEndTime` must be in order, must not overlap, must be above 0 for buffers that did work, and
+    each buffer's time must match the size of its work. The K40 port's driver reports when buffers complete, not when
+    they ran, so this case is expected to fail there; it reports what it read.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
@@ -85,9 +114,38 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   - Written: `Documents/scene.log` (appended), `scene.csv` (one line per frame: the times above, each command buffer's
     GPU time, errors), `scene-0120.png`, `scene-0600.png`, `scene-1200.png`. The summary is one line on the console,
     `scene: PASS ...` or `scene: FAIL ...`, with a line per checked frame (its hashes) before it.
+- The test pattern (1.8): `systemcheck://scene/pattern[?seconds=N][&pattern=anim]` shows a fixed picture on the
+  Scene tab's full-screen CAMetalLayer (status bar hidden) and copies it into every drawable for N seconds (default 10,
+  from 0.5 to 600). A script on a computer can build the same picture and compare it with what the panel scans out.
+  The format is BGRA8Unorm (not sRGB, so no conversion), and the drawable is 1125 x 2436 (W x H) on the K40 port; at
+  another size the formulas below are applied at that size. Pixel (x, y), counted from the top left starting at 0, is
+  (R, G, B) with alpha 255. The first rule that matches applies:
+  1. Corner markers, 32 x 32 (x < 32 or x >= W - 32, and y < 32 or y >= H - 32): top left (255, 0, 0), top right
+     (0, 255, 0), bottom left (0, 0, 255), bottom right (255, 255, 255).
+  2. A 1-pixel border (x = 0, y = 0, x = W - 1 or y = H - 1): (255, 255, 255).
+  3. By rows:
+
+     | rows | pixel |
+     | --- | --- |
+     | y < 32 | (0, 0, 0) |
+     | 32 <= y < 432 | colour bars: i = floor(8x / W), c = 7 - i; (255 * bit 1 of c, 255 * bit 2 of c, 255 * bit 0 of c): white, yellow, cyan, green, magenta, red, blue, black from the left |
+     | 432 <= y < 1032 | a grid of 1-pixel lines: (255, 255, 255) where x % 16 = 0 or (y - 432) % 16 = 0, otherwise (0, 0, 0) |
+     | 1032 <= y < 1132 | single-pixel checkerboard: (255, 255, 255) where x + y is even, otherwise (0, 0, 0) |
+     | 1132 <= y < 1532 | ramps: v = floor(256x / W), k = floor((y - 1132) / 100); k = 0: (v, v, v), 1: (v, 0, 0), 2: (0, v, 0), 3: (0, 0, v) |
+     | 1532 <= y < 1932 | coordinates: (x % 256, y % 256, floor(x / 256) + 16 * floor(y / 256)) |
+     | 1932 <= y < 2132 | the frame counter n: k = floor((y - 1932) / 50), cell = floor(32x / W), b = bit (31 - cell) of the 32-bit word (n for k = 0 and 2, NOT n for k = 1): (255, 255, 255) for a 1, (0, 0, 0) for a 0; k = 3: (n % 256, n % 256, n % 256) |
+     | y >= 2132 | (64, 128, 192) |
+
+  In the static pattern n is 0. With `pattern=anim`, n is the number of the drawable being presented, counting from
+  0, so each frame changes only the counter band. A torn or partial present shows two different counters: the bands
+  at k = 0 and 2 disagree, or k = 1 is not the complement of k = 0. The log gives the size, the FNV-1a 64 hash of frame
+  0's bytes (B, G, R, A per pixel, rows of 4W bytes), the time the first drawable was committed, and at the end how
+  many drawables were presented and the last value of the counter. The formulas are also in `scene.m`
+  (`pattern_pixel`).
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
 - From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` opens that tab,
-  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://effects/photos` adds
+  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://scene/pattern` is the
+  test pattern above. `systemcheck://effects/photos` adds
   60 numbered test pictures to Photos.
   `systemcheck://effects/still?scene=NAME` (without `?scene`: every scenario in turn) shows an Effects scenario frozen
   -- animations held at a fixed point, the Metal shader at a fixed time -- and prints `effectscheck: still NAME ready`

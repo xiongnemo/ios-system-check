@@ -32,6 +32,9 @@ void pixels_run(void);                          /* every case of the Pixels tab,
    view final (the default), hdr, post, depth, normal, albedo, nodepth or shadow; resolve=opaque: no transparent pass;
    lut=off, tonemap=off, bloom=off, vignette=off, fxaa=off: that post stage left out */
 void scene_run(NSDictionary<NSString *, NSString *> *query);
+/* systemcheck://scene/pattern[?seconds=N][&pattern=anim] (build 41): a fixed test pattern on the full-screen
+   CAMetalLayer, BGRA8Unorm, a drawable a frame for N s (10; 0.5..600); anim: its counter band the drawable's number */
+void scene_pattern(NSDictionary<NSString *, NSString *> *query);
 
 /*
  * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,

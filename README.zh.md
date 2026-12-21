@@ -8,7 +8,7 @@
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
 | GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
-| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。从 1.8 起，Scene 页查出的每一类驱动 bug 也各有一个用例（`metal.sampler.index`、`metal.varying.matrix`、`metal.target.float`、`metal.sample.edge`、`metal.texture3d`、`metal.packed16`、`metal.gputime`，见下），答案都精确。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
 | Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
 | Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
@@ -35,6 +35,27 @@
 - `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
   秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
   个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
+- 从 1.8（build 41）起，Metal 页的 Run 还为 Scene 页的已知答案在 K40 移植版上查出的每一类驱动 bug 各设了一个用例。
+  答案都由应用自己算出、精确比较；失败时写明读到了什么、应该是什么：
+  - `metal.sampler.index`：2D 纹理通过绑定在别的索引上的 sampler state 采样：索引 1 且 0 上没绑（这个 bug：读出全
+    0）、只绑 2、绑 3 且 0 上绑一个干扰的、15（最后一个）、一个函数里两张纹理互换 sampler 索引、绑定的 sampler 和
+    `constexpr` sampler 同在一个函数里。每种都在原样的 varying 和算出来的坐标上各采一次。
+  - `metal.varying.matrix`：顶点到片元的各种宽度的 varying——half 到 half4、float 到 float4，flat 和 smooth（4 宽的还
+    有 centroid 和无透视），short、ushort、int、uint（flat）——写进 RGBA32Float、RGBA16Float、RG11B10Float、
+    RGBA32Sint、RGBA32Uint。（这个 bug：half4 `[[flat]]` 被当成打包的 half 读。）
+  - `metal.target.float`：(1.5, -0.5, 3, 2) 写进 RGBA16Float、RG11B10Float、RGBA32Float，不得截断。同一个函数先画进
+    RGBA8Unorm，另一个函数只画进浮点格式。（这个 bug：1.075 读成 1.0。）
+  - `metal.sample.edge`：在纹素中心、纹素之间、边上和边外做线性采样，用 clamp-to-edge、clamp-to-zero、repeat、
+    mirrored repeat，在 kernel 和片元着色器里各做一遍；还有一个铺满视口的 pass 在原样的 varying 上采它的源，1:1 和 2
+    倍各一次。（这个 bug：步长为 0 的模糊把 0.25 读成 0.18。）
+  - `metal.texture3d`：4x4x4 纹理用 `replaceRegion` 上传，行和层都带填充（`bytesPerImage`）。kernel 里每个纹素都
+    read、最近点采样、线性采样；片元着色器里线性和最近点采样；一个函数里 3D 纹理和 2D 纹理并列。
+  - `metal.packed16`：B5G6R5Unorm、A1BGR5Unorm、ABGR4Unorm、BGR5A1Unorm（40-43）按苹果的布局，颜色通道从低位起名
+    （B5G6R5Unorm：蓝在 0-4 位，红在 11-15 位）。采样苹果 GPU 清屏 (0.5, 0.25, 0.75) 时存下的字（0x8217、0x822e、
+    0x84b1、0xc117），要得回那个颜色；再自己清屏、读回字来比。Pixels 页这四个格式的行也改成了同样的布局。
+  - `metal.gputime`：六个已知工作量的命令缓冲区（大小交替），再加一个空的。它们的 `GPUStartTime`/`GPUEndTime` 要
+    有序、不重叠、做了事的要大于 0，每个的时间要和工作量相称。K40 移植版的驱动报的是缓冲区完成的时刻，不是真正运行
+    的时间，所以这个用例在那里预计会失败；它照实报告读到的数。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
@@ -70,9 +91,35 @@
   - 写入：`Documents/scene.log`（追加）、`scene.csv`（每帧一行：上面那些时间、每个命令缓冲区的 GPU 时间、错误）、
     `scene-0120.png`、`scene-0600.png`、`scene-1200.png`。总结是控制台上的一行 `scene: PASS ...` 或
     `scene: FAIL ...`，前面每个回读的帧各一行（它的哈希）。
+- 测试图（1.8）：`systemcheck://scene/pattern[?seconds=N][&pattern=anim]` 在 Scene 页的全屏 CAMetalLayer 上显示一张
+  固定的图（状态栏隐藏），N 秒内每个 drawable 都拷进这张图（默认 10 秒，0.5 到 600）。电脑上的脚本可以自己算出同一张
+  图，和面板实际扫出的画面比较。格式 BGRA8Unorm（不是 sRGB，没有转换）；K40 移植版上 drawable 是 1125 x 2436（W x
+  H），别的尺寸就按下面的公式在那个尺寸上算。像素 (x, y) 从左上角起、从 0 数，值为 (R, G, B)，alpha 255，按第一条
+  符合的规则：
+  1. 角标，32 x 32（x < 32 或 x >= W - 32，并且 y < 32 或 y >= H - 32）：左上 (255, 0, 0)，右上 (0, 255, 0)，左下
+     (0, 0, 255)，右下 (255, 255, 255)。
+  2. 1 像素的边框（x = 0、y = 0、x = W - 1 或 y = H - 1）：(255, 255, 255)。
+  3. 按行：
+
+     | 行 | 像素 |
+     | --- | --- |
+     | y < 32 | (0, 0, 0) |
+     | 32 <= y < 432 | 彩条：i = floor(8x / W)，c = 7 - i；(255 * c 的第 1 位, 255 * c 的第 2 位, 255 * c 的第 0 位)：从左起白、黄、青、绿、品红、红、蓝、黑 |
+     | 432 <= y < 1032 | 1 像素线的网格：x % 16 = 0 或 (y - 432) % 16 = 0 处 (255, 255, 255)，其余 (0, 0, 0) |
+     | 1032 <= y < 1132 | 单像素棋盘格：x + y 为偶数处 (255, 255, 255)，其余 (0, 0, 0) |
+     | 1132 <= y < 1532 | 渐变：v = floor(256x / W)，k = floor((y - 1132) / 100)；k = 0：(v, v, v)，1：(v, 0, 0)，2：(0, v, 0)，3：(0, 0, v) |
+     | 1532 <= y < 1932 | 坐标：(x % 256, y % 256, floor(x / 256) + 16 * floor(y / 256)) |
+     | 1932 <= y < 2132 | 帧计数 n：k = floor((y - 1932) / 50)，cell = floor(32x / W)，b = 32 位字的第 (31 - cell) 位（k = 0 和 2 用 n，k = 1 用 NOT n）：1 为 (255, 255, 255)，0 为 (0, 0, 0)；k = 3：(n % 256, n % 256, n % 256) |
+     | y >= 2132 | (64, 128, 192) |
+
+  静态图里 n 为 0。带 `pattern=anim` 时 n 是正在呈现的 drawable 的序号（从 0 起），每帧只有计数带变化。撕裂或只呈现
+  了一部分的帧会出现两个不同的计数：k = 0 和 2 两带不一致，或 k = 1 不是 k = 0 的反码。日志给出尺寸、第 0 帧字节
+  （每像素 B、G、R、A，每行 4W 字节）的 FNV-1a 64 哈希、第一个 drawable 提交的时刻，结束时给出呈现了多少个 drawable
+  和计数的最后一个值。公式也写在 `scene.m`（`pattern_pixel`）里。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` 切到那个标签页，带
-  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://effects/photos` 往相册里加
+  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://scene/pattern` 是上面的
+  测试图。`systemcheck://effects/photos` 往相册里加
   60 张编号的测试图。
   `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在
   固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒

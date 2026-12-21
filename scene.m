@@ -79,6 +79,12 @@
 // texture in one function); the source's get_width / get_height (the bloom's prefilter and upsample space their taps
 // by them); the bloom's blur with a step of 0 and its prefilter; and the whole pass and the constant again with the
 // target cleared first (the scene's pass does not load its target). A line a format.
+//
+// (build 41) The driver bugs these known answers found are cases of the Metal tab's own now (metal.sampler.index,
+// metal.varying.matrix, metal.target.float, metal.sample.edge, metal.texture3d, metal.packed16, metal.gputime). And
+// systemcheck://scene/pattern[?seconds=N][&pattern=anim]: a fixed test pattern on the full-screen CAMetalLayer,
+// BGRA8Unorm, a drawable a frame for N s (10), every pixel a formula of (x, y) (below, at pattern_pixel; README), so
+// that a computer can compare it with the panel's scan-out; anim: a band of it counts the drawables presented.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -4890,6 +4896,189 @@ png_save(NSData *rgba, unsigned w, unsigned h, NSString *name)
 
 @end
 
+#pragma mark (build 41) a test pattern: systemcheck://scene/pattern
+
+/*
+ * A static, fully specified picture on the full-screen CAMetalLayer (BGRA8Unorm, not sRGB: the bytes written are the
+ * bytes scanned out, no conversion; the status bar hidden), copied into every drawable for N s, so that a script on a
+ * computer can make it itself and compare it with what the panel shows. Written for the drawable of 1125x2436 (W x H);
+ * at another size the same formulas at that size. Pixel (x, y), x from the left and y from the top, both from 0, is
+ * (R, G, B) with alpha 255 -- the first rule that applies:
+ *   1. corner markers, 32x32: top left (255, 0, 0), top right (0, 255, 0), bottom left (0, 0, 255), bottom right
+ *      (255, 255, 255) (x < 32 or x >= W - 32, with y < 32 or y >= H - 32);
+ *   2. a 1-pixel border: x = 0, y = 0, x = W - 1 or y = H - 1: (255, 255, 255);
+ *   3. by rows:
+ *      y < 32:          (0, 0, 0)
+ *      32 <= y < 432:   colour bars: i = floor(8x / W), c = 7 - i: (255 * bit 1 of c, 255 * bit 2 of c, 255 * bit 0 of
+ *                       c) -- white, yellow, cyan, green, magenta, red, blue, black from the left
+ *      432 <= y < 1032: a grid of 1-pixel lines: (255, 255, 255) where x % 16 = 0 or (y - 432) % 16 = 0, else (0, 0, 0)
+ *      1032 <= y < 1132: single-pixel checks: (255, 255, 255) where (x + y) is even, else (0, 0, 0)
+ *      1132 <= y < 1532: ramps, v = floor(256x / W), k = floor((y - 1132) / 100): k 0 (v, v, v), 1 (v, 0, 0),
+ *                       2 (0, v, 0), 3 (0, 0, v)
+ *      1532 <= y < 1932: coordinates: (x % 256, y % 256, floor(x / 256) + 16 * floor(y / 256))
+ *      1932 <= y < 2132: the frame counter n (0 when static; with pattern=anim the n-th drawable presented, from 0):
+ *                       k = floor((y - 1932) / 50), cell = floor(32x / W), bit = bit (31 - cell) of the word; the word
+ *                       n for k 0 and 2, NOT n (32 bits) for k 1: (255, 255, 255) for a 1, (0, 0, 0) for a 0; k 3
+ *                       (n % 256, n % 256, n % 256)
+ *      y >= 2132:       (64, 128, 192)
+ * In memory B, G, R, A a pixel, rows of 4W bytes: the log gives the FNV-1a 64 of frame 0's W x H x 4 bytes.
+ */
+#define PATTERN_SECONDS         10.0    /* ?seconds=N (0.5..600) */
+#define PATTERN_BAND_Y          1932    /* the frame counter's rows */
+#define PATTERN_BAND_H          200
+#define PATTERN_IN_FLIGHT       3
+
+static void
+pattern_pixel(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t n, uint8_t *bgra)
+{
+	unsigned r, g, b;
+
+	if ((x < 32 || x >= w - 32) && (y < 32 || y >= h - 32)) {
+		const BOOL right = x >= w - 32, bottom = y >= h - 32;
+
+		r = right == bottom ? 255 : 0;
+		g = right ? 255 : 0;
+		b = bottom ? 255 : 0;
+	} else if (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+		r = g = b = 255;
+	} else if (y < 32) {
+		r = g = b = 0;
+	} else if (y < 432) {
+		const unsigned c = 7 - x * 8 / w;
+
+		r = 255 * ((c >> 1) & 1);
+		g = 255 * ((c >> 2) & 1);
+		b = 255 * (c & 1);
+	} else if (y < 1032) {
+		r = g = b = x % 16 == 0 || (y - 432) % 16 == 0 ? 255 : 0;
+	} else if (y < 1132) {
+		r = g = b = (x + y) % 2 == 0 ? 255 : 0;
+	} else if (y < 1532) {
+		const unsigned v = x * 256 / w, k = (y - 1132) / 100;
+
+		r = k == 0 || k == 1 ? v : 0;
+		g = k == 0 || k == 2 ? v : 0;
+		b = k == 0 || k == 3 ? v : 0;
+	} else if (y < PATTERN_BAND_Y) {
+		r = x % 256;
+		g = y % 256;
+		b = x / 256 + 16 * (y / 256);
+	} else if (y < PATTERN_BAND_Y + PATTERN_BAND_H) {
+		const unsigned k = (y - PATTERN_BAND_Y) / 50, cell = x * 32 / w;
+		const uint32_t word = k == 1 ? ~n : n;
+
+		r = g = b = k == 3 ? n % 256 : ((word >> (31 - cell)) & 1) * 255;
+	} else {
+		r = 64;
+		g = 128;
+		b = 192;
+	}
+	bgra[0] = (uint8_t)b;
+	bgra[1] = (uint8_t)g;
+	bgra[2] = (uint8_t)r;
+	bgra[3] = 255;
+}
+
+/* rows y0..y1 - 1 of frame n into dst (row y0 first, 4w bytes a row) */
+static void
+pattern_fill(uint8_t *dst, unsigned w, unsigned h, uint32_t n, unsigned y0, unsigned y1)
+{
+	for (unsigned y = y0; y < y1; y++) {
+		for (unsigned x = 0; x < w; x++) {
+			pattern_pixel(x, y, w, h, n, dst + ((size_t)(y - y0) * w + x) * 4);
+		}
+	}
+}
+
+/* the pattern on layer (w x h) for seconds, a drawable a frame; what happened, for the tab */
+static NSString *
+pattern_show(id<MTLDevice> device, CAMetalLayer *layer, unsigned w, unsigned h, double seconds, BOOL anim)
+{
+	const size_t row = (size_t)w * 4, bandBytes = row * PATTERN_BAND_H;
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	id<MTLBuffer> base = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bands[PATTERN_IN_FLIGHT];
+	dispatch_semaphore_t slots = dispatch_semaphore_create(PATTERN_IN_FLIGHT);
+	__block volatile int32_t failed = 0;
+	unsigned frames = 0, missing = 0, drained = 0, small = 0;
+	CFTimeInterval began, took;
+	NSString *line;
+	uint64_t hash;
+
+	if (queue == nil || base == nil || w < 64 || h < 64) {
+		say(@"FAIL: pattern: no queue or %zu-byte buffer (drawable %ux%u)", row * h, w, h);
+		return [NSString stringWithFormat:@"FAIL: pattern: no queue or %zu-byte buffer (drawable %ux%u)", row * h, w, h];
+	}
+	pattern_fill(base.contents, w, h, 0, 0, h);
+	hash = fnv1a64(base.contents, row * h);
+	for (int i = 0; i < PATTERN_IN_FLIGHT; i++) {
+		bands[i] = anim ? [device newBufferWithLength:bandBytes options:MTLResourceStorageModeShared] : nil;
+	}
+	say(@"pattern: %ux%u BGRA8Unorm%s, frame 0's bytes (B G R A, rows of %zu) FNV-1a 64 %016llx; %s for %.1f s",
+	    w, h, w == 1125 && h == 2436 ? "" : " (NOT the 1125x2436 it is written for: its formulas at this size)", row,
+	    (unsigned long long)hash, anim ? "anim (the counter band: the drawable's number, from 0)" : "static", seconds);
+	began = CACurrentMediaTime();
+	while (CACurrentMediaTime() - began < seconds) {
+		@autoreleasepool {
+			id<CAMetalDrawable> drawable;
+			id<MTLCommandBuffer> b;
+			id<MTLBlitCommandEncoder> e;
+			NSUInteger cw, ch;
+
+			dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+			if ((drawable = [layer nextDrawable]) == nil) {
+				missing++;
+				dispatch_semaphore_signal(slots);
+				continue;
+			}
+			cw = MIN(w, drawable.texture.width);
+			ch = MIN(h, drawable.texture.height);
+			small += cw < w || ch < h;
+			b = [queue commandBuffer];
+			e = [b blitCommandEncoder];
+			[e copyFromBuffer:base sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * h
+			    sourceSize:MTLSizeMake(cw, ch, 1) toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+			    destinationOrigin:MTLOriginMake(0, 0, 0)];
+			if (anim && ch >= PATTERN_BAND_Y + PATTERN_BAND_H) {
+				/* (the band's buffer of PATTERN_IN_FLIGHT frames ago: its command buffer done, they finish in order) */
+				id<MTLBuffer> band = bands[frames % PATTERN_IN_FLIGHT];
+
+				pattern_fill(band.contents, w, h, frames, PATTERN_BAND_Y, PATTERN_BAND_Y + PATTERN_BAND_H);
+				[e copyFromBuffer:band sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:bandBytes
+				    sourceSize:MTLSizeMake(cw, PATTERN_BAND_H, 1) toTexture:drawable.texture destinationSlice:0
+				    destinationLevel:0 destinationOrigin:MTLOriginMake(0, PATTERN_BAND_Y, 0)];
+			}
+			[e endEncoding];
+			[b presentDrawable:drawable];
+			[b addCompletedHandler:^(id<MTLCommandBuffer> done) {
+				if (done.status != MTLCommandBufferStatusCompleted) {
+					__sync_fetch_and_add(&failed, 1);
+				}
+				dispatch_semaphore_signal(slots);
+			}];
+			[b commit];
+			if (frames == 0) {
+				say(@"pattern: drawable 0 committed, %.0f ms after the start", (CACurrentMediaTime() - began) * 1000);
+			}
+			frames++;
+		}
+	}
+	took = CACurrentMediaTime() - began;
+	for (int i = 0; i < PATTERN_IN_FLIGHT; i++) {
+		drained += dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC)) == 0;
+	}
+	line = [NSString stringWithFormat:@"pattern: %u drawables presented in %.1f s (%.1f a second)%@, %d command buffers "
+	    "failed, %u nextDrawable nil, %u drawables smaller than %ux%u%@", frames, took, frames / fmax(took, 1e-3),
+	    anim ? [NSString stringWithFormat:@" -- the counter ran 0 to %u", frames != 0 ? frames - 1 : 0] : @"",
+	    (int)failed, missing, small, w, h, drained == PATTERN_IN_FLIGHT ? @"" : @"; the last buffers had not come back in 5 s"];
+	say(@"%@%@", failed != 0 || frames == 0 || drained != PATTERN_IN_FLIGHT ? @"FAIL: " : @"", line);
+	return [NSString stringWithFormat:@"%@%@\n\n%ux%u BGRA8Unorm, frame 0's bytes (B G R A, rows of %zu) FNV-1a 64 "
+	    "%016llx; %@. Every pixel's formula: README (Scene: the test pattern) and scene.m.\n\n"
+	    "systemcheck://scene/pattern?seconds=N&pattern=anim",
+	    failed != 0 || frames == 0 || drained != PATTERN_IN_FLIGHT ? @"FAIL: " : @"", line, w, h, row,
+	    (unsigned long long)hash, anim ? @"anim" : @"static"];
+}
+
 #pragma mark the tab
 
 /* a full-screen view whose layer is a CAMetalLayer, as a game's */
@@ -4921,7 +5110,9 @@ typedef struct {
 @property (assign) BOOL running;
 @property (assign) BOOL pending;
 @property (assign) SceneOptions pendingOptions;
+@property (assign) int patternWaits;                    /* (build 41) times the pattern waited for the tab's window */
 - (void)start:(SceneOptions)options;
+- (void)pattern:(double)seconds anim:(BOOL)anim;
 @end
 
 static SceneController *g_scene;
@@ -4955,7 +5146,9 @@ scene_defaults(void)
 	    "bytes every run. Four known-answer patches at the left edge are checked exactly in each.\n\n"
 	    "systemcheck://scene/run?seconds=N&scale=S&cbs=6|2|1&view=final|hdr|depth|normal|albedo|nodepth|shadow|post"
 	    "&resolve=opaque&lut=off&tonemap=off&bloom=off&vignette=off&fxaa=off\nDocuments/scene.log, scene.csv, "
-	    "scene-0120.png, scene-0120-hdr.png, scene-0120-post.png...", SCENE_SECONDS,
+	    "scene-0120.png, scene-0120-hdr.png, scene-0120-post.png...\n\n"
+	    "systemcheck://scene/pattern?seconds=N&pattern=anim: a fixed test pattern full screen (BGRA8Unorm, every pixel a "
+	    "formula of x and y: README), for comparing with what the panel shows", SCENE_SECONDS,
 	    SCENE_WARMUP, SCENE_SCALE * 100];
 	[self.view addSubview:self.results];
 	for (int i = 0; i < 2 * SCENE_CHECKS; i++) {
@@ -5120,6 +5313,72 @@ scene_defaults(void)
 	[thread start];
 }
 
+/* (build 41) systemcheck://scene/pattern: the test pattern full screen, a drawable a frame, for seconds */
+- (void)pattern:(double)seconds anim:(BOOL)anim
+{
+	UIWindow *window = self.view.window;
+	NSString *how = nil;
+	id<MTLDevice> device;
+	CGFloat native;
+
+	if (self.running) {
+		say(@"a run is going on: not now");
+		return;
+	}
+	if (window == nil) {
+		/* (the tab not on the screen yet: again in a moment, for 5 s) */
+		if (self.patternWaits++ < 20) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				[self pattern:seconds anim:anim];
+			});
+		} else {
+			self.patternWaits = 0;
+			say(@"FAIL: pattern: the Scene tab was not on the screen after 5 s");
+		}
+		return;
+	}
+	self.patternWaits = 0;
+	device = check_metal_device(&how);
+	if (device == nil) {
+		say(@"FAIL: pattern: no Metal device: %@", how);
+		self.results.text = [NSString stringWithFormat:@"FAIL: no Metal device: %@", how];
+		return;
+	}
+	native = window.screen.nativeScale;
+	self.stage = [[SceneView alloc] initWithFrame:window.bounds];
+	self.stage.opaque = YES;
+	self.stage.userInteractionEnabled = NO;
+	CAMetalLayer *layer = (CAMetalLayer *)self.stage.layer;
+
+	layer.device = device;
+	layer.pixelFormat = MTLPixelFormatBGRA8Unorm;           /* (not sRGB: the bytes as written) */
+	layer.colorspace = NULL;                                /* (no colour matching) */
+	layer.framebufferOnly = NO;                             /* (the pattern is copied in by a blit) */
+	layer.opaque = YES;
+	layer.contentsScale = native;
+	layer.drawableSize = CGSizeMake(round(window.bounds.size.width * native), round(window.bounds.size.height * native));
+	[window addSubview:self.stage];
+	[self fullScreen:YES];
+	g_running = 1;
+
+	const unsigned w = (unsigned)layer.drawableSize.width, h = (unsigned)layer.drawableSize.height;
+	NSThread *thread = [[NSThread alloc] initWithBlock:^{
+		NSString *text = pattern_show(device, layer, w, h, seconds, anim);
+
+		g_running = 0;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self.stage removeFromSuperview];
+			self.stage = nil;
+			[self fullScreen:NO];
+			self.results.text = text;
+		});
+	}];
+
+	thread.name = @"pattern";
+	thread.qualityOfService = NSQualityOfServiceUserInteractive;
+	[thread start];
+}
+
 @end
 
 UIViewController *
@@ -5160,5 +5419,19 @@ scene_run(NSDictionary<NSString *, NSString *> *query)
 	o.fxaaOff = [query[@"fxaa"] isEqualToString:@"off"];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		[(SceneController *)scene_controller() start:o];
+	});
+}
+
+void
+scene_pattern(NSDictionary<NSString *, NSString *> *query)
+{
+	double seconds = PATTERN_SECONDS;
+	const BOOL anim = [query[@"pattern"] isEqualToString:@"anim"];
+
+	if (query[@"seconds"] != nil && query[@"seconds"].doubleValue > 0) {
+		seconds = fmin(fmax(query[@"seconds"].doubleValue, 0.5), 600);
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		[(SceneController *)scene_controller() pattern:seconds anim:anim];
 	});
 }
