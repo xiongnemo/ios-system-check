@@ -7,7 +7,7 @@
 //     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 //     systemcheck://metal/stress                                 (the Metal tab's Stress button: ~30 s of heavy frames)
-//     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque]
+//     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque][&lut=off]...
 //                                                                (the Scene tab's Run: 30 s at 0.6 by default)
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,

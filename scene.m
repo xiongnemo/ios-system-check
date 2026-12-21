@@ -53,6 +53,20 @@
 //     its passes' GPU time, and when several finish together one carries the frame -- said in the log. Each frame's
 //     span (the first buffer's start to the last one's end) is given in every mode; per-pass GPU times: the driver's
 //     metal_gpu_trace=1.
+//
+// (build 39) Build 38's run: the resolved scene right (the city, its windows, the train), its known answers in place
+// (the depth test, the vertex descriptor and the instance buffer all right) but every one of them green -- (0, 1.75, 0)
+// for (0.5, 0.25, 0.125) -- which is exactly the colour's 32-bit floats read back as 16-bit halves: their half4
+// [[flat]] varying written 32 bits a component by the vertex stage, read 16 bits a component by the fragment stage.
+// The probes now take their colour from a fragment-stage constant; the varying kinds are tested apart. The finished
+// pictures were a flat wash over a right scene, so before the frames, once, against arithmetic done here:
+//   - the 32^3 RGBA16Float LUT's texels read, sampled nearest and linear at their centres (a kernel) and in a fragment
+//     shader;
+//   - one colour by five paths (a fragment constant, half4 and float4 varyings, flat and smooth) into RGBA16Float and
+//     RG11B10Float, exact;
+//   - the uber pass itself on eight known colours, with the LUT and without (within 3 of 255).
+// Each a "known:" line; a wrong one FAILs the run. And ?lut=off, ?tonemap=off, ?bloom=off, ?vignette=off, ?fxaa=off
+// leave a stage out; at the checked frames the post pass's output (scene-NNNN-post.png) and the bloom's numbers too.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -115,6 +129,26 @@ static const float kProbeWant[PROBES][3] = {
 static const char *const kProbeWhat[PROBES] = {
 	"A (a patch behind one drawn: rejected by Greater)", "B (a patch in front: let through)",
 	"C (through the vertex descriptor, buffer 6, indexed)", "D (placed by the instance buffer)" };
+
+/* (build 39) the known answers outside the scene: one colour by five paths into an RGBA16Float and an RG11B10Float
+   target (a pixel each), exact in both; the LUT's texels read back; the uber pass on known input */
+#define KNOWN_PATHS             5
+static const struct {
+	const char *vs, *fs, *what;
+} kKnownPaths[KNOWN_PATHS] = {
+	{ "vs_probe", "fs_probe_k", "a fragment-stage constant" },
+	{ "vs_probe", "fs_probe", "a half4 [[flat]] varying" },
+	{ "vs_known_h", "fs_known_h", "a half4 varying" },
+	{ "vs_known_ff", "fs_known_ff", "a float4 [[flat]] varying" },
+	{ "vs_known_f", "fs_known_f", "a float4 varying" },
+};
+static const float kKnownColour[4] = { 0.5f, 0.25f, 0.125f, 1.0f };
+#define LUT_PROBES              12
+static const unsigned kLutProbe[LUT_PROBES][3] = { { 0, 0, 0 }, { 31, 31, 31 }, { 31, 0, 0 }, { 0, 31, 0 }, { 0, 0, 31 },
+	{ 16, 8, 4 }, { 5, 20, 27 }, { 10, 10, 10 }, { 31, 15, 0 }, { 3, 29, 12 }, { 24, 24, 8 }, { 1, 2, 3 } };
+#define UBER_PROBES             8
+static const float kUberIn[UBER_PROBES][3] = { { 0, 0, 0 }, { 0.25f, 0.25f, 0.25f }, { 0.5f, 0.25f, 0.125f }, { 1, 1, 1 },
+	{ 2, 1, 0.5f }, { 0.125f, 0.5f, 1 }, { 4, 4, 4 }, { 0.0625f, 0.03125f, 0.25f } };
 
 /* the world, in metres */
 #define TRACK_RX                420.0   /* the loop: an ellipse, 2.2 km round */
@@ -1211,14 +1245,18 @@ static NSString *const kSceneSource = @
 "    texture2d<float, access::sample > _Bloom_Texture [[ texture(1) ]] ,\n"
 "    texture3d<float, access::sample > _InternalLut [[ texture(2) ]] ,\n"
 "    constant float4& _Params [[ buffer(0) ]],\n"
-"    constant float4& _Bloom_Tint [[ buffer(1) ]])\n"
+"    constant float4& _Bloom_Tint [[ buffer(1) ]],\n"
+"    constant float4& _Switches [[ buffer(2) ]])\n"
 "{\n"
 "    float2 uv = input.TEXCOORD0;\n"
 "    float3 c = _SourceTex.sample(sampler_LinearClamp, uv).xyz * _Params.x;\n"
 "    c += _Bloom_Texture.sample(sampler_LinearClamp, uv).xyz * (_Params.y * _Params.x) * _Bloom_Tint.xyz;\n"
-"    c = saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));\n"
+"    /* (build 39) _Switches: x the LUT, y the tonemap (1 on, 0 off: ?lut=off, ?tonemap=off) */\n"
+"    c = _Switches.y > 0.5 ? saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)) : saturate(c);\n"
 "    float n = _Params.w;\n"
-"    c = _InternalLut.sample(sampler_LinearClamp, c * ((n - 1.0) / n) + 0.5 / n).xyz;\n"
+"    if (_Switches.x > 0.5) {\n"
+"        c = _InternalLut.sample(sampler_LinearClamp, c * ((n - 1.0) / n) + 0.5 / n, level(0.0)).xyz;\n"
+"    }\n"
 "    float2 v = uv - 0.5;\n"
 "    c = c * saturate(1.0 - _Params.z * dot(v, v) * 2.0);\n"
 "    float luma = dot(sqrt(max(c, float3(0.0))), float3(0.299, 0.587, 0.114));\n"
@@ -1425,6 +1463,106 @@ static NSString *const kSceneSource = @
 "        c = c / (1.0 + c);\n"
 "    }\n"
 "    return float4(c, 1.0);\n"
+"}\n"
+"\n"
+"/* ---- (build 39) known answers outside the scene: the LUT, the colour paths into a render target ---- */\n"
+"\n"
+"/* the LUT at texel coords[id]: read, sampled nearest and linear at the texel's centre */\n"
+"kernel void k_lut_probe(\n"
+"    texture3d<float, access::read > _LutRead [[ texture(0) ]] ,\n"
+"    texture3d<float, access::sample > _Lut [[ texture(1) ]] ,\n"
+"    constant uint4* coords [[ buffer(0) ]],\n"
+"    device float4* out [[ buffer(1) ]],\n"
+"    uint id [[ thread_position_in_grid ]])\n"
+"{\n"
+"    constexpr sampler nearestS(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+"    constexpr sampler linearS(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    uint3 t = coords[id].xyz;\n"
+"    float3 c = (float3(t) + 0.5) / 32.0;\n"
+"    out[id * 3u] = _LutRead.read(t);\n"
+"    out[id * 3u + 1u] = _Lut.sample(nearestS, c, level(0.0));\n"
+"    out[id * 3u + 2u] = _Lut.sample(linearS, c, level(0.0));\n"
+"}\n"
+"\n"
+"/* the same linear sample from a fragment shader: pixel x samples coords[x] */\n"
+"fragment float4 fs_lut_probe(\n"
+"    Mtl_BlitOut input [[ stage_in ]],\n"
+"    texture3d<float, access::sample > _Lut [[ texture(0) ]] ,\n"
+"    constant uint4* coords [[ buffer(0) ]])\n"
+"{\n"
+"    constexpr sampler linearS(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    uint i = uint(input.mtl_Position.x);\n"
+"    float3 c = (float3(coords[i].xyz) + 0.5) / 32.0;\n"
+"    return _Lut.sample(linearS, c, level(0.0));\n"
+"}\n"
+"\n"
+"/* a colour from a fragment-stage constant (the scene's probes, from build 39) */\n"
+"fragment half4 fs_probe_k(\n"
+"    Mtl_ProbeOut input [[ stage_in ]],\n"
+"    constant float4& _Colour [[ buffer(5) ]])\n"
+"{\n"
+"    return half4(_Colour);\n"
+"}\n"
+"\n"
+"/* a colour through a varying of each kind: half4 smooth, float4 flat, float4 smooth (half4 flat: vs_probe) */\n"
+"struct Mtl_KnownHalf {\n"
+"    float4 mtl_Position [[ position ]];\n"
+"    half4 COLOR0;\n"
+"};\n"
+"\n"
+"struct Mtl_KnownFloatFlat {\n"
+"    float4 mtl_Position [[ position ]];\n"
+"    float4 COLOR0 [[ flat ]];\n"
+"};\n"
+"\n"
+"struct Mtl_KnownFloat {\n"
+"    float4 mtl_Position [[ position ]];\n"
+"    float4 COLOR0;\n"
+"};\n"
+"\n"
+"static inline float4 scene_known_position(constant Probe_Type& probe, uint vid)\n"
+"{\n"
+"    float2 k = float2(float(vid & 1u), float((vid >> 1u) & 1u));\n"
+"    return float4(mix(probe.rect.xy, probe.rect.zw, k), probe.depth.x, 1.0);\n"
+"}\n"
+"\n"
+"vertex Mtl_KnownHalf vs_known_h(uint mtl_VertexID [[ vertex_id ]], constant Probe_Type& probe [[ buffer(1) ]])\n"
+"{\n"
+"    Mtl_KnownHalf output;\n"
+"    output.mtl_Position = scene_known_position(probe, mtl_VertexID);\n"
+"    output.COLOR0 = half4(probe.colour);\n"
+"    return output;\n"
+"}\n"
+"\n"
+"fragment half4 fs_known_h(Mtl_KnownHalf input [[ stage_in ]])\n"
+"{\n"
+"    return input.COLOR0;\n"
+"}\n"
+"\n"
+"vertex Mtl_KnownFloatFlat vs_known_ff(uint mtl_VertexID [[ vertex_id ]], constant Probe_Type& probe [[ buffer(1) ]])\n"
+"{\n"
+"    Mtl_KnownFloatFlat output;\n"
+"    output.mtl_Position = scene_known_position(probe, mtl_VertexID);\n"
+"    output.COLOR0 = probe.colour;\n"
+"    return output;\n"
+"}\n"
+"\n"
+"fragment float4 fs_known_ff(Mtl_KnownFloatFlat input [[ stage_in ]])\n"
+"{\n"
+"    return input.COLOR0;\n"
+"}\n"
+"\n"
+"vertex Mtl_KnownFloat vs_known_f(uint mtl_VertexID [[ vertex_id ]], constant Probe_Type& probe [[ buffer(1) ]])\n"
+"{\n"
+"    Mtl_KnownFloat output;\n"
+"    output.mtl_Position = scene_known_position(probe, mtl_VertexID);\n"
+"    output.COLOR0 = probe.colour;\n"
+"    return output;\n"
+"}\n"
+"\n"
+"fragment float4 fs_known_f(Mtl_KnownFloat input [[ stage_in ]])\n"
+"{\n"
+"    return input.COLOR0;\n"
 "}\n"
 ;
 
@@ -1970,6 +2108,13 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	/* (build 38) the known answers and the views */
 	int _view;
 	BOOL _resolveOpaque;
+	/* (build 39) the post stages that can be left out (?lut=off ...), and the known answers outside the scene */
+	BOOL _lutOff, _tonemapOff, _bloomOff, _vignetteOff, _fxaaOff;
+	id<MTLComputePipelineState> _kLutProbe;
+	id<MTLRenderPipelineState> _pLutFrag, _pKnown[KNOWN_PATHS][2];
+	NSData *_lutData;                      /* what was put into the LUT, its texels' four halves */
+	NSMutableArray<NSString *> *_knownLines;
+	unsigned _knownWrong;
 	id<MTLRenderPipelineState> _pProbe, _pProbeVD, _pProbeInst, _pDebugWorld, _pDebugTrain, _pView;
 	SceneRange _probeQuad, _unitQuad;
 	id<MTLDepthStencilState> _dsAlways;
@@ -1990,6 +2135,7 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 - (void)prepare:(unsigned)slot frame:(unsigned)frame;
 - (void)encodeGroup:(int)group into:(id<MTLCommandBuffer>)b slot:(unsigned)slot;
 - (void)encodeFinal:(id<MTLCommandBuffer>)b into:(id<MTLTexture>)target slot:(unsigned)slot label:(NSString *)label;
+- (void)knownAnswers;
 @end
 
 @implementation SceneRenderer
@@ -2135,9 +2281,28 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 	    vertices:nil blend:0];
 	_pUI = [self pipe:@"vs_ui" fragment:@"fs_ui" colour:MTLPixelFormatBGRA8Unorm_sRGB samples:1 depth:none vertices:nil
 	    blend:1];
-	_pProbe = [self pipe:@"vs_probe" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:nil blend:0];
-	_pProbeVD = [self pipe:@"vs_probe_vd" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:vd blend:0];
-	_pProbeInst = [self pipe:@"vs_probe_inst" fragment:@"fs_probe" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	/* (build 39: their colour from a fragment-stage constant -- build 38's half4 [[flat]] varying came out wrong) */
+	_pProbe = [self pipe:@"vs_probe" fragment:@"fs_probe_k" colour:hdr samples:4 depth:ds vertices:nil blend:0];
+	_pProbeVD = [self pipe:@"vs_probe_vd" fragment:@"fs_probe_k" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pProbeInst = [self pipe:@"vs_probe_inst" fragment:@"fs_probe_k" colour:hdr samples:4 depth:ds vertices:vd blend:0];
+	_pLutFrag = [self pipe:@"vs_blit" fragment:@"fs_lut_probe" colour:MTLPixelFormatRGBA32Float samples:1 depth:none
+	    vertices:nil blend:0];
+	for (int kp = 0; kp < KNOWN_PATHS; kp++) {
+		for (int f = 0; f < 2; f++) {
+			_pKnown[kp][f] = [self pipe:@(kKnownPaths[kp].vs) fragment:@(kKnownPaths[kp].fs) colour:f == 0 ?
+			    MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float samples:1 depth:none vertices:nil blend:0];
+		}
+	}
+	{
+		id<MTLFunction> lp = [_lib newFunctionWithName:@"k_lut_probe"];
+
+		_kLutProbe = lp != nil ? [_dev newComputePipelineStateWithFunction:lp error:&error] : nil;
+		if (_kLutProbe == nil && _problem == nil) {
+			_problem = [NSString stringWithFormat:@"the k_lut_probe pipeline was refused: %@", lp == nil ? @"no function" :
+			    error.localizedDescription ?: @"nil, no error"];
+		}
+		_pipelineCount++;
+	}
 	_pDebugWorld = [self pipe:@"vs_world" fragment:@"fs_debug" colour:hdr samples:4 depth:ds vertices:vd blend:0];
 	_pDebugTrain = [self pipe:@"vs_train" fragment:@"fs_debug" colour:hdr samples:4 depth:ds vertices:vd blend:0];
 	_pView = [self pipe:@"vs_blit" fragment:@"fs_view" colour:MTLPixelFormatBGRA8Unorm_sRGB samples:1 depth:none
@@ -2637,6 +2802,7 @@ sky_colour(simd_float3 d, simd_float3 light, simd_float3 sun)
 			}
 		}
 		_tLut = [_dev newTextureWithDescriptor:d];
+		_lutData = [NSData dataWithBytes:lut length:SCENE_LUT * SCENE_LUT * SCENE_LUT * 8];
 		[_tLut replaceRegion:MTLRegionMake3D(0, 0, 0, SCENE_LUT, SCENE_LUT, SCENE_LUT) mipmapLevel:0 slice:0 withBytes:lut
 		    bytesPerRow:SCENE_LUT * 8 bytesPerImage:SCENE_LUT * SCENE_LUT * 8];
 		free(lut);
@@ -3157,11 +3323,13 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	    { 0, 0, 0, 0 } };
 
 	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e setFragmentBytes:&p.colour length:sizeof(p.colour) atIndex:5];
 	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
 
 /*
  * (build 38) The known answers, first in the opaque pass (before any draw binds the frame's ring at buffer 1), with the
+ * colour from a fragment-stage constant (build 39: buffer 5; build 38's half4 [[flat]] varying came out wrong), with the
  * train's state -- Greater with writes, the stencil set to 1 (the halos' test) -- and no culling: A at 0.5 then a
  * patch behind it at 0.25, which must not show; B at 0.5 then one in front at 0.75, which must; C through the vertex
  * descriptor; D through the instance buffer. The sky, last at depth 0, must cover none of them.
@@ -3182,12 +3350,14 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	[self probe:e at:1 colour:kProbeWant[1] depth:0.75f];
 	[e setRenderPipelineState:_pProbeVD];
 	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e setFragmentBytes:&p.colour length:sizeof(p.colour) atIndex:5];
 	[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_probeQuad.count indexType:MTLIndexTypeUInt32
 	    indexBuffer:_indices indexBufferOffset:_probeQuad.first * sizeof(uint32_t) instanceCount:1];
 	p.colour = (simd_float4){ kProbeWant[3][0], kProbeWant[3][1], kProbeWant[3][2], 1 };
 	p.info.x = PROBE_INSTANCE;
 	[e setRenderPipelineState:_pProbeInst];
 	[e setVertexBytes:&p length:sizeof(p) atIndex:1];
+	[e setFragmentBytes:&p.colour length:sizeof(p.colour) atIndex:5];
 	[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:_unitQuad.count indexType:MTLIndexTypeUInt32
 	    indexBuffer:_indices indexBufferOffset:_unitQuad.first * sizeof(uint32_t) instanceCount:1];
 }
@@ -3285,7 +3455,9 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 {
 	MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
 	id<MTLRenderCommandEncoder> e;
-	const simd_float4 params = { 1.0f, 0.6f, 0.35f, SCENE_LUT }, tint = { 1.0f, 0.95f, 0.9f, 1 };
+	/* (exposure, bloom, vignette, the LUT's size); the switches: the LUT, the tonemap (build 39: ?bloom=off and the rest) */
+	const simd_float4 params = { 1.0f, _bloomOff ? 0 : 0.6f, _vignetteOff ? 0 : 0.35f, SCENE_LUT }, tint = { 1.0f, 0.95f, 0.9f, 1 };
+	const simd_float4 switches = { _lutOff ? 0 : 1, _tonemapOff ? 0 : 1, 0, 0 };
 
 	if (_view != VIEW_FINAL && _view != VIEW_POST) {
 		return;
@@ -3302,6 +3474,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	[e setFragmentSamplerState:_sClamp atIndex:1];
 	[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
 	[e setFragmentBytes:&tint length:sizeof(tint) atIndex:1];
+	[e setFragmentBytes:&switches length:sizeof(switches) atIndex:2];
 	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[e endEncoding];
 }
@@ -3339,7 +3512,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	p.colorAttachments[0].storeAction = MTLStoreActionStore;
 	e = [b renderCommandEncoderWithDescriptor:p];
 	e.label = label;
-	if (_view == VIEW_FINAL) {
+	if (_view == VIEW_FINAL && !_fxaaOff) {
 		[e setRenderPipelineState:_pFinal];
 		[e setFragmentTexture:_ldr atIndex:0];
 		[e setFragmentSamplerState:_sClamp atIndex:1];
@@ -3349,7 +3522,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		const simd_int4 mode = { _view == VIEW_SHADOW ? 1 : _view == VIEW_HDR ? 2 : 0, 0, 0, 0 };
 
 		[e setRenderPipelineState:_pView];
-		[e setFragmentTexture:_view == VIEW_POST ? _ldr : _hdr atIndex:0];
+		[e setFragmentTexture:_view == VIEW_POST || _view == VIEW_FINAL ? _ldr : _hdr atIndex:0];
 		[e setFragmentTexture:_shadow atIndex:1];
 		[e setFragmentSamplerState:_sPoint atIndex:0];
 		[e setFragmentSamplerState:_sClamp atIndex:1];
@@ -3363,6 +3536,348 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	[e setFragmentSamplerState:_sPoint atIndex:0];
 	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:_uiCount[slot]];
 	[e endEncoding];
+}
+
+#pragma mark (build 39) known answers outside the scene
+
+/* a positive value exact in an unsigned small float of mbits of mantissa (5 of exponent), its bits; 0 for 0 */
+static uint32_t
+small_float_bits(float v, unsigned mbits)
+{
+	int e;
+	float m;
+
+	if (!(v > 0)) {
+		return 0;
+	}
+	m = frexpf(v, &e);
+	return (uint32_t)((e - 1 + 15) << mbits) | (uint32_t)lrintf((2 * m - 1) * (float)(1u << mbits));
+}
+
+static float
+aces_fitted(float x)
+{
+	float y = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+
+	return fminf(fmaxf(y, 0), 1);
+}
+
+static uint8_t
+srgb_byte(float v)
+{
+	v = fminf(fmaxf(v, 0), 1);
+	v = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f;
+	return u8(v * 255);
+}
+
+static NSString *
+f3(const float *c)
+{
+	return [NSString stringWithFormat:@"%.4g %.4g %.4g", c[0], c[1], c[2]];
+}
+
+/* the LUT's texel (r, g, b) as this application put it in */
+- (void)lutTexel:(const unsigned *)t into:(float *)c
+{
+	const __fp16 *h = (const __fp16 *)_lutData.bytes + (((size_t)t[2] * SCENE_LUT + t[1]) * SCENE_LUT + t[0]) * 4;
+
+	for (int k = 0; k < 4; k++) {
+		c[k] = (float)h[k];
+	}
+}
+
+/* what the uber pass should make of c (bloom 0, vignette 0), as RGBA8Unorm_sRGB bytes: ACES, then the LUT's trilinear
+   filter (its texel space is c x 31) or not */
+- (void)uber:(const float *)in lut:(BOOL)lut into:(uint8_t *)o
+{
+	float c[3];
+
+	for (int k = 0; k < 3; k++) {
+		c[k] = aces_fitted(in[k]);
+	}
+	if (lut) {
+		unsigned i0[3], i1[3];
+		float f[3], out[3] = { 0, 0, 0 };
+
+		for (int k = 0; k < 3; k++) {
+			float t = c[k] * (SCENE_LUT - 1);
+
+			i0[k] = (unsigned)floorf(t);
+			i0[k] = MIN(i0[k], (unsigned)SCENE_LUT - 1);
+			i1[k] = MIN(i0[k] + 1, (unsigned)SCENE_LUT - 1);
+			f[k] = t - (float)i0[k];
+		}
+		for (int corner = 0; corner < 8; corner++) {
+			unsigned t[3] = { corner & 1 ? i1[0] : i0[0], corner & 2 ? i1[1] : i0[1], corner & 4 ? i1[2] : i0[2] };
+			float w = (corner & 1 ? f[0] : 1 - f[0]) * (corner & 2 ? f[1] : 1 - f[1]) * (corner & 4 ? f[2] : 1 - f[2]);
+			float texel[4];
+
+			[self lutTexel:t into:texel];
+			for (int k = 0; k < 3; k++) {
+				out[k] += w * texel[k];
+			}
+		}
+		memcpy(c, out, sizeof(c));
+	}
+	for (int k = 0; k < 3; k++) {
+		o[k] = srgb_byte(c[k]);
+	}
+}
+
+- (void)known:(BOOL)right line:(NSString *)line
+{
+	[_knownLines addObject:line];
+	_knownWrong += !right;
+}
+
+/*
+ * Once before the frames, in a command buffer of their own, each against arithmetic done here: the LUT's texels read,
+ * sampled nearest and linear at their centres (a kernel), sampled linear in a fragment shader; one colour by five
+ * paths into an RGBA16Float and an RG11B10Float pixel (exact in both); the uber pass itself on eight known colours
+ * with the LUT and without it (within 3 of 255 in sRGB). Lines into _knownLines; _knownWrong how many are wrong.
+ */
+- (void)knownAnswers
+{
+	id<MTLCommandBuffer> b = [_queue commandBuffer];
+	id<MTLBuffer> coords = [_dev newBufferWithLength:LUT_PROBES * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> lutOut = [_dev newBufferWithLength:LUT_PROBES * 3 * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> lutFrag = [_dev newBufferWithLength:LUT_PROBES * 16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> paths[2], uberOut[2];
+	id<MTLTexture> lutTarget = [self target:MTLPixelFormatRGBA32Float width:LUT_PROBES height:1 samples:1
+	    usage:MTLTextureUsageRenderTarget];
+	id<MTLTexture> pathTarget[2], uberTarget[2], uberIn, black;
+	const MTLPixelFormat pathFormat[2] = { MTLPixelFormatRGBA16Float, MTLPixelFormatRG11B10Float };
+	const unsigned pathBytes[2] = { 8, 4 };
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block MTLCommandBufferStatus status = MTLCommandBufferStatusNotEnqueued;
+	uint32_t *cw = coords.contents;
+
+	_knownLines = [NSMutableArray array];
+	_knownWrong = 0;
+	b.label = @"scene.known";
+	for (int i = 0; i < LUT_PROBES; i++) {
+		cw[i * 4] = kLutProbe[i][0];
+		cw[i * 4 + 1] = kLutProbe[i][1];
+		cw[i * 4 + 2] = kLutProbe[i][2];
+		cw[i * 4 + 3] = 0;
+	}
+	/* the LUT: a kernel, then a fragment shader */
+	{
+		id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+		c.label = @"scene.known.lut";
+		[c setComputePipelineState:_kLutProbe];
+		[c setTexture:_tLut atIndex:0];
+		[c setTexture:_tLut atIndex:1];
+		[c setBuffer:coords offset:0 atIndex:0];
+		[c setBuffer:lutOut offset:0 atIndex:1];
+		[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(LUT_PROBES, 1, 1)];
+		[c endEncoding];
+	}
+	{
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderCommandEncoder> e;
+
+		p.colorAttachments[0].texture = lutTarget;
+		p.colorAttachments[0].loadAction = MTLLoadActionClear;
+		p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		e = [b renderCommandEncoderWithDescriptor:p];
+		e.label = @"scene.known.lut.fragment";
+		[e setRenderPipelineState:_pLutFrag];
+		[e setFragmentTexture:_tLut atIndex:0];
+		[e setFragmentBuffer:coords offset:0 atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+	}
+	/* one colour by five paths, a pixel each, into the two formats */
+	for (int f = 0; f < 2; f++) {
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderCommandEncoder> e;
+
+		pathTarget[f] = [self target:pathFormat[f] width:8 height:1 samples:1 usage:MTLTextureUsageRenderTarget];
+		paths[f] = [_dev newBufferWithLength:8 * pathBytes[f] options:MTLResourceStorageModeShared];
+		p.colorAttachments[0].texture = pathTarget[f];
+		p.colorAttachments[0].loadAction = MTLLoadActionClear;
+		p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		e = [b renderCommandEncoderWithDescriptor:p];
+		e.label = @"scene.known.paths";
+		for (int k = 0; k < KNOWN_PATHS; k++) {
+			SceneProbe q = { { -1 + 2.0f * k / 8, -1, -1 + 2.0f * (k + 1) / 8, 1 },
+			    { kKnownColour[0], kKnownColour[1], kKnownColour[2], kKnownColour[3] }, { 0.5f, 0, 0, 0 }, { 0, 0, 0, 0 } };
+
+			[e setRenderPipelineState:_pKnown[k][f]];
+			[e setVertexBytes:&q length:sizeof(q) atIndex:1];
+			[e setFragmentBytes:&q.colour length:sizeof(q.colour) atIndex:5];
+			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		}
+		[e endEncoding];
+	}
+	/* the uber pass on known input: 8 colours exact in RG11B10Float, no bloom (a black texel), no vignette */
+	{
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+		    width:UBER_PROBES height:1 mipmapped:NO];
+		uint32_t words[UBER_PROBES], zero = 0;
+
+		d.usage = MTLTextureUsageShaderRead;
+		uberIn = [_dev newTextureWithDescriptor:d];
+		d.width = 1;
+		black = [_dev newTextureWithDescriptor:d];
+		for (int i = 0; i < UBER_PROBES; i++) {
+			words[i] = small_float_bits(kUberIn[i][0], 6) | small_float_bits(kUberIn[i][1], 6) << 11 |
+			    small_float_bits(kUberIn[i][2], 5) << 22;
+		}
+		[uberIn replaceRegion:MTLRegionMake2D(0, 0, UBER_PROBES, 1) mipmapLevel:0 withBytes:words
+		    bytesPerRow:sizeof(words)];
+		[black replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+	}
+	for (int l = 0; l < 2; l++) {
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderCommandEncoder> e;
+		const simd_float4 params = { 1, 0, 0, SCENE_LUT }, tint = { 1, 1, 1, 1 }, switches = { l == 0 ? 1 : 0, 1, 0, 0 };
+
+		uberTarget[l] = [self target:MTLPixelFormatRGBA8Unorm_sRGB width:UBER_PROBES height:1 samples:1
+		    usage:MTLTextureUsageRenderTarget];
+		uberOut[l] = [_dev newBufferWithLength:UBER_PROBES * 4 options:MTLResourceStorageModeShared];
+		p.colorAttachments[0].texture = uberTarget[l];
+		p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+		p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		e = [b renderCommandEncoderWithDescriptor:p];
+		e.label = @"scene.known.uber";
+		[e setRenderPipelineState:_pUber];
+		[e setFragmentTexture:uberIn atIndex:0];
+		[e setFragmentTexture:black atIndex:1];
+		[e setFragmentTexture:_tLut atIndex:2];
+		[e setFragmentSamplerState:_sClamp atIndex:1];
+		[e setFragmentBytes:&params length:sizeof(params) atIndex:0];
+		[e setFragmentBytes:&tint length:sizeof(tint) atIndex:1];
+		[e setFragmentBytes:&switches length:sizeof(switches) atIndex:2];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+	}
+	{
+		id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
+
+		blit.label = @"scene.known.readback";
+		[blit copyFromTexture:lutTarget sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(LUT_PROBES, 1, 1) toBuffer:lutFrag destinationOffset:0
+		    destinationBytesPerRow:LUT_PROBES * 16 destinationBytesPerImage:LUT_PROBES * 16];
+		for (int f = 0; f < 2; f++) {
+			[blit copyFromTexture:pathTarget[f] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			    sourceSize:MTLSizeMake(8, 1, 1) toBuffer:paths[f] destinationOffset:0
+			    destinationBytesPerRow:8 * pathBytes[f] destinationBytesPerImage:8 * pathBytes[f]];
+		}
+		for (int l = 0; l < 2; l++) {
+			[blit copyFromTexture:uberTarget[l] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			    sourceSize:MTLSizeMake(UBER_PROBES, 1, 1) toBuffer:uberOut[l] destinationOffset:0
+			    destinationBytesPerRow:UBER_PROBES * 4 destinationBytesPerImage:UBER_PROBES * 4];
+		}
+		[blit endEncoding];
+	}
+	[b addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		status = cb.status;
+		dispatch_semaphore_signal(done);
+	}];
+	[b commit];
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SCENE_STUCK_S * NSEC_PER_SEC))) != 0 ||
+	    status != MTLCommandBufferStatusCompleted) {
+		[self known:NO line:[NSString stringWithFormat:@"known answers: their command buffer %@",
+		    status == MTLCommandBufferStatusNotEnqueued ? @"not back in 10 s" : [NSString stringWithFormat:@"ended with "
+		    "status %ld", (long)status]]];
+		return;
+	}
+
+	/* the LUT */
+	{
+		const float *k = lutOut.contents, *fr = lutFrag.contents;
+		NSMutableString *line = [NSMutableString stringWithFormat:@"known: the LUT (%d^3 RGBA16Float, 3D) at %d texels:",
+		    SCENE_LUT, LUT_PROBES];
+		const char *how[4] = { "read", "sampled nearest", "sampled linear at the centre",
+		    ("sampled linear in a fragment shader") };
+		BOOL all = YES;
+
+		for (int m = 0; m < 4; m++) {
+			int bad = 0, first = -1;
+			float got[4] = { 0 }, want[4] = { 0 };
+
+			for (int i = 0; i < LUT_PROBES; i++) {
+				const float *g = m < 3 ? k + (i * 3 + m) * 4 : fr + i * 4;
+				float w[4];
+
+				[self lutTexel:kLutProbe[i] into:w];
+				for (int c = 0; c < 4; c++) {
+					BOOL off = m < 2 ? g[c] != w[c] : fabsf(g[c] - w[c]) > 2e-3f;
+
+					if (off) {
+						if (bad++ == 0) {
+							first = i;
+							memcpy(got, g, sizeof(got));
+							memcpy(want, w, sizeof(want));
+						}
+						break;
+					}
+				}
+			}
+			if (bad == 0) {
+				[line appendFormat:@" %s right;", how[m]];
+			} else {
+				all = NO;
+				[line appendFormat:@" %s WRONG at %d of %d (the first, texel %u %u %u: %@, want %@);", how[m], bad,
+				    LUT_PROBES, kLutProbe[first][0], kLutProbe[first][1], kLutProbe[first][2], f3(got), f3(want)];
+			}
+		}
+		[self known:all line:line];
+	}
+	/* the colour paths */
+	for (int f = 0; f < 2; f++) {
+		NSMutableString *line = [NSMutableString stringWithFormat:@"known: %@ by five paths into %s:", f3(kKnownColour),
+		    f == 0 ? "RGBA16Float" : "RG11B10Float"];
+		BOOL all = YES;
+
+		for (int k = 0; k < KNOWN_PATHS; k++) {
+			float got[4] = { 0, 0, 0, 1 };
+
+			if (f == 0) {
+				const __fp16 *h = (const __fp16 *)paths[0].contents + k * 4;
+
+				for (int c = 0; c < 4; c++) {
+					got[c] = (float)h[c];
+				}
+			} else {
+				rg11b10(((const uint32_t *)paths[1].contents)[k], got);
+			}
+			BOOL right = got[0] == kKnownColour[0] && got[1] == kKnownColour[1] && got[2] == kKnownColour[2] &&
+			    (f == 1 || got[3] == kKnownColour[3]);
+
+			all &= right;
+			[line appendFormat:@" %s %@;", kKnownPaths[k].what, right ? @"right" : [NSString stringWithFormat:@"WRONG "
+			    "(%@%@)", f3(got), f == 0 ? [NSString stringWithFormat:@" %.4g", got[3]] : @""]];
+		}
+		[self known:all line:line];
+	}
+	/* the uber pass */
+	for (int l = 0; l < 2; l++) {
+		const uint8_t *g = uberOut[l].contents;
+		NSMutableString *line = [NSMutableString stringWithFormat:@"known: the uber pass (ACES%s) on %d colours:",
+		    l == 0 ? ", the LUT" : ", no LUT", UBER_PROBES];
+		int bad = 0;
+
+		for (int i = 0; i < UBER_PROBES; i++) {
+			uint8_t w[3];
+
+			[self uber:kUberIn[i] lut:l == 0 into:w];
+			if (abs((int)g[i * 4] - w[0]) > 3 || abs((int)g[i * 4 + 1] - w[1]) > 3 || abs((int)g[i * 4 + 2] - w[2]) > 3) {
+				[line appendFormat:@" %@ -> %u %u %u WRONG (want %u %u %u);", f3(kUberIn[i]), g[i * 4], g[i * 4 + 1],
+				    g[i * 4 + 2], w[0], w[1], w[2]];
+				bad++;
+			}
+		}
+		if (bad == 0) {
+			[line appendString:@" right (sRGB bytes within 3 of the arithmetic here)"];
+		}
+		[self known:bad == 0 line:line];
+	}
 }
 
 @end
@@ -3395,6 +3910,9 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 	NSData *_hdrThumb[SCENE_CHECKS];
 	NSString *_hdrStats[SCENE_CHECKS];
 	unsigned _hdrThumbH;
+	/* (build 39) the post pass's output (before FXAA) and the bloom it added */
+	NSData *_postThumb[SCENE_CHECKS];
+	NSString *_postStats[SCENE_CHECKS];
 }
 @end
 
@@ -3468,7 +3986,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 /* the readback of a checked frame, once its command buffer is done: hashed, and (the first, or the drawn-again one) a
    thumbnail of the final picture, a box average of each 64th */
 - (void)checked:(int)check again:(BOOL)again final:(id<MTLBuffer>)fin scene:(id<MTLBuffer>)scene
-    status:(MTLCommandBufferStatus)status
+    post:(id<MTLBuffer>)post bloom:(id<MTLBuffer>)bloom status:(MTLCommandBufferStatus)status
 {
 	dispatch_async(_hashQueue, ^{
 		uint64_t hf = fnv1a64(fin.contents, fin.length), hs = fnv1a64(scene.contents, scene.length);
@@ -3591,7 +4109,63 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		    mean[1] / ((double)rw * rh), mean[2] / ((double)rw * rh), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], nonfinite,
 		    100.0 * differ / ((double)rw * rh)];
 
+		/* (build 39) the post pass's output (RGBA8, sRGB bytes): a thumbnail and its range; the bloom it added */
+		NSMutableData *postThumb = nil;
+		NSString *postStats = nil;
+
+		if (post != nil && bloom != nil) {
+			const uint8_t *pp = post.contents;
+			const uint32_t *bw = bloom.contents;
+			const size_t bn = bloom.length / 4;
+			uint8_t lo8[3] = { 255, 255, 255 }, hi8[3] = { 0, 0, 0 };
+			double bmean[3] = { 0, 0, 0 }, bmax[3] = { 0, 0, 0 };
+
+			postThumb = [NSMutableData dataWithLength:tw * th * 4];
+			uint8_t *q = postThumb.mutableBytes;
+
+			for (unsigned y = 0; y < th; y++) {
+				for (unsigned x = 0; x < tw; x++) {
+					unsigned x0 = x * rw / tw, x1 = MAX(x0 + 1, (x + 1) * rw / tw), y0 = y * rh / th;
+					unsigned y1 = MAX(y0 + 1, (y + 1) * rh / th), n = 0, sum[3] = { 0, 0, 0 };
+
+					for (unsigned yy = y0; yy < y1; yy++) {
+						for (unsigned xx = x0; xx < x1; xx++, n++) {
+							for (int ch = 0; ch < 3; ch++) {
+								sum[ch] += pp[((size_t)yy * rw + xx) * 4 + ch];
+							}
+						}
+					}
+					for (int ch = 0; ch < 3; ch++) {
+						q[(y * tw + x) * 4 + ch] = (uint8_t)((sum[ch] + n / 2) / n);
+					}
+					q[(y * tw + x) * 4 + 3] = 255;
+				}
+			}
+			for (size_t i = 0; i < (size_t)rw * rh; i++) {
+				for (int ch = 0; ch < 3; ch++) {
+					lo8[ch] = MIN(lo8[ch], pp[i * 4 + ch]);
+					hi8[ch] = MAX(hi8[ch], pp[i * 4 + ch]);
+				}
+			}
+			for (size_t i = 0; i < bn; i++) {
+				float c[3];
+
+				rg11b10(bw[i], c);
+				for (int ch = 0; ch < 3; ch++) {
+					bmean[ch] += isfinite(c[ch]) ? c[ch] / (double)bn : 0;
+					bmax[ch] = fmax(bmax[ch], isfinite(c[ch]) ? c[ch] : INFINITY);
+				}
+			}
+			postStats = [NSString stringWithFormat:@"the post pass's output (sRGB bytes) from %u %u %u to %u %u %u; the bloom "
+			    "it added (x 0.6): mean %.3f %.3f %.3f, max %.3g %.3g %.3g", lo8[0], lo8[1], lo8[2], hi8[0], hi8[1], hi8[2],
+			    bmean[0], bmean[1], bmean[2], bmax[0], bmax[1], bmax[2]];
+		}
+
 		@synchronized (self) {
+			if (thumb != nil && postThumb != nil) {
+				self->_postThumb[check] = postThumb;
+				self->_postStats[check] = postStats;
+			}
 			self->_hashFinal[check][again] = hf;
 			self->_hashScene[check][again] = hs;
 			self->_have[check][again] = status == MTLCommandBufferStatusCompleted;
@@ -3641,7 +4215,7 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 		SceneRenderer *r = _r;
 		id<MTLCommandBuffer> b = nil;
 		id<CAMetalDrawable> drawable;
-		id<MTLBuffer> fin = nil, scene = nil;
+		id<MTLBuffer> fin = nil, scene = nil, post = nil, bloom = nil;
 
 		[r prepare:slot frame:index];
 		for (int g = 0; g < 5; g++) {
@@ -3688,9 +4262,22 @@ ui_text(SceneUIQuad *q, unsigned n, const char *s, float x, float y, float px, s
 				[blit copyFromTexture:r->_hdr sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
 				    sourceSize:MTLSizeMake(r->_rw, r->_rh, 1) toBuffer:scene destinationOffset:0
 				    destinationBytesPerRow:r->_rw * 4 destinationBytesPerImage:(NSUInteger)r->_rw * r->_rh * 4];
+				/* (build 39) the post pass's output and the bloom it took in, where they were made */
+				if (r->_view == VIEW_FINAL || r->_view == VIEW_POST) {
+					const NSUInteger bw = r->_up[0].width, bh = r->_up[0].height;
+
+					post = [r->_dev newBufferWithLength:(NSUInteger)r->_rw * r->_rh * 4 options:MTLResourceStorageModeShared];
+					bloom = [r->_dev newBufferWithLength:bw * bh * 4 options:MTLResourceStorageModeShared];
+					[blit copyFromTexture:r->_ldr sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+					    sourceSize:MTLSizeMake(r->_rw, r->_rh, 1) toBuffer:post destinationOffset:0
+					    destinationBytesPerRow:r->_rw * 4 destinationBytesPerImage:(NSUInteger)r->_rw * r->_rh * 4];
+					[blit copyFromTexture:r->_up[0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+					    sourceSize:MTLSizeMake(bw, bh, 1) toBuffer:bloom destinationOffset:0 destinationBytesPerRow:bw * 4
+					    destinationBytesPerImage:bw * bh * 4];
+				}
 				[blit endEncoding];
 				[b addCompletedHandler:^(id<MTLCommandBuffer> done) {
-					[self checked:check again:again final:fin scene:scene status:done.status];
+					[self checked:check again:again final:fin scene:scene post:post bloom:bloom status:done.status];
 				}];
 			}
 		}
@@ -3983,6 +4570,13 @@ png_save(NSData *rgba, unsigned w, unsigned h, NSString *name)
 			say(@"frame %u: %@", kSceneChecks[c], _hdrStats[c]);
 			[text appendFormat:@"%@\n", _hdrStats[c]];
 		}
+		if (_postThumb[c] != nil) {
+			NSString *postName = [NSString stringWithFormat:@"scene-%04u-post.png", kSceneChecks[c]];
+
+			png_save(_postThumb[c], _thumbW, _hdrThumbH, postName);
+			say(@"frame %u: %@; Documents/%@", kSceneChecks[c], _postStats[c], postName);
+			[text appendFormat:@"%@\n", _postStats[c]];
+		}
 	}
 	[images addObjectsFromArray:scenes];
 	if (_stuck) {
@@ -3997,6 +4591,13 @@ png_save(NSData *rgba, unsigned w, unsigned h, NSString *name)
 	}
 	if (_seconds > 0 && nf < 1) {
 		[bad addObject:@"no frames measured"];
+	}
+	if (r->_knownWrong != 0) {
+		[bad addObject:[NSString stringWithFormat:@"%u of the known answers outside the scene wrong (the known: lines)",
+		    r->_knownWrong]];
+	}
+	for (NSString *known in r->_knownLines) {
+		[text appendFormat:@"%@\n", known];
 	}
 
 	NSMutableString *gpuText = [NSMutableString string], *gpu95Text = [NSMutableString string];
@@ -4062,6 +4663,7 @@ typedef struct {
 	int cbs;                                /* command buffers a frame: 6, 2 or 1 */
 	int view;                               /* VIEW_* */
 	BOOL resolveOpaque;
+	BOOL lutOff, tonemapOff, bloomOff, vignetteOff, fxaaOff;      /* (build 39) post stages left out */
 } SceneOptions;
 
 @interface SceneController : UIViewController
@@ -4079,7 +4681,7 @@ static SceneController *g_scene;
 static SceneOptions
 scene_defaults(void)
 {
-	return (SceneOptions){ SCENE_SECONDS, SCENE_SCALE, 6, VIEW_FINAL, NO };
+	return (SceneOptions){ SCENE_SECONDS, SCENE_SCALE, 6, VIEW_FINAL, NO, NO, NO, NO, NO, NO };
 }
 
 @implementation SceneController
@@ -4104,7 +4706,8 @@ scene_defaults(void)
 	    "Then frames 120, 600 and 1200 are read back and hashed: the same build on the same phone must give the same "
 	    "bytes every run. Four known-answer patches at the left edge are checked exactly in each.\n\n"
 	    "systemcheck://scene/run?seconds=N&scale=S&cbs=6|2|1&view=final|hdr|depth|normal|albedo|nodepth|shadow|post"
-	    "&resolve=opaque\nDocuments/scene.log, scene.csv, scene-0120.png, scene-0120-hdr.png...", SCENE_SECONDS,
+	    "&resolve=opaque&lut=off&tonemap=off&bloom=off&vignette=off&fxaa=off\nDocuments/scene.log, scene.csv, "
+	    "scene-0120.png, scene-0120-hdr.png, scene-0120-post.png...", SCENE_SECONDS,
 	    SCENE_WARMUP, SCENE_SCALE * 100];
 	[self.view addSubview:self.results];
 	for (int i = 0; i < 2 * SCENE_CHECKS; i++) {
@@ -4188,10 +4791,11 @@ scene_defaults(void)
 		return;
 	}
 	device = check_metal_device(&how);
-	say(@"run: %.0f s after %.0f s of warm-up, scale %.2f, %d command buffer%s a frame, view %s%s; iOS %@; device %@ "
-	    "(%@)", o.seconds, SCENE_WARMUP, o.scale, o.cbs, o.cbs == 1 ? "" : "s", kViewNames[o.view],
-	    o.resolveOpaque ? ", resolved in the opaque pass" : "", UIDevice.currentDevice.systemVersion,
-	    device != nil ? device.name : @"none", how);
+	say(@"run: %.0f s after %.0f s of warm-up, scale %.2f, %d command buffer%s a frame, view %s%s%s%s%s%s%s; iOS %@; "
+	    "device %@ (%@)", o.seconds, SCENE_WARMUP, o.scale, o.cbs, o.cbs == 1 ? "" : "s", kViewNames[o.view],
+	    o.resolveOpaque ? ", resolved in the opaque pass" : "", o.lutOff ? ", lut off" : "", o.tonemapOff ? ", tonemap off" : "",
+	    o.bloomOff ? ", bloom off" : "", o.vignetteOff ? ", vignette off" : "", o.fxaaOff ? ", fxaa off" : "",
+	    UIDevice.currentDevice.systemVersion, device != nil ? device.name : @"none", how);
 	if (device == nil) {
 		say(@"FAIL: no Metal device: %@", how);
 		self.results.text = [NSString stringWithFormat:@"FAIL: no Metal device: %@", how];
@@ -4222,6 +4826,11 @@ scene_defaults(void)
 
 		r->_view = o.view;
 		r->_resolveOpaque = o.resolveOpaque;
+		r->_lutOff = o.lutOff;
+		r->_tonemapOff = o.tonemapOff;
+		r->_bloomOff = o.bloomOff;
+		r->_vignetteOff = o.vignetteOff;
+		r->_fxaaOff = o.fxaaOff;
 		problem = [r setUp:device drawable:drawable scale:o.scale];
 		setup = [NSString stringWithFormat:@"setup %.2f s (the library %.2f s, %u pipelines, %u textures, %u triangles a "
 		    "frame's world); shadow %ux%u, render %ux%u 4x, drawable %ux%u", CACurrentMediaTime() - began,
@@ -4233,6 +4842,12 @@ scene_defaults(void)
 			text = [NSString stringWithFormat:@"FAIL: setup: %@\n\n%@", problem, setup];
 		} else {
 			SceneRun *run = [[SceneRun alloc] initWithRenderer:r layer:layer seconds:o.seconds cbs:o.cbs];
+
+			/* (build 39) the known answers outside the scene first */
+			[r knownAnswers];
+			for (NSString *known in r->_knownLines) {
+				say(@"%@", known);
+			}
 
 			[run run];
 			text = [run reportWith:[NSString stringWithFormat:@"%@; draws a frame %u", setup, r->_drawsMost]
@@ -4290,6 +4905,11 @@ scene_run(NSDictionary<NSString *, NSString *> *query)
 		}
 	}
 	o.resolveOpaque = [query[@"resolve"] isEqualToString:@"opaque"];
+	o.lutOff = [query[@"lut"] isEqualToString:@"off"];
+	o.tonemapOff = [query[@"tonemap"] isEqualToString:@"off"];
+	o.bloomOff = [query[@"bloom"] isEqualToString:@"off"];
+	o.vignetteOff = [query[@"vignette"] isEqualToString:@"off"];
+	o.fxaaOff = [query[@"fxaa"] isEqualToString:@"off"];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		[(SceneController *)scene_controller() start:o];
 	});

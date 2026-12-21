@@ -29,7 +29,8 @@ void pixels_run(void);                          /* every case of the Pixels tab,
 /* systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque], the query as names and
    values: the Scene tab's Run -- 1 s of warm-up, N s measured (30; 0: only the checked frames), the 3D passes at S of
    the screen's size (0.6; 0.25..1), the frame in 6 command buffers (one a part), 2 (as a Unity game commits it) or 1;
-   view final (the default), hdr, depth, normal, albedo, nodepth or shadow; resolve=opaque: no transparent pass */
+   view final (the default), hdr, post, depth, normal, albedo, nodepth or shadow; resolve=opaque: no transparent pass;
+   lut=off, tonemap=off, bloom=off, vignette=off, fxaa=off: that post stage left out */
 void scene_run(NSDictionary<NSString *, NSString *> *query);
 
 /*

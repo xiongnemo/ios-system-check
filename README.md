@@ -61,7 +61,14 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     exactly in each read-back scene -- A, a patch drawn behind another must be hidden by the depth test; B, one drawn
     in front must show; C, one drawn through the scene's vertex descriptor (an indexed draw); D, one placed by the
     scene's instance buffer. The sky, drawn last, must not cover them. A wrong patch fails the run and the log says
-    what colour it found.
+    what colour it found. Their colour comes from a fragment-stage constant (build 39).
+  - Known answers outside the scene (build 39), once before the frames, each a `known:` line in the log: the 32^3
+    3D-texture LUT's texels read back (read, sampled nearest and linear at their centres, and linear in a fragment
+    shader); one colour through five paths (a fragment constant; half4 and float4 varyings, flat and smooth) into
+    RGBA16Float and RG11B10Float, exactly; and the tonemap/LUT pass itself on eight known colours, with and without
+    the LUT. A wrong one fails the run. `lut=off`, `tonemap=off`, `bloom=off`, `vignette=off` and `fxaa=off` leave
+    that stage out, and each checked frame also saves the tonemap/LUT pass's output (`scene-0120-post.png`) with the
+    bloom's mean and maximum in the log.
   - `view=` shows one stage instead of the finished picture: `hdr` (the resolved scene, plainly tonemapped: no bloom,
     LUT, vignette or FXAA), `post` (the tonemap/LUT pass before FXAA), `depth`, `normal`, `albedo`, `nodepth` (flat
     colours with the depth test off: what is drawn at all), `shadow` (the shadow atlas). `resolve=opaque` resolves the
