@@ -12167,7 +12167,9 @@ test_metal_varying_matrix(MetalTest *t)
 				}
 			}
 			for (int c = 0; c < cases[k].n; c++) {
-				want[c] = cases[k].kind == 0 ? fv[c] : cases[k].kind == 1 ? iv[c] : uv[c];
+				/* (build 42) each side as a double: `int ? int : unsigned` is unsigned in C, so build 41 wanted
+				 * 4294967293 where the driver had rightly written -3 (short, int, int4 flat, on the K40 port) */
+				want[c] = cases[k].kind == 0 ? (double)fv[c] : cases[k].kind == 1 ? (double)iv[c] : (double)uv[c];
 			}
 			if (targets[tg].format == MTLPixelFormatRG11B10Float) {
 				want[1] = fmax(want[1], 0);     /* (no sign there) */
