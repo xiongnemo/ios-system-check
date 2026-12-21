@@ -4998,8 +4998,15 @@ pattern_show(id<MTLDevice> device, CAMetalLayer *layer, unsigned w, unsigned h, 
 	id<MTLCommandQueue> queue = [device newCommandQueue];
 	id<MTLBuffer> base = [device newBufferWithLength:row * h options:MTLResourceStorageModeShared];
 	id<MTLBuffer> bands[PATTERN_IN_FLIGHT];
-	dispatch_semaphore_t slots = dispatch_semaphore_create(PATTERN_IN_FLIGHT);
+	/* (build 43) made at 0 and given its slots after, as _slots above and metal.stress: made with a count it trapped in
+	 * libdispatch ("deallocated while in use") once the end drained every slot -- build 41/42's pattern died of SIGTRAP
+	 * on the K40 port and the panel never showed it */
+	dispatch_semaphore_t slots = dispatch_semaphore_create(0);
 	__block volatile int32_t failed = 0;
+
+	for (unsigned i = 0; i < PATTERN_IN_FLIGHT; i++) {
+		dispatch_semaphore_signal(slots);
+	}
 	unsigned frames = 0, missing = 0, drained = 0, small = 0;
 	CFTimeInterval began, took;
 	NSString *line;
