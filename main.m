@@ -6,6 +6,7 @@
 // button, or a URL from the computer --
 //     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
+//     systemcheck://metal/stress                                 (the Metal tab's Stress button: ~30 s of heavy frames)
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,
 // and their lines on /dev/console ("gpucheck: ...", "metalcheck: ...", "videocheck: ...") are what they were in the
@@ -355,6 +356,8 @@ query_value(NSURL *url, NSString *name)
 			} else if ([url.path isEqualToString:@"/still"] && [tabs[i].name isEqualToString:@"effects"]) {
 				/* (the tab in front first: the scenario goes into its window) */
 				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
+			} else if ([url.path isEqualToString:@"/stress"] && [tabs[i].name isEqualToString:@"metal"]) {
+				metal_stress();
 			}
 			return YES;
 		}

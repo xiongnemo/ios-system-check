@@ -15,6 +15,7 @@ UIViewController *pixels_controller(void);      /* pixels.m: Metal's and Core Im
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
 void metal_run(void);
+void metal_stress(void);                        /* systemcheck://metal/stress: the Metal tab's Stress button (~30 s) */
 void video_run(void);
 void gps_run(void);                             /* a DEMO sky: made-up satellites, to check the drawing */
 void effects_run(void);                         /* every scenario, 10 s each */

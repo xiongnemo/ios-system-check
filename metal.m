@@ -5,7 +5,8 @@
 // says, what Metal's discovery finds (the services it looks for, the device it gives), the private parts of Metal the
 // port's driver stands on; then, where Metal has no device of its own, the port's driver registered by this
 // application, and with it a queue, clears, a triangle and compute, off screen and on (the two squares at the top).
-// Run (or systemcheck://metal/run) runs everything in order. Each test is written down in Documents/metalcheck.log
+// Run (or systemcheck://metal/run) runs everything in order but metal.stress, which only Stress (or
+// systemcheck://metal/stress) runs. Each test is written down in Documents/metalcheck.log
 // before it starts and when it ends, so that one that takes the application down is found at the next launch, marked,
 // and skipped from then on (until Run again). Every result is also a line on /dev/console ("metalcheck: ...") and in
 // NSLog.
@@ -9976,6 +9977,1665 @@ test_metal_samplepos(MetalTest *t)
 	    "and the same in both passes", left_of_half];
 }
 
+#pragma mark W12: what a Unity game showed (build 34): a frame's cost, three of its fixes, a stress
+
+/*
+ * Yamanote Rush (a Unity game, 12-18..12-21) ran at 7-8 frames a second on the K40 port while every case of this tab
+ * passed: the tab checked results and never what they cost, and had no case for what the game does. Its 4x MSAA scene
+ * pass (673 x 1458, RG11B10Float + Depth32Float_Stencil8, ~100 draws) took ~108 ms: the port's translator laid all of a
+ * shader's local arrays out as one scratch block -- Unity's HLSLcc writes every D3D indexable temporary as a
+ * `float4 tmp[12]`, written by component and read at run-time indices, and one of the game's shaders has 19 of them --
+ * which ir3 keeps in private memory, for every pixel, once it is over 256 bytes. With each array an array of its own
+ * (metal_split_locals, on by default since 12-21) the same pass took ~43 ms. The same nights fixed stencil-only texture
+ * views and 8- and 16-bit integer vertex formats read into floats, and met a command buffer the GPU did not finish.
+ *
+ * metal.perf.*: such a pass with our own shaders, written the way HLSLcc writes them (none of the game's): 100 tiles, a
+ * draw each, cover the game's target once; PERF_FRAMES frames after one untimed, each its own command buffer, timed by
+ * its GPUStartTime / GPUEndTime; the median judged against the gates below, as a time and as a ratio to a control pass
+ * (the same draws, a flat colour, no MSAA) so that the GPU's clock does not decide it. Every pass's pixels are checked
+ * against the arithmetic done here too, and each result says its times.
+ */
+#define PERF_W                  673u    /* the game's scene pass on the K40: 673 x 1458 */
+#define PERF_H                  1458u
+#define PERF_GRID               10u     /* 10 x 10 tiles, a draw each */
+#define PERF_DRAWS              (PERF_GRID * PERF_GRID)
+#define PERF_FRAMES             7       /* timed frames, after one that is not */
+
+/*
+ * THE GATES -- ms of GPU time, a frame's median; adjust them here. Set on 12-22, before any of these cases ran on the
+ * phone, from the phone's numbers of 12-21: the game's 4x scene pass took ~43 ms (~108 ms with its arrays in scratch),
+ * and a 1125 x 2436 pass of ~100 simple draws without MSAA ~3.5 ms -- so the control here (673 x 1458) should be 1-4
+ * ms, and the game's whole scene was ~30x such a control (~80x broken). One layer of our shaders should cost far less
+ * than the game's whole scene, so each gate sits above the game's healthy figure and below its broken one: generous.
+ */
+#define PERF_CONTROL_MAX_MS     14.0    /* metal.perf.control: four times the 3.5 ms full-screen pass */
+#define PERF_ARRAYS_MAX_MS      60.0    /* metal.perf.arrays: between the game's 43 and 108 */
+#define PERF_ARRAYS_VS_CONTROL  40.0    /* ... and as a multiple of the control */
+#define PERF_ARRAYS_VS_TABLES   4.0     /* ... and of the same chain read from a constant buffer (no local arrays) */
+#define PERF_TOON_MAX_MS        90.0    /* metal.perf.toon: twice the game's whole healthy scene */
+#define PERF_TOON_VS_CONTROL    70.0    /* ... and as a multiple of the control */
+#define STRESS_SECONDS          30.0    /* metal.stress: how long it goes on */
+#define STRESS_SLOW_S           2.0     /* ... a command buffer longer than this from commit to completion fails it */
+#define STRESS_IN_FLIGHT        3u      /* ... command buffers committed and not yet completed, at most */
+
+static BOOL g_stress;                   /* the Stress button's run (systemcheck://metal/stress): metal.stress runs */
+static double g_perf_control = -1;      /* metal.perf.control's median GPU ms in this run; < 0: none */
+
+/*
+ * The passes' shaders. perf_v: tile r[0] (x0 y0 x1 y1 in clip space) at depth r[1].x, uv 0..1 over it and px the same
+ * in pixels (r[1].yz: its size). perf_flat: the control's colour. perf_arrays: HLSLcc's indexable temporaries -- 12
+ * float4[12] filled with constants by component and 4 float[12] filled from buffer 0 (2,496 bytes of local arrays), then
+ * a chain of 129 reads, each at an index the reads before it decided (perf_chain; k/16 entries, so every value is exact
+ * and the answer is k/16 too: one wrong read and the pixel is another colour). perf_tables: the same chain read from
+ * constant buffers instead of local arrays -- what the arrays should cost. perf_toon: a heavy toon-like shader -- 32
+ * texture samples (11 with gradients, 4 plain, a ramp, a 4x4 PCF of shadow-map compares through a constexpr compare
+ * sampler as HLSLcc writes it) and 25 dfdx/dfdy pairs (the gradients, a normal from the position's, an edge width); its
+ * textures are each one colour and the shadow map one depth, so that every sample's value is known whatever lod and
+ * filter the GPU takes.
+ */
+static NSString *const kPerfSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct PerfV { float4 pos [[position]]; float2 uv; float2 px; };\n"
+"vertex PerfV perf_v(uint vid [[vertex_id]], constant float4 *r [[buffer(0)]]) {\n"
+"    float2 u = float2(float(vid & 1u), float((vid >> 1) & 1u));\n"
+"    PerfV o;\n"
+"    o.pos = float4(select(r[0].xy, r[0].zw, u > 0.5), r[1].x, 1.0);\n"
+"    o.uv = u;\n"
+"    o.px = u * r[1].yz;\n"
+"    return o;\n"
+"}\n"
+"fragment half4 perf_flat(constant float4 &c [[buffer(1)]]) { return half4(c); }\n"
+"#define PERF_E(A, i, s) A[i].x = float(((s) * 7 + (i) * 5 + 1) % 16) * 0.0625; "
+"A[i].y = float(((s) * 3 + (i) * 11 + 4) % 16) * 0.0625; A[i].z = float(((s) * 13 + (i) * 3 + 9) % 16) * 0.0625; "
+"A[i].w = float(((s) * 5 + (i) * 9 + 14) % 16) * 0.0625;\n"
+"#define PERF_FILL(A, s) PERF_E(A, 0, s) PERF_E(A, 1, s) PERF_E(A, 2, s) PERF_E(A, 3, s) PERF_E(A, 4, s) "
+"PERF_E(A, 5, s) PERF_E(A, 6, s) PERF_E(A, 7, s) PERF_E(A, 8, s) PERF_E(A, 9, s) PERF_E(A, 10, s) PERF_E(A, 11, s)\n"
+"#define PERF_NEXT h += 5u + 6u * (acc & 1u); h = h >= 12u ? h - 12u : h; h = h >= 12u ? h - 12u : h;\n"
+"#define PERF_STEP(A, s) v = A[h]; acc = (acc + uint(v[((s) + j) & 3u] * 16.0)) & 15u; PERF_NEXT\n"
+"#define PERF_STEPR(R) acc = (acc + uint(R[h] * 16.0)) & 15u; PERF_NEXT\n"
+"#define PERF_STEPT(s) v = tab[(s) * 12u + h]; acc = (acc + uint(v[((s) + j) & 3u] * 16.0)) & 15u; PERF_NEXT\n"
+"#define PERF_STEPK(s) acc = (acc + uint(k[(s) * 12u + h] * 16.0)) & 15u; PERF_NEXT\n"
+"fragment half4 perf_arrays(PerfV in [[stage_in]], constant float *k [[buffer(0)]],\n"
+"    constant uint &draw [[buffer(1)]]) {\n"
+"    float4 T0[12], T1[12], T2[12], T3[12], T4[12], T5[12], T6[12], T7[12], T8[12], T9[12], T10[12], T11[12];\n"
+"    float R0[12], R1[12], R2[12], R3[12];\n"
+"    PERF_FILL(T0, 0) PERF_FILL(T1, 1) PERF_FILL(T2, 2) PERF_FILL(T3, 3) PERF_FILL(T4, 4) PERF_FILL(T5, 5)\n"
+"    PERF_FILL(T6, 6) PERF_FILL(T7, 7) PERF_FILL(T8, 8) PERF_FILL(T9, 9) PERF_FILL(T10, 10) PERF_FILL(T11, 11)\n"
+"    for (uint i = 0; i < 12u; i++) {\n"
+"        R0[i] = k[i]; R1[i] = k[12u + i]; R2[i] = k[24u + i]; R3[i] = k[36u + i];\n"
+"    }\n"
+"    uint2 p = uint2(in.pos.xy);\n"
+"    uint h = (p.x * 5u + p.y * 3u + draw * 7u) % 12u, acc = (p.x + p.y * 7u + draw) & 15u;\n"
+"    float4 v;\n"
+"    for (uint j = 0; j < 8u; j++) {\n"
+"        PERF_STEP(T0, 0) PERF_STEP(T1, 1) PERF_STEP(T2, 2) PERF_STEP(T3, 3) PERF_STEP(T4, 4) PERF_STEP(T5, 5)\n"
+"        PERF_STEP(T6, 6) PERF_STEP(T7, 7) PERF_STEP(T8, 8) PERF_STEP(T9, 9) PERF_STEP(T10, 10) PERF_STEP(T11, 11)\n"
+"        PERF_STEPR(R0) PERF_STEPR(R1) PERF_STEPR(R2) PERF_STEPR(R3)\n"
+"    }\n"
+"    return half4(half(float(acc) * 0.0625), half(float(h) * 0.0625), half(R2[h]), half(1.0));\n"
+"}\n"
+"fragment half4 perf_tables(PerfV in [[stage_in]], constant float *k [[buffer(0)]],\n"
+"    constant uint &draw [[buffer(1)]], constant float4 *tab [[buffer(2)]]) {\n"
+"    uint2 p = uint2(in.pos.xy);\n"
+"    uint h = (p.x * 5u + p.y * 3u + draw * 7u) % 12u, acc = (p.x + p.y * 7u + draw) & 15u;\n"
+"    float4 v;\n"
+"    for (uint j = 0; j < 8u; j++) {\n"
+"        PERF_STEPT(0) PERF_STEPT(1) PERF_STEPT(2) PERF_STEPT(3) PERF_STEPT(4) PERF_STEPT(5)\n"
+"        PERF_STEPT(6) PERF_STEPT(7) PERF_STEPT(8) PERF_STEPT(9) PERF_STEPT(10) PERF_STEPT(11)\n"
+"        PERF_STEPK(0) PERF_STEPK(1) PERF_STEPK(2) PERF_STEPK(3)\n"
+"    }\n"
+"    return half4(half(float(acc) * 0.0625), half(float(h) * 0.0625), half(k[24u + h]), half(1.0));\n"
+"}\n"
+"#define TOON_G(T, n, a, b) { float2 q = uv * float2(a, b) + float2(0.1 * n, 0.07 * n); "
+"acc += T.sample(s, q, gradient2d(dfdx(q), dfdy(q))); }\n"
+"#define TOON_E(a, b) { float e = px.x * a + px.y * b; edge += abs(dfdx(e)) + abs(dfdy(e)); }\n"
+"fragment half4 perf_toon(PerfV in [[stage_in]], texture2d<float> t0 [[texture(0)]],\n"
+"    texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],\n"
+"    texture2d<float> ramp [[texture(4)]], depth2d<float> shadow [[texture(5)]], sampler s [[sampler(0)]],\n"
+"    constant float4 &tint [[buffer(1)]]) {\n"
+"    constexpr sampler cmp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less);\n"
+"    float2 uv = in.uv, px = in.px;\n"
+"    float4 acc = float4(0.0);\n"
+"    TOON_G(t0, 0, 1.0, 1.0) TOON_G(t1, 1, 2.0, 1.0) TOON_G(t2, 2, 1.0, 2.0) TOON_G(t3, 3, 3.0, 3.0)\n"
+"    TOON_G(t0, 4, 0.5, 0.5) TOON_G(t1, 5, 4.0, 2.0) TOON_G(t2, 6, 2.0, 4.0) TOON_G(t3, 7, 1.5, 1.5)\n"
+"    TOON_G(t0, 8, 6.0, 6.0) TOON_G(t1, 9, 0.25, 1.0) TOON_G(t2, 10, 1.0, 0.25)\n"
+"    acc += t0.sample(s, uv * 1.7);\n"
+"    acc += t1.sample(s, uv * 2.3);\n"
+"    acc += t2.sample(s, uv * 0.9);\n"
+"    acc += t3.sample(s, uv * 3.1);\n"
+"    float3 base = acc.rgb * (1.0 / 15.0);\n"
+"    float3 wp = float3(px, px.x * 0.5 + px.y * 0.25);\n"
+"    float nz = abs(normalize(cross(dfdx(wp), dfdy(wp))).z);\n"
+"    float edge = 0.0;\n"
+"    TOON_E(1.0, 0.0) TOON_E(0.0, 1.0) TOON_E(0.5, 0.5) TOON_E(2.0, 1.0) TOON_E(1.0, 2.0) TOON_E(0.25, 0.75)\n"
+"    TOON_E(3.0, 0.0) TOON_E(0.0, 3.0) TOON_E(1.0, 1.0) TOON_E(0.5, 2.0) TOON_E(2.0, 0.5) TOON_E(1.5, 1.5)\n"
+"    TOON_E(0.75, 0.25)\n"
+"    float aa = edge * (1.0 / 27.0);\n"
+"    float lit = 0.0;\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        for (int j = 0; j < 4; j++) {\n"
+"            lit += shadow.sample_compare(cmp, uv * 0.5 + float2(float(i), float(j)) * (1.0 / 512.0), tint.w);\n"
+"        }\n"
+"    }\n"
+"    lit *= 0.0625;\n"
+"    float rampv = ramp.sample(s, float2(nz * lit, 0.5)).r;\n"
+"    float3 colour = base * (0.5 + 0.5 * lit) * nz * aa * rampv + tint.rgb;\n"
+"    return half4(half3(colour), half(1.0));\n"
+"}\n";
+
+/* a pass's times, in ms: the GPU's median, smallest and largest over the timed frames, and the wall's median (from the
+   commit to the wait's end) */
+typedef struct {
+	double median, low, high, wall;
+	BOOL wall_only;                 /* the buffers gave no GPU times: the wall's instead */
+} PerfTimes;
+
+static int
+perf_order(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* the median of n values (sorted in place) */
+static double
+perf_median(double *v, int n)
+{
+	qsort(v, (size_t)n, sizeof(*v), perf_order);
+	return n % 2 != 0 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+static NSString *
+perf_text(const PerfTimes *p)
+{
+	return [NSString stringWithFormat:@"%.2f ms (%.2f..%.2f, wall %.2f)%s", p->median, p->low, p->high, p->wall,
+	    p->wall_only ? " [no GPU times: the wall's]" : ""];
+}
+
+/* tile d: its pixels [x0, x1) x [y0, y1), rows from the top -- on pixel edges, so that every sample of a pixel is in
+   one tile and the resolve is that tile's value */
+static void
+perf_tile(unsigned d, unsigned *x0, unsigned *y0, unsigned *x1, unsigned *y1)
+{
+	unsigned gx = d % PERF_GRID, gy = d / PERF_GRID;
+
+	*x0 = gx * PERF_W / PERF_GRID;
+	*x1 = (gx + 1) * PERF_W / PERF_GRID;
+	*y0 = gy * PERF_H / PERF_GRID;
+	*y1 = (gy + 1) * PERF_H / PERF_GRID;
+}
+
+/* perf_v's buffer 0 for tile d: its rectangle in clip space (y up), its depth, its size in pixels */
+static void
+perf_rect(unsigned d, float r[8])
+{
+	unsigned x0, y0, x1, y1;
+
+	perf_tile(d, &x0, &y0, &x1, &y1);
+	r[0] = (float)((double)x0 / PERF_W * 2 - 1);
+	r[1] = (float)(1 - (double)y1 / PERF_H * 2);
+	r[2] = (float)((double)x1 / PERF_W * 2 - 1);
+	r[3] = (float)(1 - (double)y0 / PERF_H * 2);
+	r[4] = 0.1f + 0.008f * (float)d;
+	r[5] = (float)(x1 - x0);
+	r[6] = (float)(y1 - y0);
+	r[7] = 0;
+}
+
+/* the shaders, compiled once -- or nil with SKIP (no device, no 4x) or FAIL said */
+static id<MTLLibrary>
+perf_library(MetalTest *t)
+{
+	static id<MTLLibrary> lib;
+	NSError *error = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return nil;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t skip:@"the device does not offer 4 samples"];
+		return nil;
+	}
+	if (lib == nil && (lib = [g_device newLibraryWithSource:kPerfSource options:nil error:&error]) == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+	}
+	return lib;
+}
+
+/* perf_v and a fragment function of kPerfSource over the game's formats, 4x or not (labelled with the function's name:
+   the port's driver names the pipelines of a command buffer the GPU did not finish) */
+static id<MTLRenderPipelineState>
+perf_pipeline(id<MTLLibrary> lib, NSString *fragment, BOOL msaa, NSString **problem)
+{
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	id<MTLRenderPipelineState> pipe;
+	NSError *error = nil;
+
+	p.label = fragment;
+	p.vertexFunction = [lib newFunctionWithName:@"perf_v"];
+	p.fragmentFunction = [lib newFunctionWithName:fragment];
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.rasterSampleCount = msaa ? 4 : 1;
+	if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		*problem = [NSString stringWithFormat:@"the %@ pipeline%s was refused: %@", fragment, msaa ? " (4x)" : "",
+		    error.localizedDescription ?: @"nil, no error"];
+	}
+	return pipe;
+}
+
+/* a game's scene state: the depth test Less with writes, the stencil written with each draw's reference */
+static id<MTLDepthStencilState>
+perf_depth_state(void)
+{
+	MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+
+	d.depthCompareFunction = MTLCompareFunctionLess;
+	d.depthWriteEnabled = YES;
+	d.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+	d.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+	d.backFaceStencil = d.frontFaceStencil;
+	return [g_device newDepthStencilStateWithDescriptor:d];
+}
+
+/*
+ * A pass over the game's targets: RG11B10Float colour and Depth32Float_Stencil8, both 4x and the colour resolved into a
+ * one-sample RG11B10Float (msaa), or both one-sample; cleared, depth and stencil not stored (as a game's are). *readable:
+ * the texture read back afterwards. nil when a texture could not be made.
+ */
+static MTLRenderPassDescriptor *
+perf_pass(BOOL msaa, id<MTLTexture> *readable)
+{
+	MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+	    width:PERF_W height:PERF_H mipmapped:NO];
+	MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+	    MTLPixelFormatDepth32Float_Stencil8 width:PERF_W height:PERF_H mipmapped:NO];
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+	id<MTLTexture> colour, samples = nil, depth;
+
+	cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	cd.storageMode = MTLStorageModeShared;
+	colour = [g_device newTextureWithDescriptor:cd];
+	if (msaa) {
+		cd.textureType = MTLTextureType2DMultisample;
+		cd.sampleCount = 4;
+		cd.usage = MTLTextureUsageRenderTarget;
+		cd.storageMode = MTLStorageModePrivate;
+		samples = [g_device newTextureWithDescriptor:cd];
+		zd.textureType = MTLTextureType2DMultisample;
+		zd.sampleCount = 4;
+	}
+	zd.usage = MTLTextureUsageRenderTarget;
+	zd.storageMode = MTLStorageModePrivate;
+	depth = [g_device newTextureWithDescriptor:zd];
+	if (colour == nil || depth == nil || (msaa && samples == nil)) {
+		return nil;
+	}
+	pass.colorAttachments[0].texture = msaa ? samples : colour;
+	pass.colorAttachments[0].resolveTexture = msaa ? colour : nil;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+	pass.colorAttachments[0].storeAction = msaa ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+	pass.depthAttachment.texture = depth;
+	pass.depthAttachment.loadAction = MTLLoadActionClear;
+	pass.depthAttachment.clearDepth = 1.0;
+	pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+	pass.stencilAttachment.texture = depth;
+	pass.stencilAttachment.loadAction = MTLLoadActionClear;
+	pass.stencilAttachment.clearStencil = 0;
+	pass.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	*readable = colour;
+	return pass;
+}
+
+/* a frame's draws: the tiles in order, each with its rectangle and its stencil reference; `draw` binds what tile d has
+   of its own (and its pipeline, where pipe is nil) */
+static void
+perf_draws(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pipe, id<MTLDepthStencilState> ds,
+    void (^draw)(id<MTLRenderCommandEncoder>, unsigned))
+{
+	if (pipe != nil) {
+		[e setRenderPipelineState:pipe];
+	}
+	[e setDepthStencilState:ds];
+	for (unsigned d = 0; d < PERF_DRAWS; d++) {
+		float r[8];
+
+		perf_rect(d, r);
+		[e setVertexBytes:r length:sizeof(r) atIndex:0];
+		[e setStencilReferenceValue:d & 0xff];
+		if (draw != nil) {
+			draw(e, d);
+		}
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	}
+}
+
+/* PERF_FRAMES + 1 frames of a pass, each its own command buffer, committed and waited for, the first not timed (the
+   pipeline's first use); `setup` binds what the draws share. NO, and why, when a frame failed. */
+static BOOL
+perf_time(id<MTLCommandQueue> queue, MTLRenderPassDescriptor *pass, id<MTLRenderPipelineState> pipe,
+    id<MTLDepthStencilState> ds, void (^setup)(id<MTLRenderCommandEncoder>),
+    void (^draw)(id<MTLRenderCommandEncoder>, unsigned), PerfTimes *times, NSString **problem)
+{
+	double gpu[PERF_FRAMES], wall[PERF_FRAMES];
+
+	memset(times, 0, sizeof(*times));
+	for (int f = -1; f < PERF_FRAMES; f++) {
+		@autoreleasepool {
+			id<MTLCommandBuffer> b = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+			CFTimeInterval began, ended;
+
+			if (e == nil) {
+				*problem = @"no render encoder";
+				return NO;
+			}
+			if (setup != nil) {
+				setup(e);
+			}
+			perf_draws(e, pipe, ds, draw);
+			[e endEncoding];
+			began = CACurrentMediaTime();
+			[b commit];
+			[b waitUntilCompleted];
+			ended = CACurrentMediaTime();
+			if (b.status != MTLCommandBufferStatusCompleted) {
+				*problem = [NSString stringWithFormat:@"frame %d: the command buffer ended with status %ld%@", f + 2,
+				    (long)b.status, b.error != nil ? [NSString stringWithFormat:@": %@", b.error.localizedDescription] :
+				    @""];
+				return NO;
+			}
+			if (f >= 0) {
+				wall[f] = (ended - began) * 1000;
+				gpu[f] = (b.GPUEndTime - b.GPUStartTime) * 1000;
+				if (!(gpu[f] > 0)) {
+					times->wall_only = YES;
+				}
+			}
+		}
+	}
+	if (times->wall_only) {
+		memcpy(gpu, wall, sizeof(gpu));
+	}
+	times->low = times->high = gpu[0];
+	for (int f = 1; f < PERF_FRAMES; f++) {
+		times->low = fmin(times->low, gpu[f]);
+		times->high = fmax(times->high, gpu[f]);
+	}
+	times->median = perf_median(gpu, PERF_FRAMES);
+	times->wall = perf_median(wall, PERF_FRAMES);
+	return YES;
+}
+
+/* one of RG11B10Float's unsigned small floats: 5 bits of exponent over `bits` of mantissa */
+static float
+small_float(unsigned v, unsigned bits)
+{
+	unsigned e = v >> bits, m = v & ((1u << bits) - 1);
+
+	if (e == 31) {
+		return m != 0 ? NAN : INFINITY;
+	}
+	return e == 0 ? ldexpf((float)m, -14 - (int)bits) : ldexpf((float)(m | 1u << bits), (int)e - 15 - (int)bits);
+}
+
+/*
+ * The pass's RG11B10Float target read back, every pixel against want(x, y, tile, rgb): within rel of the value plus
+ * abs. The number of pixels wrong; the first's text in *first.
+ */
+static unsigned
+perf_check(id<MTLTexture> tex, void (^want)(unsigned x, unsigned y, unsigned d, double *rgb), double rel,
+    double abs_tol, NSString **first)
+{
+	static unsigned short col[PERF_W], row[PERF_H];
+	NSMutableData *data = [NSMutableData dataWithLength:PERF_W * PERF_H * 4];
+	unsigned wrong = 0;
+
+	[tex getBytes:data.mutableBytes bytesPerRow:PERF_W * 4 fromRegion:MTLRegionMake2D(0, 0, PERF_W, PERF_H)
+	    mipmapLevel:0];
+	for (unsigned g = 0; g < PERF_GRID; g++) {
+		unsigned x0, y0, x1, y1;
+
+		perf_tile(g, &x0, &y0, &x1, &y1);
+		for (unsigned x = x0; x < x1; x++) {
+			col[x] = (unsigned short)g;
+		}
+		perf_tile(g * PERF_GRID, &x0, &y0, &x1, &y1);
+		for (unsigned y = y0; y < y1; y++) {
+			row[y] = (unsigned short)g;
+		}
+	}
+	const uint32_t *px = data.bytes;
+
+	for (unsigned y = 0; y < PERF_H; y++) {
+		for (unsigned x = 0; x < PERF_W; x++) {
+			uint32_t p = px[y * PERF_W + x];
+			float got[3] = { small_float(p & 0x7ff, 6), small_float(p >> 11 & 0x7ff, 6), small_float(p >> 22, 5) };
+			unsigned d = row[y] * PERF_GRID + col[x];
+			double w[3];
+
+			want(x, y, d, w);
+			if (fabs(got[0] - w[0]) <= w[0] * rel + abs_tol && fabs(got[1] - w[1]) <= w[1] * rel + abs_tol &&
+			    fabs(got[2] - w[2]) <= w[2] * rel + abs_tol) {
+				continue;
+			}
+			if (wrong++ == 0) {
+				*first = [NSString stringWithFormat:@"(%u,%u), tile %u: R G B %.4g %.4g %.4g, not %.4g %.4g %.4g", x, y,
+				    d, got[0], got[1], got[2], w[0], w[1], w[2]];
+			}
+		}
+	}
+	return wrong;
+}
+
+/* the control's colour for tile d: k/16 in each channel, exact in RG11B10Float */
+static void
+perf_flat_colour(unsigned d, float c[4])
+{
+	c[0] = (float)(d % PERF_GRID) / 16;
+	c[1] = (float)(d / PERF_GRID) / 16;
+	c[2] = (float)(d * 3 % 16) / 16;
+	c[3] = 1;
+}
+
+/*
+ * metal.perf.control: the 100 draws with perf_flat, no MSAA -- the time the heavy passes are measured against -- and
+ * at 4x for comparison (a note, not a gate). Every pixel its tile's colour, exactly. FAIL over PERF_CONTROL_MAX_MS.
+ */
+static void
+test_metal_perf_control(MetalTest *t)
+{
+	id<MTLLibrary> lib;
+	NSString *problem = nil, *first = nil, *first4 = nil;
+	PerfTimes one, four;
+	id<MTLTexture> out1 = nil, out4 = nil;
+	unsigned wrong1, wrong4;
+	void (^flat)(id<MTLRenderCommandEncoder>, unsigned) = ^(id<MTLRenderCommandEncoder> e, unsigned d) {
+		float c[4];
+
+		perf_flat_colour(d, c);
+		[e setFragmentBytes:c length:sizeof(c) atIndex:1];
+	};
+	void (^want)(unsigned, unsigned, unsigned, double *) = ^(unsigned x, unsigned y, unsigned d, double *rgb) {
+		float c[4];
+
+		perf_flat_colour(d, c);
+		rgb[0] = c[0], rgb[1] = c[1], rgb[2] = c[2];
+	};
+
+	g_perf_control = -1;
+	if ((lib = perf_library(t)) == nil) {
+		return;
+	}
+	id<MTLRenderPipelineState> flat1 = perf_pipeline(lib, @"perf_flat", NO, &problem);
+	id<MTLRenderPipelineState> flat4 = flat1 != nil ? perf_pipeline(lib, @"perf_flat", YES, &problem) : nil;
+	MTLRenderPassDescriptor *pass1 = perf_pass(NO, &out1), *pass4 = perf_pass(YES, &out4);
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLDepthStencilState> ds = perf_depth_state();
+
+	if (flat4 == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	if (pass1 == nil || pass4 == nil) {
+		[t fail:@"no %ux%u RG11B10Float and Depth32Float_Stencil8 targets%s", PERF_W, PERF_H, pass1 != nil ? " at 4x" :
+		    ""];
+		return;
+	}
+	if (!perf_time(queue, pass1, flat1, ds, nil, flat, &one, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	g_perf_control = one.median;
+	if (!perf_time(queue, pass4, flat4, ds, nil, flat, &four, &problem)) {
+		[t fail:@"the control %@; at 4x: %@", perf_text(&one), problem];
+		return;
+	}
+	[t note:@"the same draws at 4x MSAA, resolved: %@ = %.1fx the control (not a gate)", perf_text(&four),
+	    four.median / one.median];
+	wrong1 = perf_check(out1, want, 0, 1e-6, &first);
+	wrong4 = perf_check(out4, want, 0, 1e-6, &first4);
+	if (wrong1 != 0 || wrong4 != 0) {
+		[t fail:@"%u (no MSAA) and %u (4x, resolved) of %u pixels not their tile's colour, the first %@; the control "
+		    "took %@", wrong1, wrong4, PERF_W * PERF_H, wrong1 != 0 ? first : first4, perf_text(&one)];
+		return;
+	}
+	if (one.median > PERF_CONTROL_MAX_MS) {
+		[t fail:@"100 flat draws over %ux%u took %@ of GPU time a frame: over the gate's %.0f ms", PERF_W, PERF_H,
+		    perf_text(&one), PERF_CONTROL_MAX_MS];
+		return;
+	}
+	[t pass:@"100 flat draws over %ux%u (RG11B10Float + Depth32Float_Stencil8, no MSAA): GPU %@ a frame, the median of "
+	    "%d (gate %.0f ms); every pixel right, and at 4x (%.2f ms)", PERF_W, PERF_H, perf_text(&one), PERF_FRAMES,
+	    PERF_CONTROL_MAX_MS, four.median];
+}
+
+/* perf_arrays' constant tables: entry i of table s, component c -- k (the value is k/16), PERF_E's arithmetic */
+static unsigned
+perf_entry(unsigned s, unsigned i, unsigned c)
+{
+	static const unsigned m[4][3] = { { 7, 5, 1 }, { 3, 11, 4 }, { 13, 3, 9 }, { 5, 9, 14 } };
+
+	return (s * m[c][0] + i * m[c][1] + m[c][2]) % 16;
+}
+
+/* the four arrays perf_arrays fills from buffer 0: k (the value k/16), a fixed sequence (xorshift32) */
+static void
+perf_runtime(unsigned n[48])
+{
+	uint32_t x = 0x2545f491u;
+
+	for (unsigned i = 0; i < 48; i++) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		n[i] = x % 16;
+	}
+}
+
+/*
+ * perf_arrays' (and perf_tables') answer for a pixel whose chain starts at index h with the sum acc: its R G B, each
+ * k/16. Each step adds the entry read to the sum (modulo 16) and moves the index by 5 or 11 as the sum's low bit says:
+ * a step can be undone, so two different states never become one -- one wrong read and the pixel's (sum, index), its
+ * R and G, are wrong for good.
+ */
+static void
+perf_chain(const unsigned n[48], unsigned h, unsigned acc, unsigned rgb[3])
+{
+	for (unsigned j = 0; j < 8; j++) {
+		for (unsigned s = 0; s < 16; s++) {
+			acc = (acc + (s < 12 ? perf_entry(s, h, (s + j) & 3) : n[(s - 12) * 12 + h])) & 15;
+			h = (h + 5 + 6 * (acc & 1)) % 12;
+		}
+	}
+	rgb[0] = acc;
+	rgb[1] = h;
+	rgb[2] = n[24 + h];
+}
+
+/*
+ * metal.perf.arrays: the 100 draws at 4x with perf_arrays -- Unity's indexable temporaries, the shape that cost the game
+ * 65 ms a frame -- and with perf_tables, the same chain from constant buffers. Every pixel exactly its answer, both
+ * ways. FAIL over PERF_ARRAYS_MAX_MS, over PERF_ARRAYS_VS_CONTROL times the control, or over PERF_ARRAYS_VS_TABLES times
+ * the constant buffers' pass: local arrays in private memory cost many times that.
+ */
+static void
+test_metal_perf_arrays(MetalTest *t)
+{
+	id<MTLLibrary> lib = perf_library(t);
+	NSString *problem = nil, *first = nil, *firstT = nil;
+	PerfTimes arrays, tables;
+	id<MTLTexture> out = nil;
+	unsigned n[48], answers[12][16][3], (*answer)[16][3] = answers, wrongA, wrongT;
+	float k[48], tab[144][4];
+
+	if (lib == nil) {
+		return;
+	}
+	perf_runtime(n);
+	for (unsigned i = 0; i < 48; i++) {
+		k[i] = (float)n[i] / 16;
+	}
+	for (unsigned s = 0; s < 12; s++) {
+		for (unsigned i = 0; i < 12; i++) {
+			for (unsigned c = 0; c < 4; c++) {
+				tab[s * 12 + i][c] = (float)perf_entry(s, i, c) / 16;
+			}
+		}
+	}
+	for (unsigned h = 0; h < 12; h++) {
+		for (unsigned acc = 0; acc < 16; acc++) {
+			perf_chain(n, h, acc, answers[h][acc]);
+		}
+	}
+	NSData *kd = [NSData dataWithBytes:k length:sizeof(k)];
+	id<MTLBuffer> tb = [g_device newBufferWithBytes:tab length:sizeof(tab) options:MTLResourceStorageModeShared];
+	id<MTLRenderPipelineState> pa = perf_pipeline(lib, @"perf_arrays", YES, &problem);
+	id<MTLRenderPipelineState> pt = pa != nil ? perf_pipeline(lib, @"perf_tables", YES, &problem) : nil;
+	MTLRenderPassDescriptor *pass = perf_pass(YES, &out);
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLDepthStencilState> ds = perf_depth_state();
+	void (^setup)(id<MTLRenderCommandEncoder>) = ^(id<MTLRenderCommandEncoder> e) {
+		[e setFragmentBytes:kd.bytes length:kd.length atIndex:0];
+		[e setFragmentBuffer:tb offset:0 atIndex:2];
+	};
+	void (^draw)(id<MTLRenderCommandEncoder>, unsigned) = ^(id<MTLRenderCommandEncoder> e, unsigned d) {
+		uint32_t index = d;
+
+		[e setFragmentBytes:&index length:sizeof(index) atIndex:1];
+	};
+	void (^want)(unsigned, unsigned, unsigned, double *) = ^(unsigned x, unsigned y, unsigned d, double *rgb) {
+		const unsigned *a = answer[(x * 5 + y * 3 + d * 7) % 12][(x + y * 7 + d) & 15];
+
+		rgb[0] = a[0] / 16.0, rgb[1] = a[1] / 16.0, rgb[2] = a[2] / 16.0;
+	};
+
+	if (pt == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	if (pass == nil) {
+		[t fail:@"no %ux%u 4x RG11B10Float and Depth32Float_Stencil8 targets", PERF_W, PERF_H];
+		return;
+	}
+	if (!perf_time(queue, pass, pa, ds, setup, draw, &arrays, &problem)) {
+		[t fail:@"perf_arrays: %@", problem];
+		return;
+	}
+	wrongA = perf_check(out, want, 0, 1e-6, &first);
+	if (!perf_time(queue, pass, pt, ds, setup, draw, &tables, &problem)) {
+		[t fail:@"perf_arrays %@; perf_tables: %@", perf_text(&arrays), problem];
+		return;
+	}
+	wrongT = perf_check(out, want, 0, 1e-6, &firstT);
+
+	double vs_tables = arrays.median / tables.median, vs_control = g_perf_control > 0 ? arrays.median / g_perf_control :
+	    -1;
+	NSString *times = [NSString stringWithFormat:@"local arrays %@; the same chain from constant buffers %@ = %.1fx; %@",
+	    perf_text(&arrays), perf_text(&tables), vs_tables, vs_control > 0 ? [NSString stringWithFormat:@"the control "
+	    "%.2f ms = %.1fx", g_perf_control, vs_control] : @"no control time (metal.perf.control did not measure one)"];
+	NSMutableArray<NSString *> *over = [NSMutableArray array];
+
+	if (wrongA != 0 || wrongT != 0) {
+		[t fail:@"%u (local arrays) and %u (constant buffers) of %u pixels wrong, the first %@; %@", wrongA, wrongT,
+		    PERF_W * PERF_H, wrongA != 0 ? first : firstT, times];
+		return;
+	}
+	if (arrays.median > PERF_ARRAYS_MAX_MS) {
+		[over addObject:[NSString stringWithFormat:@"over %.0f ms", PERF_ARRAYS_MAX_MS]];
+	}
+	if (vs_tables > PERF_ARRAYS_VS_TABLES) {
+		[over addObject:[NSString stringWithFormat:@"over %.0fx the constant buffers'", PERF_ARRAYS_VS_TABLES]];
+	}
+	if (vs_control > PERF_ARRAYS_VS_CONTROL) {
+		[over addObject:[NSString stringWithFormat:@"over %.0fx the control", PERF_ARRAYS_VS_CONTROL]];
+	}
+	if (over.count != 0) {
+		[t fail:@"the local arrays' pass is %@ (arrays in private memory? on the K40 port metal_split_locals=0 puts them "
+		    "there): %@", [over componentsJoinedByString:@", "], times];
+		return;
+	}
+	[t pass:@"16 local arrays a pixel (12 float4[12] of constants, 4 float[12] from a buffer: 2,496 bytes), 129 reads at "
+	    "run-time indices, 100 draws at 4x over %ux%u: %@ (gates %.0f ms, %.0fx, %.0fx the control); every pixel right "
+	    "both ways", PERF_W, PERF_H, times, PERF_ARRAYS_MAX_MS, PERF_ARRAYS_VS_TABLES, PERF_ARRAYS_VS_CONTROL];
+}
+
+/* perf_toon's textures t0..t3 and its ramp, each one colour (RGBA) */
+static const unsigned char kToonRGBA[5][4] = {
+	{ 224, 32, 32, 255 }, { 32, 224, 64, 255 }, { 48, 64, 240, 255 }, { 200, 200, 200, 255 }, { 192, 192, 192, 255 },
+};
+
+/*
+ * perf_toon's textures: t0..t3 (64x64 RGBA8 with every mip level) and the ramp (16x4), each all one colour, and the
+ * shadow map, a 512x512 Depth32Float cleared to 0.5 by a pass of its own -- textures 0-5. nil, and why, when one could
+ * not be made.
+ */
+static NSArray<id<MTLTexture>> *
+toon_inputs(id<MTLCommandQueue> queue, NSString **problem)
+{
+	NSMutableArray<id<MTLTexture>> *all = [NSMutableArray array];
+
+	for (unsigned k = 0; k < 5; k++) {
+		unsigned w = k < 4 ? 64 : 16, h = k < 4 ? 64 : 4;
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		    width:w height:h mipmapped:k < 4];
+		NSMutableData *px = [NSMutableData dataWithLength:w * h * 4];
+		id<MTLTexture> tex;
+
+		d.usage = MTLTextureUsageShaderRead;
+		if ((tex = [g_device newTextureWithDescriptor:d]) == nil) {
+			*problem = [NSString stringWithFormat:@"no %ux%u RGBA8 texture", w, h];
+			return nil;
+		}
+		for (unsigned i = 0; i < w * h; i++) {
+			memcpy((unsigned char *)px.mutableBytes + i * 4, kToonRGBA[k], 4);
+		}
+		for (NSUInteger l = 0; l < tex.mipmapLevelCount; l++) {
+			NSUInteger lw = MAX(w >> l, 1u), lh = MAX(h >> l, 1u);
+
+			[tex replaceRegion:MTLRegionMake2D(0, 0, lw, lh) mipmapLevel:l withBytes:px.bytes bytesPerRow:lw * 4];
+		}
+		[all addObject:tex];
+	}
+	MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:512 height:512 mipmapped:NO];
+	MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor new];
+	id<MTLTexture> shadow;
+
+	sd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	sd.storageMode = MTLStorageModePrivate;
+	if ((shadow = [g_device newTextureWithDescriptor:sd]) == nil) {
+		*problem = @"no 512x512 Depth32Float shadow map";
+		return nil;
+	}
+	clear.depthAttachment.texture = shadow;
+	clear.depthAttachment.loadAction = MTLLoadActionClear;
+	clear.depthAttachment.clearDepth = 0.5;
+	clear.depthAttachment.storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> b = [queue commandBuffer];
+
+	[[b renderCommandEncoderWithDescriptor:clear] endEncoding];
+	if (!finish(b, problem)) {
+		*problem = [@"the shadow map's clear: " stringByAppendingString:*problem];
+		return nil;
+	}
+	[all addObject:shadow];
+	return all;
+}
+
+/* perf_toon's sampler 0: linear, mipmapped, repeating */
+static id<MTLSamplerState>
+toon_sampler(void)
+{
+	MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+
+	d.minFilter = d.magFilter = MTLSamplerMinMagFilterLinear;
+	d.mipFilter = MTLSamplerMipFilterLinear;
+	d.sAddressMode = d.tAddressMode = MTLSamplerAddressModeRepeat;
+	return [g_device newSamplerStateWithDescriptor:d];
+}
+
+/* perf_toon's buffer 1 for tile d: a tint (rgb), and the depth compared with the shadow map's 0.5 -- 0.25 (lit) for
+   even tiles, 0.75 (in shadow) for odd ones */
+static void
+toon_tint(unsigned d, float c[4])
+{
+	c[0] = (float)(d % PERF_GRID) / 64;
+	c[1] = (float)(d / PERF_GRID) / 64;
+	c[2] = 1.0f / 32;
+	c[3] = d & 1 ? 0.75f : 0.25f;
+}
+
+/* perf_toon's colour for tile d: the mean of its 15 colour samples (t0, t1, t2 four times, t3 three), half in shadow,
+   times the normal's z (1 / sqrt(1.3125): dfdx and dfdy of (px, px.x / 2 + px.y / 4)), the edge's width over its sum
+   (1), the ramp's red; plus the tint */
+static void
+toon_expect(unsigned d, double *rgb)
+{
+	double nz = 1 / sqrt(1.3125), ramp = kToonRGBA[4][0] / 255.0, shade = d & 1 ? 0.5 : 1.0;
+	float tint[4];
+
+	toon_tint(d, tint);
+	for (unsigned c = 0; c < 3; c++) {
+		double base = (4.0 * kToonRGBA[0][c] + 4.0 * kToonRGBA[1][c] + 4.0 * kToonRGBA[2][c] + 3.0 * kToonRGBA[3][c]) /
+		    (15 * 255.0);
+
+		rgb[c] = base * shade * nz * ramp + tint[c];
+	}
+}
+
+/*
+ * metal.perf.toon: the 100 draws at 4x with perf_toon (32 samples and 25 derivative pairs a pixel). Every pixel within
+ * 6 % + 0.01 of its colour (filtering, RG11B10Float's 5- and 6-bit mantissas). FAIL over PERF_TOON_MAX_MS or over
+ * PERF_TOON_VS_CONTROL times the control.
+ */
+static void
+test_metal_perf_toon(MetalTest *t)
+{
+	id<MTLLibrary> lib = perf_library(t);
+	NSString *problem = nil, *first = nil;
+	PerfTimes toon;
+	id<MTLTexture> out = nil;
+	unsigned wrong;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLRenderPipelineState> pipe = perf_pipeline(lib, @"perf_toon", YES, &problem);
+	MTLRenderPassDescriptor *pass = perf_pass(YES, &out);
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLDepthStencilState> ds = perf_depth_state();
+	NSArray<id<MTLTexture>> *inputs = pipe != nil ? toon_inputs(queue, &problem) : nil;
+	id<MTLSamplerState> sampler = toon_sampler();
+	void (^setup)(id<MTLRenderCommandEncoder>) = ^(id<MTLRenderCommandEncoder> e) {
+		for (NSUInteger i = 0; i < inputs.count; i++) {
+			[e setFragmentTexture:inputs[i] atIndex:i];
+		}
+		[e setFragmentSamplerState:sampler atIndex:0];
+	};
+	void (^draw)(id<MTLRenderCommandEncoder>, unsigned) = ^(id<MTLRenderCommandEncoder> e, unsigned d) {
+		float c[4];
+
+		toon_tint(d, c);
+		[e setFragmentBytes:c length:sizeof(c) atIndex:1];
+	};
+	void (^want)(unsigned, unsigned, unsigned, double *) = ^(unsigned x, unsigned y, unsigned d, double *rgb) {
+		toon_expect(d, rgb);
+	};
+
+	if (pipe == nil || inputs == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	if (pass == nil) {
+		[t fail:@"no %ux%u 4x RG11B10Float and Depth32Float_Stencil8 targets", PERF_W, PERF_H];
+		return;
+	}
+	if (!perf_time(queue, pass, pipe, ds, setup, draw, &toon, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	wrong = perf_check(out, want, 0.06, 0.01, &first);
+
+	double vs_control = g_perf_control > 0 ? toon.median / g_perf_control : -1;
+	NSString *times = [NSString stringWithFormat:@"%@; %@", perf_text(&toon), vs_control > 0 ? [NSString
+	    stringWithFormat:@"the control %.2f ms = %.1fx", g_perf_control, vs_control] : @"no control time "
+	    "(metal.perf.control did not measure one)"];
+
+	if (wrong != 0) {
+		[t fail:@"%u of %u pixels wrong (lit tiles even, shadowed odd), the first %@; %@", wrong, PERF_W * PERF_H, first,
+		    times];
+		return;
+	}
+	if (toon.median > PERF_TOON_MAX_MS || vs_control > PERF_TOON_VS_CONTROL) {
+		[t fail:@"the toon pass is over %@: %@", toon.median > PERF_TOON_MAX_MS ? [NSString stringWithFormat:@"%.0f ms",
+		    PERF_TOON_MAX_MS] : [NSString stringWithFormat:@"%.0fx the control", PERF_TOON_VS_CONTROL], times];
+		return;
+	}
+	[t pass:@"32 texture samples (a 4x4 PCF of shadow compares among them) and 25 dfdx/dfdy pairs a pixel, 100 draws at "
+	    "4x over %ux%u: %@ (gates %.0f ms, %.0fx the control); every pixel right, lit and in shadow", PERF_W, PERF_H,
+	    times, PERF_TOON_MAX_MS, PERF_TOON_VS_CONTROL];
+}
+
+/*
+ * metal.stencil.view (the port's fix of 12-18): a stencil written by draws -- cleared to 0x11, Replace 0x5a over the
+ * left half, IncrementClamp over the top half, Invert over the bottom-right 4x4 -- read in a kernel through a
+ * stencil-only texture: an X32_Stencil8 view of a Depth32Float_Stencil8 texture (Unity's URP asks for one of every
+ * depth target it makes; the driver gave nil), a Stencil8 texture itself, and a Stencil8 view of it. The
+ * Depth32Float_Stencil8's depth is read too: the view must leave the texture what it is.
+ */
+static NSString *const kStencilViewSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"vertex float4 sv_v(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+"    float2 c[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+"    return float4(c[i], z, 1.0);\n"
+"}\n"
+"fragment half4 sv_f() { return half4(0.25, 0.5, 0.75, 1.0); }\n"
+"kernel void sv_stencil(texture2d<uint, access::read> s [[texture(0)]], device uint *out [[buffer(0)]],\n"
+"    uint2 g [[thread_position_in_grid]]) {\n"
+"    out[g.y * 16u + g.x] = s.read(g).r;\n"
+"}\n"
+"kernel void sv_depth(depth2d<float, access::read> d [[texture(0)]], device float *out [[buffer(0)]],\n"
+"    uint2 g [[thread_position_in_grid]]) {\n"
+"    out[g.y * 16u + g.x] = d.read(g);\n"
+"}\n";
+
+/* the stencil and the depth the three draws leave at (x, y) of the 16x16 */
+static unsigned
+sv_stencil_want(unsigned x, unsigned y)
+{
+	unsigned v = 0x11;
+
+	if (x < 8) {
+		v = 0x5a;
+	}
+	if (y < 8) {
+		v = v < 255 ? v + 1 : 255;
+	}
+	if (x >= 12 && y >= 12) {
+		v = ~v & 0xff;
+	}
+	return v;
+}
+
+static float
+sv_depth_want(unsigned x, unsigned y)
+{
+	float z = 1;
+
+	if (x < 8) {
+		z = 0.25f;
+	}
+	if (y < 8) {
+		z = 0.5f;
+	}
+	if (x >= 12 && y >= 12) {
+		z = 0.75f;
+	}
+	return z;
+}
+
+static id<MTLDepthStencilState>
+sv_state(BOOL depth, MTLStencilOperation op)
+{
+	MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+
+	d.depthCompareFunction = MTLCompareFunctionAlways;
+	d.depthWriteEnabled = depth;
+	d.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+	d.frontFaceStencil.depthStencilPassOperation = op;
+	d.backFaceStencil = d.frontFaceStencil;
+	return [g_device newDepthStencilStateWithDescriptor:d];
+}
+
+/* kernel k over a 16x16 texture into a 256-word buffer (prefilled with 0xFF bytes), in buffer b */
+static void
+sv_read(id<MTLCommandBuffer> b, id<MTLComputePipelineState> k, id<MTLTexture> tex, id<MTLBuffer> out)
+{
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	memset(out.contents, 0xff, out.length);
+	[c setComputePipelineState:k];
+	[c setTexture:tex atIndex:0];
+	[c setBuffer:out offset:0 atIndex:0];
+	[c dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+}
+
+static void
+test_metal_stencil_view(MetalTest *t)
+{
+	static const struct {
+		MTLPixelFormat format, view;    /* the texture's; the view's (Invalid: the texture itself) */
+		const char *name;
+	} rounds[] = {
+		{ MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatX32_Stencil8,
+		    "Depth32Float_Stencil8 through an X32_Stencil8 view" },
+		{ MTLPixelFormatStencil8, MTLPixelFormatInvalid, "Stencil8 itself" },
+		{ MTLPixelFormatStencil8, MTLPixelFormatStencil8, "Stencil8 through a Stencil8 view" },
+	};
+	static const struct {
+		MTLScissorRect at;
+		MTLStencilOperation op;
+		uint32_t reference;
+		float z;
+	} draws[3] = {
+		{ { 0, 0, 8, 16 }, MTLStencilOperationReplace, 0x5a, 0.25f },
+		{ { 0, 0, 16, 8 }, MTLStencilOperationIncrementClamp, 0, 0.5f },
+		{ { 12, 12, 4, 4 }, MTLStencilOperationInvert, 0, 0.75f },
+	};
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	NSError *error = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kStencilViewSource options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	id<MTLComputePipelineState> ks = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:
+	    @"sv_stencil"] error:&error];
+	id<MTLComputePipelineState> kz = ks != nil ? [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:
+	    @"sv_depth"] error:&error] : nil;
+	if (kz == nil) {
+		[t fail:@"a kernel was refused: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+
+	for (unsigned r = 0; r < sizeof(rounds) / sizeof(rounds[0]); r++) {
+		BOOL depth = rounds[r].format == MTLPixelFormatDepth32Float_Stencil8;
+		MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rounds[r].format width:16
+		    height:16 mipmapped:NO];
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+		id<MTLTexture> zs, colour = driver_target(MTLPixelFormatBGRA8Unorm, 16, 16), view;
+		id<MTLRenderPipelineState> pipe;
+		NSString *problem = nil;
+
+		zd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+		zd.storageMode = MTLStorageModePrivate;
+		if ((zs = [g_device newTextureWithDescriptor:zd]) == nil || colour == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: no 16x16 textures", rounds[r].name]];
+			continue;
+		}
+		p.vertexFunction = [lib newFunctionWithName:@"sv_v"];
+		p.fragmentFunction = [lib newFunctionWithName:@"sv_f"];
+		p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		p.depthAttachmentPixelFormat = depth ? rounds[r].format : MTLPixelFormatInvalid;
+		p.stencilAttachmentPixelFormat = rounds[r].format;
+		if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: the pipeline was refused: %@", rounds[r].name,
+			    error.localizedDescription ?: @"nil, no error"]];
+			continue;
+		}
+		pass.colorAttachments[0].texture = colour;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		if (depth) {
+			pass.depthAttachment.texture = zs;
+			pass.depthAttachment.loadAction = MTLLoadActionClear;
+			pass.depthAttachment.clearDepth = 1.0;
+			pass.depthAttachment.storeAction = MTLStoreActionStore;
+		}
+		pass.stencilAttachment.texture = zs;
+		pass.stencilAttachment.loadAction = MTLLoadActionClear;
+		pass.stencilAttachment.clearStencil = 0x11;
+		pass.stencilAttachment.storeAction = MTLStoreActionStore;
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+
+		[e setRenderPipelineState:pipe];
+		for (unsigned k = 0; k < 3; k++) {
+			[e setDepthStencilState:sv_state(depth, draws[k].op)];
+			[e setStencilReferenceValue:draws[k].reference];
+			[e setScissorRect:draws[k].at];
+			[e setVertexBytes:&draws[k].z length:sizeof(float) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		view = rounds[r].view == MTLPixelFormatInvalid ? zs : [zs newTextureViewWithPixelFormat:rounds[r].view];
+		if (view == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: the view came back nil (before 12-18 the port's driver "
+			    "said \"a view as MTLPixelFormat 261, which has no translation here\")", rounds[r].name]];
+			continue;
+		}
+		id<MTLBuffer> so = [g_device newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> zo = [g_device newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+
+		sv_read(b, ks, view, so);
+		if (depth) {
+			sv_read(b, kz, zs, zo);
+		}
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", rounds[r].name, problem]];
+			continue;
+		}
+		const uint32_t *sv = so.contents;
+		const float *zv = zo.contents;
+		unsigned wrong = 0, wrong_z = 0;
+		NSString *first = nil, *first_z = nil;
+
+		for (unsigned i = 0; i < 256; i++) {
+			unsigned x = i % 16, y = i / 16;
+
+			if (sv[i] != sv_stencil_want(x, y) && wrong++ == 0) {
+				first = [NSString stringWithFormat:@"(%u,%u) %#x, not %#x", x, y, sv[i], sv_stencil_want(x, y)];
+			}
+			if (depth && zv[i] != sv_depth_want(x, y) && wrong_z++ == 0) {
+				first_z = [NSString stringWithFormat:@"(%u,%u) %.4g, not %.4g", x, y, zv[i], sv_depth_want(x, y)];
+			}
+		}
+		if (wrong != 0 || wrong_z != 0) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %u of 256 stencil values wrong%@%@", rounds[r].name, wrong,
+			    first != nil ? [@", the first " stringByAppendingString:first] : @"", wrong_z != 0 ? [NSString
+			    stringWithFormat:@"; %u depth values wrong, the first %@", wrong_z, first_z] : @""]];
+		} else {
+			[good addObject:@(rounds[r].name)];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@", "]] : @""];
+		return;
+	}
+	[t pass:@"a stencil written by three draws (0x11 cleared, 0x5a, 0x5b, 0x12, 0xee) read back exactly through %@, "
+	    "and the Depth32Float_Stencil8's depth (0.25 0.5 0.75 1) beside its view", [good componentsJoinedByString:@", "]];
+}
+
+/*
+ * metal.vertex.widen (the port's fix of 12-19): 8- and 16-bit integer vertex formats read into float members --
+ * UChar2, Char2, UShort2, Short2 into a float2, their 4-wide forms into a float4 -- come in as the integers themselves
+ * (0..255, -128..127, ...), not normalised, as Apple's GPUs read them (the port refused the pipelines: Apple Maps'
+ * transit pipelines). Four vertices each, drawn as points into a 4x1 RGBA32Float target with the attribute as a flat
+ * output; UChar4Normalized beside them, still k / 255.
+ */
+static NSString *const kVertexWidenSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct VwIn2 { float2 v [[attribute(0)]]; };\n"
+"struct VwIn4 { float4 v [[attribute(0)]]; };\n"
+"struct VwOut { float4 pos [[position]]; float4 v [[flat]]; float size [[point_size]]; };\n"
+"vertex VwOut vw_v2(VwIn2 in [[stage_in]], uint vid [[vertex_id]]) {\n"
+"    VwOut o;\n"
+"    o.pos = float4((float(vid) + 0.5) * 0.5 - 1.0, 0.0, 0.0, 1.0);\n"
+"    o.v = float4(in.v, 0.0, 1.0);\n"
+"    o.size = 1.0;\n"
+"    return o;\n"
+"}\n"
+"vertex VwOut vw_v4(VwIn4 in [[stage_in]], uint vid [[vertex_id]]) {\n"
+"    VwOut o;\n"
+"    o.pos = float4((float(vid) + 0.5) * 0.5 - 1.0, 0.0, 0.0, 1.0);\n"
+"    o.v = in.v;\n"
+"    o.size = 1.0;\n"
+"    return o;\n"
+"}\n"
+"fragment float4 vw_f(VwOut in [[stage_in]]) { return in.v; }\n";
+
+static void
+test_metal_vertex_widen(MetalTest *t)
+{
+	static const struct {
+		MTLVertexFormat format;
+		const char *name;
+		unsigned width, bytes;
+		BOOL is_signed, normalised;
+	} formats[] = {
+		{ MTLVertexFormatUChar2, "UChar2", 2, 1, NO, NO }, { MTLVertexFormatChar2, "Char2", 2, 1, YES, NO },
+		{ MTLVertexFormatUShort2, "UShort2", 2, 2, NO, NO }, { MTLVertexFormatShort2, "Short2", 2, 2, YES, NO },
+		{ MTLVertexFormatUChar4, "UChar4", 4, 1, NO, NO }, { MTLVertexFormatChar4, "Char4", 4, 1, YES, NO },
+		{ MTLVertexFormatUShort4, "UShort4", 4, 2, NO, NO }, { MTLVertexFormatShort4, "Short4", 4, 2, YES, NO },
+		{ MTLVertexFormatUChar4Normalized, "UChar4Normalized", 4, 1, NO, YES },
+	};
+	/* vertex v's component c: [v * 4 + c] -- the ends of each range among them */
+	static const int u8[16] = { 255, 7, 0, 128, 1, 254, 77, 200, 16, 99, 3, 250, 128, 64, 32, 5 };
+	static const int s8[16] = { -128, 127, -1, 0, 5, -6, 100, -100, 64, -64, 1, -2, 33, -77, 120, -120 };
+	static const int u16[16] = { 65535, 300, 0, 32768, 1, 65534, 4660, 43981, 256, 255, 1000, 60000, 7, 32767, 12345,
+	    54321 };
+	static const int s16[16] = { -32768, 32767, -300, 1, 0, -1, 12345, -12345, 256, -256, 30000, -30000, 7, -7, 1000,
+	    -1000 };
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	NSError *error = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kVertexWidenSource options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:4
+	    height:1 mipmapped:NO];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLTexture> target;
+
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	if ((target = [g_device newTextureWithDescriptor:td]) == nil) {
+		[t fail:@"no 4x1 RGBA32Float target"];
+		return;
+	}
+	for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		const int *values = formats[f].bytes == 1 ? (formats[f].is_signed ? s8 : u8) : (formats[f].is_signed ? s16 :
+		    u16);
+		MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+		id<MTLRenderPipelineState> pipe;
+		unsigned char bytes[4 * 16];
+		float got[4][4];
+		NSString *problem = nil, *wrong = nil;
+
+		vd.attributes[0].format = formats[f].format;
+		vd.attributes[0].offset = 0;
+		vd.attributes[0].bufferIndex = 0;
+		vd.layouts[0].stride = 16;
+		p.vertexFunction = [lib newFunctionWithName:formats[f].width == 2 ? @"vw_v2" : @"vw_v4"];
+		p.fragmentFunction = [lib newFunctionWithName:@"vw_f"];
+		p.vertexDescriptor = vd;
+		p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+		if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: the pipeline was refused: %@", formats[f].name,
+			    error.localizedDescription ?: @"nil, no error"]];
+			continue;
+		}
+		memset(bytes, 0, sizeof(bytes));
+		for (unsigned v = 0; v < 4; v++) {
+			for (unsigned c = 0; c < formats[f].width; c++) {
+				int x = values[v * 4 + c];
+
+				if (formats[f].bytes == 1) {
+					bytes[v * 16 + c] = (unsigned char)(x & 0xff);
+				} else {
+					uint16_t h = (uint16_t)(x & 0xffff);
+
+					memcpy(bytes + v * 16 + c * 2, &h, 2);
+				}
+			}
+		}
+		pass.colorAttachments[0].texture = target;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(-999, -999, -999, -999);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+
+		[e setRenderPipelineState:pipe];
+		[e setVertexBytes:bytes length:sizeof(bytes) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:4];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", formats[f].name, problem]];
+			continue;
+		}
+		[target getBytes:got bytesPerRow:sizeof(got) fromRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0];
+		for (unsigned v = 0; v < 4 && wrong == nil; v++) {
+			for (unsigned c = 0; c < formats[f].width; c++) {
+				double want = formats[f].normalised ? values[v * 4 + c] / 255.0 : values[v * 4 + c];
+
+				if (fabs(got[v][c] - want) > (formats[f].normalised ? 1e-5 : 0)) {
+					wrong = [NSString stringWithFormat:@"vertex %u read (%g, %g%@), not (%d, %d%@)%@", v, got[v][0],
+					    got[v][1], formats[f].width == 4 ? [NSString stringWithFormat:@", %g, %g", got[v][2],
+					    got[v][3]] : @"", values[v * 4], values[v * 4 + 1], formats[f].width == 4 ? [NSString
+					    stringWithFormat:@", %d, %d", values[v * 4 + 2], values[v * 4 + 3]] : @"",
+					    formats[f].normalised ? @" / 255" : @""];
+					break;
+				}
+			}
+		}
+		if (wrong != nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", formats[f].name, wrong]];
+		} else {
+			[good addObject:@(formats[f].name)];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@" "]] : @""];
+		return;
+	}
+	[t pass:@"%@ into float2 / float4: the integers themselves, not normalised (UChar2 (255, 7), Char2 (-128, 127), "
+	    "UShort2 (65535, 300), Short2 (-32768, 32767), ...); UChar4Normalized still k / 255",
+	    [[good subarrayWithRange:NSMakeRange(0, good.count - 1)] componentsJoinedByString:@" "]];
+}
+
+/*
+ * metal.local.arrays (the port's fix of 12-21, in compute): every thread fills seven local arrays at run-time
+ * indices and reads them back at others, one digest each, against the same arithmetic done here. The port's
+ * translator gives an array whose every access is a 32-bit word an array of its own -- float4[12] and uint[16], which ir3
+ * keeps in registers, and float[80], over ir3's 256 bytes and so in its private memory after all -- and keeps the rest
+ * in its scratch block: ushort[24] (16-bit accesses), ulong[8] (64-bit) and two uint[10] read through a pointer chosen
+ * between them. Both roads in one kernel, with metal_split_locals on or off.
+ */
+static NSString *const kLocalArraysSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"kernel void local_arrays(device const uint *seeds [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+"    uint t [[thread_position_in_grid]]) {\n"
+"    uint s = seeds[t];\n"
+"    float4 a[12];\n"
+"    uint b[16];\n"
+"    float c[80];\n"
+"    ushort h[24];\n"
+"    ulong q[8];\n"
+"    uint x[10], y[10];\n"
+"    for (uint i = 0; i < 12u; i++) {\n"
+"        uint k = (s + i * 5u) % 12u;\n"
+"        a[k].x = float(s + i);\n"
+"        a[k].y = float(i * 3u);\n"
+"        a[k].z = float((s >> 3) + i);\n"
+"        a[k].w = float((i ^ s) & 255u);\n"
+"    }\n"
+"    for (uint i = 0; i < 16u; i++) b[(s + i * 7u) & 15u] = s * 2654435761u + i;\n"
+"    for (uint i = 0; i < 80u; i++) c[(s + i * 3u) % 80u] = float((s + i * 11u) & 0xffffu);\n"
+"    for (uint i = 0; i < 24u; i++) h[(s + i * 5u) % 24u] = ushort(s * 31u + i * 977u);\n"
+"    for (uint i = 0; i < 8u; i++) q[(s + i * 3u) & 7u] = ((ulong(s) << 32) | ulong(i)) * 0x9E3779B97F4A7C15ul;\n"
+"    for (uint i = 0; i < 10u; i++) { x[i] = s + i; y[i] = s * 3u + i * 7u; }\n"
+"    uint da = 0, db = 0, dc = 0, dh = 0, dp = 0;\n"
+"    ulong dq = 0;\n"
+"    for (uint j = 0; j < 12u; j++) {\n"
+"        float4 v = a[(s + j * 7u) % 12u];\n"
+"        da = da * 31u + uint(v.x) + uint(v.y) * 3u + uint(v.z) * 5u + uint(v.w) * 7u;\n"
+"    }\n"
+"    for (uint j = 0; j < 16u; j++) db = (db * 33u) ^ b[(s * 3u + j * 5u) & 15u];\n"
+"    for (uint j = 0; j < 80u; j++) dc = dc * 7u + uint(c[(s + j * 13u) % 80u]);\n"
+"    for (uint j = 0; j < 24u; j++) dh = dh * 131u + uint(h[(s + j * 7u) % 24u]);\n"
+"    for (uint j = 0; j < 8u; j++) dq = (dq * 1099511628211ul) ^ q[(s + j * 5u) & 7u];\n"
+"    thread uint *p = (s & 1u) != 0u ? x : y;\n"
+"    for (uint j = 0; j < 10u; j++) dp = dp * 17u + p[(s + j * 3u) % 10u];\n"
+"    device uint *o = out + t * 8u;\n"
+"    o[0] = da; o[1] = db; o[2] = dc; o[3] = dh; o[4] = uint(dq); o[5] = uint(dq >> 32); o[6] = dp;\n"
+"    o[7] = 0x600dc0deu;\n"
+"}\n";
+
+/* local_arrays' eight words for seed s (s < 2^20: every number it makes a float of is exact) */
+static void
+la_reference(uint32_t s, uint32_t o[8])
+{
+	float a[12][4], c[80];
+	uint32_t b[16], x[10], y[10], da = 0, db = 0, dc = 0, dh = 0, dp = 0;
+	uint16_t h[24];
+	uint64_t q[8], dq = 0;
+	const uint32_t *p;
+
+	for (uint32_t i = 0; i < 12; i++) {
+		uint32_t k = (s + i * 5) % 12;
+
+		a[k][0] = (float)(s + i);
+		a[k][1] = (float)(i * 3);
+		a[k][2] = (float)((s >> 3) + i);
+		a[k][3] = (float)((i ^ s) & 255);
+	}
+	for (uint32_t i = 0; i < 16; i++) {
+		b[(s + i * 7) & 15] = s * 2654435761u + i;
+	}
+	for (uint32_t i = 0; i < 80; i++) {
+		c[(s + i * 3) % 80] = (float)((s + i * 11) & 0xffff);
+	}
+	for (uint32_t i = 0; i < 24; i++) {
+		h[(s + i * 5) % 24] = (uint16_t)(s * 31 + i * 977);
+	}
+	for (uint32_t i = 0; i < 8; i++) {
+		q[(s + i * 3) & 7] = (((uint64_t)s << 32) | i) * 0x9E3779B97F4A7C15ull;
+	}
+	for (uint32_t i = 0; i < 10; i++) {
+		x[i] = s + i;
+		y[i] = s * 3 + i * 7;
+	}
+	for (uint32_t j = 0; j < 12; j++) {
+		const float *v = a[(s + j * 7) % 12];
+
+		da = da * 31 + (uint32_t)v[0] + (uint32_t)v[1] * 3 + (uint32_t)v[2] * 5 + (uint32_t)v[3] * 7;
+	}
+	for (uint32_t j = 0; j < 16; j++) {
+		db = (db * 33) ^ b[(s * 3 + j * 5) & 15];
+	}
+	for (uint32_t j = 0; j < 80; j++) {
+		dc = dc * 7 + (uint32_t)c[(s + j * 13) % 80];
+	}
+	for (uint32_t j = 0; j < 24; j++) {
+		dh = dh * 131 + h[(s + j * 7) % 24];
+	}
+	for (uint32_t j = 0; j < 8; j++) {
+		dq = (dq * 1099511628211ull) ^ q[(s + j * 5) & 7];
+	}
+	p = (s & 1) != 0 ? x : y;
+	for (uint32_t j = 0; j < 10; j++) {
+		dp = dp * 17 + p[(s + j * 3) % 10];
+	}
+	o[0] = da, o[1] = db, o[2] = dc, o[3] = dh, o[4] = (uint32_t)dq, o[5] = (uint32_t)(dq >> 32), o[6] = dp;
+	o[7] = 0x600dc0deu;
+}
+
+/* n seeds below 2^20 (xorshift32), and local_arrays' answers for them: a buffer of the seeds, the answers' bytes */
+static id<MTLBuffer>
+la_seeds(unsigned n, NSData **answers)
+{
+	NSMutableData *seeds = [NSMutableData dataWithLength:n * 4], *want = [NSMutableData dataWithLength:n * 32];
+	uint32_t x = 0x9e3779b9u, *s = seeds.mutableBytes, *w = want.mutableBytes;
+
+	for (unsigned i = 0; i < n; i++) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		s[i] = x & 0xfffff;
+		la_reference(s[i], w + i * 8);
+	}
+	*answers = want;
+	return [g_device newBufferWithBytes:seeds.bytes length:seeds.length options:MTLResourceStorageModeShared];
+}
+
+/* local_arrays' pipeline -- or nil, and why */
+static id<MTLComputePipelineState>
+la_pipeline(NSString **problem)
+{
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kLocalArraysSource options:nil error:&error];
+	id<MTLComputePipelineState> k;
+
+	if (lib == nil) {
+		*problem = [NSString stringWithFormat:@"the kernel did not compile: %@", error.localizedDescription ?:
+		    @"nil, no error"];
+		return nil;
+	}
+	if ((k = [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"local_arrays"] error:&error]) ==
+	    nil) {
+		*problem = [NSString stringWithFormat:@"the kernel was refused: %@", error.localizedDescription ?:
+		    @"nil, no error"];
+	}
+	return k;
+}
+
+/* local_arrays over n threads into out, in buffer b */
+static void
+la_encode(id<MTLCommandBuffer> b, id<MTLComputePipelineState> k, id<MTLBuffer> seeds, id<MTLBuffer> out, unsigned n)
+{
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+	NSUInteger g = group_of(k);
+
+	[c setComputePipelineState:k];
+	[c setBuffer:seeds offset:0 atIndex:0];
+	[c setBuffer:out offset:0 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(n / g, 1, 1) threadsPerThreadgroup:MTLSizeMake(g, 1, 1)];
+	[c endEncoding];
+}
+
+static void
+test_metal_local_arrays(MetalTest *t)
+{
+	enum { N = 1024 };
+	static const char *const names[8] = {
+		"float4[12] (its own array, registers)", "uint[16] (its own, registers)",
+		"float[80] (its own, 320 bytes: ir3's private memory)", "ushort[24] (16-bit: the translator's scratch)",
+		"ulong[8]'s low word (64-bit: scratch)", "ulong[8]'s high word", "uint[10] through a chosen pointer (scratch)",
+		"the end marker",
+	};
+	NSString *problem = nil;
+	NSData *answers = nil;
+	unsigned wrong[8] = { 0 }, bad = 0;
+	NSMutableString *first = [NSMutableString string];
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLComputePipelineState> k = la_pipeline(&problem);
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLBuffer> seeds = la_seeds(N, &answers);
+	id<MTLBuffer> out = [g_device newBufferWithLength:N * 32 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+
+	memset(out.contents, 0xff, out.length);
+	la_encode(b, k, seeds, out, N);
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const uint32_t *got = out.contents, *want = answers.bytes, *seed = seeds.contents;
+
+	for (unsigned i = 0; i < N * 8; i++) {
+		if (got[i] == want[i]) {
+			continue;
+		}
+		bad++;
+		if (wrong[i % 8]++ == 0 && first.length < 400) {
+			[first appendFormat:@"%s: thread %u (seed %#x) %#x, not %#x; ", names[i % 8], i / 8, seed[i / 8], got[i],
+			    want[i]];
+		}
+	}
+	[t note:@"local_arrays: %lu threads a group, threadExecutionWidth %lu", (unsigned long)group_of(k),
+	    (unsigned long)k.threadExecutionWidth];
+	if (bad != 0) {
+		[t fail:@"%u of %u words wrong (%u %u %u %u %u %u %u %u by array), the first of each: %@", bad,
+		    (unsigned)N * 8, wrong[0], wrong[1], wrong[2], wrong[3], wrong[4], wrong[5], wrong[6], wrong[7], first];
+		return;
+	}
+	[t pass:@"%u threads, seven local arrays each written and read at run-time indices -- float4[12], uint[16], "
+	    "float[80] (arrays of their own), ushort[24], ulong[8], uint[10] x 2 through a chosen pointer (scratch): every "
+	    "digest right", (unsigned)N];
+}
+
+/*
+ * metal.stress (opt-in: the Stress button, systemcheck://metal/stress): STRESS_SECONDS of a game's frames -- each a
+ * command buffer with the 100 draws at 4x, perf_toon and perf_arrays in turn, and a local_arrays dispatch -- at most
+ * STRESS_IN_FLIGHT committed and not completed. FAIL if any ends with an error (the port's driver says "THE GPU DID NOT
+ * FINISH" and fails the buffer), takes over STRESS_SLOW_S from its commit to its completion, or computes a wrong word;
+ * or if one never comes back.
+ */
+@interface MetalStressTally : NSObject
+@property (nonatomic) unsigned completed, failed, slow, wrong;
+@property (nonatomic) double worst, worstGPU;   /* s: the longest from commit to completion; the longest GPU time */
+@property (nonatomic, copy) NSString *firstFailure;
+@property (nonatomic, strong) NSMutableData *gpu;  /* each completed buffer's GPU time, s (doubles) */
+@end
+
+@implementation MetalStressTally
+@end
+
+static void
+test_metal_stress(MetalTest *t)
+{
+	enum { N = 1024 };
+	NSString *problem = nil;
+	NSData *answers = nil;
+	id<MTLTexture> readable = nil;
+
+	if (!g_stress) {
+		[t skip:@"opt-in, about %.0f s: the Stress button (top left), or systemcheck://metal/stress", STRESS_SECONDS];
+		return;
+	}
+	id<MTLLibrary> lib = perf_library(t);
+	if (lib == nil) {
+		return;
+	}
+	id<MTLRenderPipelineState> arrays = perf_pipeline(lib, @"perf_arrays", YES, &problem);
+	id<MTLRenderPipelineState> toon = arrays != nil ? perf_pipeline(lib, @"perf_toon", YES, &problem) : nil;
+	id<MTLComputePipelineState> kernel = toon != nil ? la_pipeline(&problem) : nil;
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	NSArray<id<MTLTexture>> *inputs = kernel != nil ? toon_inputs(queue, &problem) : nil;
+	MTLRenderPassDescriptor *pass = perf_pass(YES, &readable);
+
+	if (inputs == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	if (pass == nil) {
+		[t fail:@"no %ux%u 4x RG11B10Float and Depth32Float_Stencil8 targets", PERF_W, PERF_H];
+		return;
+	}
+	id<MTLDepthStencilState> ds = perf_depth_state();
+	id<MTLSamplerState> sampler = toon_sampler();
+	id<MTLBuffer> seeds = la_seeds(N, &answers);
+	NSMutableArray<id<MTLBuffer>> *outs = [NSMutableArray array];
+	unsigned n[48];
+	float k[48], tab[144][4];
+
+	perf_runtime(n);
+	for (unsigned i = 0; i < 48; i++) {
+		k[i] = (float)n[i] / 16;
+	}
+	for (unsigned i = 0; i < 144; i++) {
+		for (unsigned c = 0; c < 4; c++) {
+			tab[i][c] = (float)perf_entry(i / 12, i % 12, c) / 16;
+		}
+	}
+	NSData *kd = [NSData dataWithBytes:k length:sizeof(k)];
+	id<MTLBuffer> tb = [g_device newBufferWithBytes:tab length:sizeof(tab) options:MTLResourceStorageModeShared];
+
+	for (unsigned i = 0; i < STRESS_IN_FLIGHT; i++) {
+		[outs addObject:[g_device newBufferWithLength:N * 32 options:MTLResourceStorageModeShared]];
+	}
+	MetalStressTally *tally = [MetalStressTally new];
+	dispatch_semaphore_t slots = dispatch_semaphore_create(STRESS_IN_FLIGHT), over = dispatch_semaphore_create(0);
+	__block unsigned committed = 0;
+	__block NSString *stuck = nil;
+	CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+
+	tally.gpu = [NSMutableData data];
+	/* (the frames from a thread of their own: this one waits for them with a bound, as metal.queue70 does) */
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		while (CFAbsoluteTimeGetCurrent() - began < STRESS_SECONDS) {
+			@autoreleasepool {
+				if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) != 0) {
+					stuck = [NSString stringWithFormat:@"none of the %u command buffers in flight came back in 10 s "
+					    "(%u committed)", STRESS_IN_FLIGHT, committed];
+					break;
+				}
+				id<MTLBuffer> out = outs[committed % STRESS_IN_FLIGHT];
+				id<MTLCommandBuffer> b = [queue commandBuffer];
+				id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+
+				b.label = [NSString stringWithFormat:@"metal.stress %u", committed + 1];
+				for (NSUInteger i = 0; i < inputs.count; i++) {
+					[e setFragmentTexture:inputs[i] atIndex:i];
+				}
+				[e setFragmentSamplerState:sampler atIndex:0];
+				[e setFragmentBytes:kd.bytes length:kd.length atIndex:0];
+				[e setFragmentBuffer:tb offset:0 atIndex:2];
+				perf_draws(e, nil, ds, ^(id<MTLRenderCommandEncoder> e2, unsigned d) {
+					[e2 setRenderPipelineState:d & 1 ? arrays : toon];
+					if (d & 1) {
+						uint32_t index = d;
+
+						[e2 setFragmentBytes:&index length:sizeof(index) atIndex:1];
+					} else {
+						float c[4];
+
+						toon_tint(d, c);
+						[e2 setFragmentBytes:c length:sizeof(c) atIndex:1];
+					}
+				});
+				[e endEncoding];
+				memset(out.contents, 0, out.length);
+				la_encode(b, kernel, seeds, out, N);
+				CFTimeInterval at = CACurrentMediaTime();
+
+				[b addCompletedHandler:^(id<MTLCommandBuffer> done) {
+					double took = CACurrentMediaTime() - at, gpu = done.GPUEndTime - done.GPUStartTime;
+					BOOL ok = done.status == MTLCommandBufferStatusCompleted;
+					BOOL right = ok && memcmp(out.contents, answers.bytes, answers.length) == 0;
+
+					@synchronized (tally) {
+						tally.completed++;
+						tally.worst = fmax(tally.worst, took);
+						if (!ok) {
+							tally.failed++;
+							if (tally.firstFailure == nil) {
+								tally.firstFailure = [NSString stringWithFormat:@"%@: status %ld%@", done.label,
+								    (long)done.status, done.error != nil ? [NSString stringWithFormat:@": %@",
+								    done.error.localizedDescription] : @""];
+							}
+						} else {
+							tally.worstGPU = fmax(tally.worstGPU, gpu);
+							[tally.gpu appendBytes:&gpu length:sizeof(gpu)];
+							tally.wrong += !right;
+						}
+						tally.slow += took > STRESS_SLOW_S;
+					}
+					dispatch_semaphore_signal(slots);
+				}];
+				[b commit];
+				committed++;
+			}
+		}
+		dispatch_semaphore_signal(over);
+	});
+	if (dispatch_semaphore_wait(over, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((STRESS_SECONDS + 30) *
+	    NSEC_PER_SEC))) != 0) {
+		[t fail:@"the frames had not ended %.0f s after they began: %u committed, %u completed (a commit or an encoder "
+		    "that never returns)", STRESS_SECONDS + 30, committed, tally.completed];
+		return;
+	}
+	/* the last ones in flight back */
+	for (unsigned i = 0; i < STRESS_IN_FLIGHT && stuck == nil; i++) {
+		if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) != 0) {
+			stuck = [NSString stringWithFormat:@"the last command buffers did not come back in 10 s (%u committed)",
+			    committed];
+		}
+	}
+	double seconds = CFAbsoluteTimeGetCurrent() - began, median = 0;
+	unsigned completed, failed, slow, wrong;
+	NSString *failure;
+
+	@synchronized (tally) {
+		NSMutableData *g = [tally.gpu mutableCopy];
+
+		completed = tally.completed, failed = tally.failed, slow = tally.slow, wrong = tally.wrong;
+		failure = tally.firstFailure;
+		if (g.length >= sizeof(double)) {
+			median = perf_median(g.mutableBytes, (int)(g.length / sizeof(double)));
+		}
+	}
+	NSString *numbers = [NSString stringWithFormat:@"%u command buffers committed, %u completed in %.1f s (%.1f a "
+	    "second, %u in flight at most), each 100 draws at 4x (perf_toon and perf_arrays in turn) and a %u-thread "
+	    "local_arrays dispatch; the longest %.3f s from commit to completion (gate %.0f s), GPU %.1f ms median, %.1f ms "
+	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, (unsigned)N, tally.worst,
+	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
+
+	if (stuck != nil) {
+		[t fail:@"%@: %@", stuck, numbers];
+	} else if (failed != 0 || slow != 0 || wrong != 0 || completed == 0) {
+		[t fail:@"%u failed%@, %u slower than %.0f s, %u with wrong words: %@", failed, failure != nil ? [NSString
+		    stringWithFormat:@" (the first %@)", failure] : @"", slow, STRESS_SLOW_S, wrong, numbers];
+	} else {
+		[t pass:@"none failed, none slow, every dispatch right: %@", numbers];
+	}
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -10082,6 +11742,15 @@ static const struct {
 	{ "metal.simd2", test_metal_simd2 },
 	{ "metal.simdmatrix", test_metal_simdmatrix },
 	{ "metal.samplepos", test_metal_samplepos },
+	/* (build 34, W12: what a Unity game showed -- three of its fixes, then what a frame costs, control first; the
+	 * stress last and only from the Stress button) */
+	{ "metal.stencil.view", test_metal_stencil_view },
+	{ "metal.vertex.widen", test_metal_vertex_widen },
+	{ "metal.local.arrays", test_metal_local_arrays },
+	{ "metal.perf.control", test_metal_perf_control },
+	{ "metal.perf.arrays", test_metal_perf_arrays },
+	{ "metal.perf.toon", test_metal_perf_toon },
+	{ "metal.stress", test_metal_stress },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
 
@@ -10148,7 +11817,7 @@ uncaught(NSException *exception)
 	NSMutableArray<MetalTest *> *_tests;
 	NSMutableSet<NSString *> *_marked;
 	NSString *_summary;
-	BOOL _ran, _runWhenShown;
+	BOOL _ran, _runWhenShown, _stressWhenShown;
 	CGFloat _laidOut;               /* the width the header was laid out for */
 }
 
@@ -10158,8 +11827,11 @@ uncaught(NSException *exception)
 		self.navigationItem.title = @"Metal Check";
 		self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Run"
 		    style:UIBarButtonItemStylePlain target:self action:@selector(runButton)];
+		self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Stress"
+		    style:UIBarButtonItemStylePlain target:self action:@selector(stressButton)];
 		_marked = [NSMutableSet set];
-		_summary = @"Run: the tests, in order (they take a few seconds)";
+		_summary = [NSString stringWithFormat:@"Run: the tests, in order (they take a few seconds). Stress: "
+		    "metal.stress alone, about %.0f s in which the screen does not change", STRESS_SECONDS];
 	}
 	return self;
 }
@@ -10216,6 +11888,9 @@ uncaught(NSException *exception)
 	if (_runWhenShown) {
 		_runWhenShown = NO;
 		[self runButton];
+	} else if (_stressWhenShown) {
+		_stressWhenShown = NO;
+		[self stressButton];
 	}
 }
 
@@ -10226,6 +11901,27 @@ uncaught(NSException *exception)
 	} else {
 		_runWhenShown = YES;
 	}
+}
+
+/* systemcheck://metal/stress: the Stress button, once the URL has been delivered (not inside its delivery: the run
+   holds this thread for half a minute) */
+- (void)stressWhenShown
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+		if (self.viewIfLoaded.window != nil) {
+			[self stressButton];
+		} else {
+			self->_stressWhenShown = YES;
+		}
+	});
+}
+
+/* Stress: metal.register (for the device), then metal.stress -- whatever the marks of earlier launches say */
+- (void)stressButton
+{
+	g_stress = YES;
+	[self runOnly:@[ @"metal.register", @"metal.stress" ]];
+	g_stress = NO;
 }
 
 /* Run: the first in a launch keeps the marks of earlier launches; Run again forgets them */
@@ -10280,20 +11976,31 @@ uncaught(NSException *exception)
 
 - (void)run
 {
+	[self runOnly:nil];
+}
+
+/* the tests in order; or only those named (the Stress button's), which run whatever the marks say */
+- (void)runOnly:(NSArray<NSString *> *)only
+{
 	NSString *crashedLast = [self readMarks];
 	CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
 	int counts[ST_COUNT] = { 0 };
 
 	_tests = [NSMutableArray array];
-	record("run", "-", [NSString stringWithFormat:@"%@ %@", UIDevice.currentDevice.systemVersion,
-	    sysctl_string("kern.osversion")]);
-	say(@"run: %zu tests%@", TEST_COUNT, crashedLast != nil ? [NSString stringWithFormat:@" (%@ took the last launch "
-	    "down: marked, skipped until Run again)", crashedLast] : @"");
+	g_perf_control = -1;            /* (metal.perf.control's time is this run's or none) */
+	record("run", "-", [NSString stringWithFormat:@"%@ %@%@", UIDevice.currentDevice.systemVersion,
+	    sysctl_string("kern.osversion"), only != nil ? [NSString stringWithFormat:@" (only %@)",
+	    [only componentsJoinedByString:@" "]] : @""]);
+	say(@"run: %zu tests%@", only != nil ? (size_t)only.count : TEST_COUNT, crashedLast != nil ? [NSString
+	    stringWithFormat:@" (%@ took the last launch down: marked, skipped until Run again)", crashedLast] : @"");
 	for (size_t i = 0; i < TEST_COUNT; i++) {
+		if (only != nil && ![only containsObject:@(g_tests[i].ident)]) {
+			continue;
+		}
 		MetalTest *t = [[MetalTest alloc] initWithIdent:g_tests[i].ident];
 
 		[_tests addObject:t];
-		if ([_marked containsObject:@(t.ident)]) {
+		if (only == nil && [_marked containsObject:@(t.ident)]) {
 			[t verdict:ST_CRASHED detail:@"took the application down at an earlier launch (Run again to try it)"];
 		} else {
 			record("running", t.ident, @"");
@@ -10311,8 +12018,8 @@ uncaught(NSException *exception)
 		record("result", t.ident, [NSString stringWithFormat:@"%s\t%@", status_c[t.status], t.detail]);
 		say(@"%s %s %@", t.ident, status_c[t.status], t.detail);
 	}
-	_summary = [NSString stringWithFormat:@"done %d pass, %d fail, %d crashed, %d skipped (%zu tests, %.1f s)",
-	    counts[ST_PASS], counts[ST_FAIL], counts[ST_CRASHED], counts[ST_SKIP], TEST_COUNT,
+	_summary = [NSString stringWithFormat:@"done %d pass, %d fail, %d crashed, %d skipped (%lu tests, %.1f s)",
+	    counts[ST_PASS], counts[ST_FAIL], counts[ST_CRASHED], counts[ST_SKIP], (unsigned long)_tests.count,
 	    CFAbsoluteTimeGetCurrent() - began];
 	record("done", "-", _summary);
 	say(@"%@", _summary);
@@ -10383,4 +12090,10 @@ void
 metal_run(void)
 {
 	[(MetalController *)metal_controller() runWhenShown];
+}
+
+void
+metal_stress(void)
+{
+	[(MetalController *)metal_controller() stressWhenShown];
 }
