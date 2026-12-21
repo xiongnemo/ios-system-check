@@ -8,7 +8,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried o
 | Tab | Was | What it does |
 |---|---|---|
 | GPU | GPU Check | Every graphics capability an iOS game may use, one test at a time: OpenGL ES 1/2/3, texture and compressed formats, extensions, presenting, GLKit, CADisplayLink, Core Image, Metal, SceneKit, SpriteKit. Each is PASS / FAIL / SKIP; one that crashes or hangs the app is marked CRASHED / HUNG and skipped from then on |
-| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone. MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
+| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Since 1.6 also what a frame costs (`metal.perf.*`, below): a game's scene pass at a Unity game's size and formats (673 x 1458, 4x MSAA RG11B10Float + Depth32Float_Stencil8, 100 draws) with 16 local arrays a pixel, written the way Unity's HLSLcc writes D3D's indexable temporaries, and with a heavy toon-like shader (32 texture samples with a 4x4 PCF shadow, 25 dfdx/dfdy pairs), each timed and checked pixel by pixel; stencil-only texture views (X32_Stencil8, Stencil8), 8- and 16-bit integer vertex formats read into floats (not normalised), local arrays on every road of the port's translator; and, only when asked, 30 seconds of such frames (`metal.stress`). Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone (all of 1.6's). MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
 | Video | VideoCheck | A 6-second test video (ffmpeg's testsrc2) looped with AVPlayer and AVPlayerLayer, with the player's state |
 | Sensors | Sensor Check | Every sensor and hardware input, live: light, proximity, accelerometer, gyroscope, magnetometer, barometer, pedometer, compass, location, battery, microphone, cameras, Bluetooth, orientation, volume buttons, the display's frame rate, touch, haptics |
 | Motion | Motion Test | A 3D phone that turns with this one (Core Motion's attitude), with the accelerometer, gyroscope and device-motion values below it |
@@ -19,9 +19,26 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried o
 - Nothing runs on its own: GPU, Metal, Video, Effects and Pixels each have a Run button. If the last launch crashed in
   the middle of a run, the first Run goes on after the test that crashed it; Run again starts over. (A Pixels case
   that runs for 90 seconds ends the app, to be skipped the same way.)
+- The Metal tab's `metal.perf.*` cases are judged on time as well as on pixels. Each pass is 7 frames after one that is
+  not timed, each its own command buffer; the time is the GPU's (`GPUStartTime` to `GPUEndTime`), the median. They
+  fail when:
+  - `metal.perf.control` (100 flat draws, no MSAA) is over 14 ms;
+  - `metal.perf.arrays` (the local arrays at 4x) is over 60 ms, over 40 times the control, or over 4 times
+    `perf_tables`, the same work read from constant buffers instead of local arrays;
+  - `metal.perf.toon` (4x) is over 90 ms or over 70 times the control.
+
+  The ratios keep the GPU's clock out of the verdict. These gates were set from the game's own numbers on the phone
+  (its 4x scene pass took ~43 ms; it took ~108 ms while the port kept its local arrays in scratch memory) before the
+  cases first ran there, so they are generous. They are the `PERF_*` lines in `metal.m`. Each result gives its raw
+  times.
+- `metal.stress` runs only from the **Stress** button (top left) or `systemcheck://metal/stress`: `metal.register`,
+  then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
+  dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
+  error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
 - From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` opens that tab, `/run`
-  starts it. `systemcheck://effects/photos` adds 60 numbered test pictures to Photos.
+  starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://effects/photos` adds 60
+  numbered test pictures to Photos.
   `systemcheck://effects/still?scene=NAME` (without `?scene`: every scenario in turn) shows an Effects scenario frozen
   -- animations held at a fixed point, the Metal shader at a fixed time -- and prints `effectscheck: still NAME ready`
   when it has settled, then holds it 2 seconds (`&hold=SECONDS` for longer). The two camera scenarios have no fixed

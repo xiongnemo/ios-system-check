@@ -8,7 +8,7 @@
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
 | GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
-| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
 | Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
 | Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
@@ -18,9 +18,23 @@
 
 - 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
+- Metal 页的 `metal.perf.*` 既看像素也看时间。每个 pass 先跑一帧不计时，再跑 7 帧，每帧一个命令缓冲区；时间取 GPU
+  的（`GPUStartTime` 到 `GPUEndTime`）中位数。下面几种情况判 FAIL：
+  - `metal.perf.control`（100 次纯色绘制，无 MSAA）超过 14 ms；
+  - `metal.perf.arrays`（4x 下的局部数组）超过 60 ms，或超过对照的 40 倍，或超过 `perf_tables`（同样的计算改从
+    常量缓冲区读，不用局部数组）的 4 倍；
+  - `metal.perf.toon`（4x）超过 90 ms，或超过对照的 70 倍。
+
+  用倍数判，GPU 的频率就左右不了结果。这些门槛是这些用例第一次上手机之前，按那款游戏在手机上的数字定的（它的 4x
+  场景 pass 约 43 ms；移植把局部数组放在 scratch 内存里的时候约 108 ms），所以定得宽。门槛就是 `metal.m` 里那几行
+  `PERF_*`，每项结果里都写着实测的原始时间。
+- `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
+  秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
+  个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` 切到那个标签页，带 `/run`
-  就开始测。`systemcheck://effects/photos` 往相册里加 60 张编号的测试图。
+  就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://effects/photos` 往相册里加
+  60 张编号的测试图。
   `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在
   固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒
   （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
