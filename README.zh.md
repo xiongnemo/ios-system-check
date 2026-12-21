@@ -3,7 +3,7 @@
 # System Check
 
 把给 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth)（Redmi K40 / POCO F3 / 小米 Mi 11X 上的 iOS 16.5）写的
-几个检测应用合成一个：一个 App，八个标签页。目前只在这个移植上试过。
+几个检测应用合成一个：一个 App，九个标签页。目前只在这个移植上试过。
 
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
@@ -15,8 +15,9 @@
 | GPS | （新） | 仿 GPS Status：卫星天空图、每颗卫星的信号柱、定位状态（在视和参与定位的卫星数、精度、坐标、高度、速度、航向）。两路数据并列：iOS 自己的（Core Location），以及移植内核从基带读到的卫星（sysctl `kern.hakios.gnss`；iOS 不给应用卫星列表，所以别的设备上只有前一路） |
 | Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码。这些场景也可以定格显示，每个一张静止画面，供截图（见下面的 URL） |
 | Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器；常量缓冲区绑在不是 64 的倍数的偏移上（两个着色阶段、常量下标和每个像素自己选的下标、两个命令缓冲区之间改写字节），精确比较；建在应用自己内存上的缓冲区（`newBufferWithBytesNoCopy`：GPU 读和写、建在这种缓冲区上的纹理、`didModifyRange`、只经参数缓冲区访问的缓冲区、释放回调何时调用、不对齐的内存被拒绝），精确比较，设备不给这种缓冲区时为 SKIP。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
+| Scene | （1.7 新增） | 一个像游戏的 Metal 画面，全屏跑 30 秒：一列六节车厢的电车沿环线穿过城市（噪声生成的地形、320 栋实例化的楼房和程序生成的窗户、铁轨和枕木、电线杆和路灯、alpha 测试的树、天空、尘土和火花），全部由应用自己生成，不用任何游戏或商店的素材。一帧的结构照手机上 Unity URP 的一帧：compute 内核摆放粒子；4096 x 2048 的阴影图集（两级级联，Depth32Float，反向 Z）；屏幕 0.6 倍大小、4x MSAA 的不透明 pass（RG11B10Float + Depth32Float_Stencil8），着色器照 Unity 的 HLSLcc 的写法写（按运行时下标读局部数组、大量常量缓冲区读取、9 到 25 次纹理采样含 PCF 阴影比较、导数）；透明 pass（玻璃、模板测试的光晕、混合的粒子）和 MSAA resolve；bloom 链（向下 6 级再向上）；色调映射加 32^3 的 3D 纹理 LUT；FXAA 和放大；alpha 混合的四边形拼成的 UI；呈现到全屏的 CAMetalLayer。每部分都计时，第 120、600、1200 帧回读并算哈希（见下） |
 
-- 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
+- 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels、Scene 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
 - Metal 页的 `metal.perf.*` 既看像素也看时间。每个 pass 先跑一帧不计时，再跑 7 帧，每帧一个命令缓冲区；时间取 GPU
   的（`GPUStartTime` 到 `GPUEndTime`）中位数。下面几种情况判 FAIL：
@@ -34,16 +35,31 @@
 - `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
   秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
   个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
+- **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=2`）先预热 1 秒，再计时 N 秒（默认
+  30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
+  帧时间（p50、p95、p99、最大值）；等 drawable 的时间；CPU 编码的时间；一帧每部分的 GPU 时间——shadow（含 compute
+  内核）、opaque、transparent（含 resolve）、bloom、post、final（含 UI）——每部分一个命令缓冲区，用 `GPUStartTime` 到
+  `GPUEndTime` 计时（`cbs=2`：改成一帧两个命令缓冲区，前五部分一个、final 一个，跟那款游戏提交的方式一样，只计这两个的
+  时间）。有命令缓冲区以错误结束、或从提交到完成超过 2 秒（同 `metal.stress`），或一帧 10 秒还没回来，判 FAIL。
+  - 然后把第 120、600、1200 帧再画一遍并回读：带 UI 的屏幕画面（final pass 另画一遍到一张纹理里）和后处理之前 resolve
+    出来的场景，各算一个哈希（FNV-1a，64 位），并存一张 64 像素宽的画面 PNG。计时那一段里已经画到过的帧画了两遍，两遍必须
+    逐字节相同。哈希用来比较同一个版本在同一台手机上的多次运行：驱动的着色器编译器有改动时，字节可能变了而肉眼看不出差别
+    （那时就比 PNG）。
+  - `scale` 是 3D pass 占屏幕的比例（0.25 到 1；默认 0.6，K40 移植上是 675 x 1462；`0.5985` 就是那款游戏的
+    673 x 1458）。`seconds=0` 只画那三帧。
+  - 写入：`Documents/scene.log`（追加）、`scene.csv`（每帧一行：上面那些时间、每个命令缓冲区的 GPU 时间、错误）、
+    `scene-0120.png`、`scene-0600.png`、`scene-1200.png`。总结是控制台上的一行 `scene: PASS ...` 或
+    `scene: FAIL ...`，前面每个回读的帧各一行（它的哈希）。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
-- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` 切到那个标签页，带 `/run`
-  就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://effects/photos` 往相册里加
+- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` 切到那个标签页，带
+  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://effects/photos` 往相册里加
   60 张编号的测试图。
   `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在
   固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒
   （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
-- 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`（开了文件
-  共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:`、
-  `pixelcheck:` 开头的行。GPS 的记录只有卫星数和精度，不写坐标。
+- 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`、
+  `scene.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、
+  `gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:` 开头的行。GPS 的记录只有卫星数和精度，不写坐标。
 - Metal 页或 Pixels 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
   反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
   要看普通应用拿到的结果，就重开 App、先跑 GPU 页。

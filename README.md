@@ -3,7 +3,7 @@ English | [中文](README.zh.md)
 # System Check
 
 The checking apps written for [hakios-alioth](https://github.com/xiongnemo/hakios-alioth) -- iOS 16.5 on the Redmi
-K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried on that port only.
+K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on that port only.
 
 | Tab | Was | What it does |
 |---|---|---|
@@ -15,8 +15,9 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried o
 | GPS | (new) | In the manner of GPS Status: a sky plot of the satellites, a signal bar for each, and the fix (satellites in view and used, accuracy, position, altitude, speed, course). Two sources side by side: iOS's own (Core Location), and the satellites the port's kernel reads from the modem (sysctl `kern.hakios.gnss`; iOS gives apps no satellite list, so other devices have only the first) |
 | Effects | (new) | The "frosted glass" of apps such as Telegram on iOS 16, one piece at a time, each run for 10 seconds over moving content: frame rate, late frames, the slowest frame. UIVisualEffectView, CABackdropLayer blurs, colour matrix and variable blur, glass capsules, a spring panel, scrolling thumbnails, the camera's live picture, and the app's own Metal glass shader to compare. Written from public facts, with no Telegram code. The same scenarios can also be shown frozen, one still picture each, for screenshots (see the URLs below) |
 | Pixels | (new) | Pixel-by-pixel checks of what Metal draws, and of what Core Image draws through Metal, against references the app computes: about 60 Core Image filters and 3 CIKL kernels against Core Image's software renderer, or where that draws nothing against the filter's arithmetic done in the app (the filters whose formula is documented) or against Core Image on OpenGL ES (`vs GL`) (PSNR, or the largest error for blurs and resampling); every pixel format the device offers (upload, clear, draw, blend, nearest and linear sampling, generated mipmaps, blits, two compressed formats) against per-format arithmetic; the MetalPerformanceShaders image kernels against vImage; triangles, 4x MSAA, depth, stencil and 13 blend modes against a small rasteriser; constant buffers bound at offsets that are not multiples of 64 (both stages, a constant index and one each pixel picks, bytes rewritten between command buffers), exactly; buffers over the app's own memory (`newBufferWithBytesNoCopy`: GPU reads and writes, a texture over such a buffer, `didModifyRange`, a buffer reached only through an argument buffer, when the deallocator runs, misaligned memory refused), exactly, or SKIP where the device makes no such buffer. Each case logs its PSNR, largest error and NaN count; a failure leaves actual, reference and difference PNGs in Documents |
+| Scene | (new in 1.7) | One game-like Metal frame, full screen, for 30 seconds: a train of six cars on a loop line through a city (terrain from noise, 320 instanced buildings with procedural windows, rails and sleepers, poles and lamps, alpha-tested trees, a sky, dust and sparks), all made by the app -- no assets from any game or store. The frame is shaped like a Unity URP frame on a phone: particles placed by a compute kernel; a 4096 x 2048 shadow atlas (two cascades, Depth32Float, reversed Z); an opaque pass at 0.6 of the screen with 4x MSAA (RG11B10Float + Depth32Float_Stencil8), its shaders written the way Unity's HLSLcc writes them (local arrays read at run-time indices, many constant-buffer reads, 9 to 25 texture samples with PCF shadow compares, derivatives); a transparent pass (glass, stencil-tested glows, blended particles) and the MSAA resolve; a bloom chain (6 levels down and back up); tonemap with a 32^3 3D-texture LUT; FXAA with the upscale; a UI of alpha-blended quads; presented into a full-screen CAMetalLayer. Each part is timed, and frames 120, 600 and 1200 are read back and hashed (below) |
 
-- Nothing runs on its own: GPU, Metal, Video, Effects and Pixels each have a Run button. If the last launch crashed in
+- Nothing runs on its own: GPU, Metal, Video, Effects, Pixels and Scene each have a Run button. If the last launch crashed in
   the middle of a run, the first Run goes on after the test that crashed it; Run again starts over. (A Pixels case
   that runs for 90 seconds ends the app, to be skipped the same way.)
 - The Metal tab's `metal.perf.*` cases are judged on time as well as on pixels. Each pass is 7 frames after one that is
@@ -39,17 +40,37 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried o
   then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
   dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
   error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
+- The **Scene** tab's Run (or `systemcheck://scene/run`, optionally `?seconds=N&scale=S&cbs=2`) draws 1 s of warm-up,
+  then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
+  so frame K is the same picture at every run. Measured: fps; the frame time from one present to the next (p50, p95,
+  p99, max); the wait for a drawable; the CPU's encoding time; and the GPU time of each part of the frame -- shadow
+  (with the compute kernel), opaque, transparent (with the resolve), bloom, post, final (with the UI) -- each its own
+  command buffer, timed by `GPUStartTime` to `GPUEndTime` (`cbs=2`: the frame in two command buffers instead, the
+  first five parts and the final, as the game commits it; then only those two are timed). It fails on a command
+  buffer that ends with an error or takes over 2 s from commit to completion (as `metal.stress` does), and when a
+  frame is not back in 10 s.
+  - Then frames 120, 600 and 1200 are drawn again and read back: the screen's picture with its UI (the final pass drawn
+    a second time, into a texture) and the resolved scene before post-processing, each hashed (FNV-1a, 64 bits), with
+    a 64-pixel-wide PNG of the picture. A frame the measured run reached was drawn twice, and both must be the same
+    bytes. The hashes are for comparing runs of the same build on the same phone: a change in the driver's shader
+    compiler can change the bytes with no visible difference (then compare the PNGs).
+  - `scale` is the 3D passes' share of the screen (0.25 to 1; default 0.6: 675 x 1462 on the K40 port, where `0.5985`
+    gives the game's 673 x 1458). `seconds=0` draws only the three checked frames.
+  - Written: `Documents/scene.log` (appended), `scene.csv` (one line per frame: the times above, each command buffer's
+    GPU time, errors), `scene-0120.png`, `scene-0600.png`, `scene-1200.png`. The summary is one line on the console,
+    `scene: PASS ...` or `scene: FAIL ...`, with a line per checked frame (its hashes) before it.
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
-- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]` opens that tab, `/run`
-  starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://effects/photos` adds 60
-  numbered test pictures to Photos.
+- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` opens that tab,
+  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://effects/photos` adds
+  60 numbered test pictures to Photos.
   `systemcheck://effects/still?scene=NAME` (without `?scene`: every scenario in turn) shows an Effects scenario frozen
   -- animations held at a fixed point, the Metal shader at a fixed time -- and prints `effectscheck: still NAME ready`
   when it has settled, then holds it 2 seconds (`&hold=SECONDS` for longer). The two camera scenarios have no fixed
   picture and are skipped.
-- Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log` (file
-  sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`, `gpscheck:`, `effectscheck:`,
-  `pixelcheck:` on `/dev/console` and in NSLog. The GPS log has satellite counts and accuracy only, no coordinates.
+- Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log`,
+  `scene.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`, `gpscheck:`,
+  `effectscheck:`, `pixelcheck:`, `scene:` on `/dev/console` and in NSLog. The GPS log has satellite counts and
+  accuracy only, no coordinates.
 - Once the Metal or Pixels tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
   Metal tests pass too and SpriteKit draws with Metal. If the GPU tab ran SKView / SCNView first, SpriteKit and
   SceneKit stay on OpenGL ES and the Metal tab skips them. To see what an ordinary app gets, reopen the app and run the
