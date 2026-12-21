@@ -10007,13 +10007,19 @@ test_metal_samplepos(MetalTest *t)
  * and a 1125 x 2436 pass of ~100 simple draws without MSAA ~3.5 ms -- so the control here (673 x 1458) should be 1-4
  * ms, and the game's whole scene was ~30x such a control (~80x broken). One layer of our shaders should cost far less
  * than the game's whole scene, so each gate sits above the game's healthy figure and below its broken one: generous.
+ *
+ * (build 35, 12-22, the K40 port's first runs of build 34, the same kernel either way) healthy (metal_split_locals on):
+ * control 0.61 ms (1.82 at 4x), arrays 29.35 ms (25.07..42.71), tables 35.99 ms, toon 9.53 ms (15.7x the control);
+ * broken (metal_split_locals=0, the arrays in scratch): arrays 558.45 ms -- 19x the healthy pass, 15.5x the tables,
+ * ~930x the control. Build 34's 40x-the-control gate failed the HEALTHY pass (48x: the control is that cheap), so the
+ * control ratio is now 150x; the others are about 2x the healthy figures, and still far below the broken ones.
  */
-#define PERF_CONTROL_MAX_MS     14.0    /* metal.perf.control: four times the 3.5 ms full-screen pass */
-#define PERF_ARRAYS_MAX_MS      60.0    /* metal.perf.arrays: between the game's 43 and 108 */
-#define PERF_ARRAYS_VS_CONTROL  40.0    /* ... and as a multiple of the control */
-#define PERF_ARRAYS_VS_TABLES   4.0     /* ... and of the same chain read from a constant buffer (no local arrays) */
-#define PERF_TOON_MAX_MS        90.0    /* metal.perf.toon: twice the game's whole healthy scene */
-#define PERF_TOON_VS_CONTROL    70.0    /* ... and as a multiple of the control */
+#define PERF_CONTROL_MAX_MS     3.0     /* metal.perf.control: 0.61 ms measured (build 34 had 14) */
+#define PERF_ARRAYS_MAX_MS      60.0    /* metal.perf.arrays: 29 ms healthy, 558 ms broken */
+#define PERF_ARRAYS_VS_CONTROL  150.0   /* ... and as a multiple of the control: 48x healthy, ~930x broken (34 had 40) */
+#define PERF_ARRAYS_VS_TABLES   3.0     /* ... and of the same chain read from a constant buffer: 0.8x healthy, 15.5x broken */
+#define PERF_TOON_MAX_MS        25.0    /* metal.perf.toon: 9.5 ms measured (34 had 90) */
+#define PERF_TOON_VS_CONTROL    40.0    /* ... and as a multiple of the control: 15.7x measured (34 had 70) */
 #define STRESS_SECONDS          30.0    /* metal.stress: how long it goes on */
 #define STRESS_SLOW_S           2.0     /* ... a command buffer longer than this from commit to completion fails it */
 #define STRESS_IN_FLIGHT        3u      /* ... command buffers committed and not yet completed, at most */

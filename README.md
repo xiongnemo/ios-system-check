@@ -22,10 +22,14 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eight tabs. It has been tried o
 - The Metal tab's `metal.perf.*` cases are judged on time as well as on pixels. Each pass is 7 frames after one that is
   not timed, each its own command buffer; the time is the GPU's (`GPUStartTime` to `GPUEndTime`), the median. They
   fail when:
-  - `metal.perf.control` (100 flat draws, no MSAA) is over 14 ms;
-  - `metal.perf.arrays` (the local arrays at 4x) is over 60 ms, over 40 times the control, or over 4 times
+  - `metal.perf.control` (100 flat draws, no MSAA) is over 3 ms;
+  - `metal.perf.arrays` (the local arrays at 4x) is over 60 ms, over 150 times the control, or over 3 times
     `perf_tables`, the same work read from constant buffers instead of local arrays;
-  - `metal.perf.toon` (4x) is over 90 ms or over 70 times the control.
+  - `metal.perf.toon` (4x) is over 25 ms or over 40 times the control.
+
+  These gates come from the K40 port (build 35): healthy, the control took 0.61 ms, the arrays 29 ms (the tables
+  36 ms) and the toon pass 9.5 ms; with the port's driver putting the arrays in scratch memory
+  (`metal_split_locals=0`) the arrays took 558 ms, which fails all three of its gates.
 
   The ratios keep the GPU's clock out of the verdict. These gates were set from the game's own numbers on the phone
   (its 4x scene pass took ~43 ms; it took ~108 ms while the port kept its local arrays in scratch memory) before the

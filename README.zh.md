@@ -20,10 +20,13 @@
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
 - Metal 页的 `metal.perf.*` 既看像素也看时间。每个 pass 先跑一帧不计时，再跑 7 帧，每帧一个命令缓冲区；时间取 GPU
   的（`GPUStartTime` 到 `GPUEndTime`）中位数。下面几种情况判 FAIL：
-  - `metal.perf.control`（100 次纯色绘制，无 MSAA）超过 14 ms；
-  - `metal.perf.arrays`（4x 下的局部数组）超过 60 ms，或超过对照的 40 倍，或超过 `perf_tables`（同样的计算改从
-    常量缓冲区读，不用局部数组）的 4 倍；
-  - `metal.perf.toon`（4x）超过 90 ms，或超过对照的 70 倍。
+  - `metal.perf.control`（100 次纯色绘制，无 MSAA）超过 3 ms；
+  - `metal.perf.arrays`（4x 下的局部数组）超过 60 ms，或超过对照的 150 倍，或超过 `perf_tables`（同样的计算改从
+    常量缓冲区读，不用局部数组）的 3 倍；
+  - `metal.perf.toon`（4x）超过 25 ms，或超过对照的 40 倍。
+
+  这些门槛来自 K40 移植上的实测（build 35）：正常时对照 0.61 ms、局部数组 29 ms（常量缓冲区那一遍 36 ms）、toon
+  9.5 ms；移植的驱动把局部数组放进 scratch 内存时（`metal_split_locals=0`），局部数组要 558 ms，三道门槛全部不过。
 
   用倍数判，GPU 的频率就左右不了结果。这些门槛是这些用例第一次上手机之前，按那款游戏在手机上的数字定的（它的 4x
   场景 pass 约 43 ms；移植把局部数组放在 scratch 内存里的时候约 108 ms），所以定得宽。门槛就是 `metal.m` 里那几行
