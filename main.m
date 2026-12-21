@@ -2,11 +2,12 @@
 // was GPU Check: every graphics capability a game may need, tested one at a time), Metal (Metal Check: what an
 // application finds of Metal), Video (a clip played through AVPlayer), Sensors (Sensor Check: every sensor and input,
 // live), Motion (Motion Test: a phone in 3D that turns as this one does) and Pixels (Metal's and Core Image's pixels
-// against references computed here). On an iPhone it is an ordinary application. Nothing runs by itself: a tab's Run
-// button, or a URL from the computer --
-//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels>[/run]
+// against references computed here), and Scene (a game-like Metal frame, timed pass by pass, its pictures hashed). On
+// an iPhone it is an ordinary application. Nothing runs by itself: a tab's Run button, or a URL from the computer --
+//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 //     systemcheck://metal/stress                                 (the Metal tab's Stress button: ~30 s of heavy frames)
+//     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=2]      (the Scene tab's Run: 30 s at 0.6 by default)
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,
 // and their lines on /dev/console ("gpucheck: ...", "metalcheck: ...", "videocheck: ...") are what they were in the
@@ -300,6 +301,8 @@ static const struct tab {
 	{ @"effects", @"Effects", @"sparkles", effects_controller, YES, effects_run },
 	/* (last: under More, the bar's first four as they were) */
 	{ @"pixels", @"Pixels", @"square.grid.3x3", pixels_controller, YES, pixels_run },
+	/* (its /run takes a query: below) */
+	{ @"scene", @"Scene", @"tram", scene_controller, YES, NULL },
 };
 #define TAB_COUNT ((NSUInteger)(sizeof(tabs) / sizeof(tabs[0])))
 
@@ -374,6 +377,11 @@ query_value(NSURL *url, NSString *name)
 				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
 			} else if ([url.path isEqualToString:@"/stress"] && [tabs[i].name isEqualToString:@"metal"]) {
 				metal_stress();
+			} else if ([url.path isEqualToString:@"/run"] && [tabs[i].name isEqualToString:@"scene"]) {
+				NSString *seconds = query_value(url, @"seconds"), *scale = query_value(url, @"scale");
+
+				scene_run(seconds != nil ? seconds.doubleValue : -1, scale != nil ? scale.doubleValue : -1,
+				    query_value(url, @"cbs").intValue);
 			}
 			return YES;
 		}

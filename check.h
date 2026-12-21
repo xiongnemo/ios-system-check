@@ -11,6 +11,7 @@ UIViewController *motion_controller(void);      /* motion.m: Motion Test */
 UIViewController *gps_controller(void);         /* gps.m: the satellites, the fix (after the GPS Status app) */
 UIViewController *effects_controller(void);     /* effects.m: backdrop blurs, springs, thumbnails, Metal -- timed */
 UIViewController *pixels_controller(void);      /* pixels.m: Metal's and Core Image's pixels against references */
+UIViewController *scene_controller(void);       /* scene.m: a game-like Metal scene, timed pass by pass, hashed */
 
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
@@ -25,6 +26,10 @@ void effects_camera(void);                      /* systemcheck://effects/camera:
    "effectscheck: still NAME ready" and held HOLD seconds (<= 0: 2) for a screenshot */
 void effects_still(NSString *scene, double hold);
 void pixels_run(void);                          /* every case of the Pixels tab, on a thread of its own */
+/* systemcheck://scene/run[?seconds=N][&scale=S][&cbs=2]: the Scene tab's Run -- 1 s of warm-up, N s measured (< 0: 30;
+   0: only the checked frames), the 3D passes at S of the screen's size (<= 0: 0.6; 0.25..1), cbs 2: the frame in two
+   command buffers (as a Unity game commits it) instead of one a pass */
+void scene_run(double seconds, double scale, int cbs);
 
 /*
  * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,
