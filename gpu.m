@@ -1175,6 +1175,73 @@ t_ctx_sharegroup(Test *t)
 	gl_end(t, first);
 }
 
+/*
+ * ctx.bundle (1.8 (44)): gl* functions looked up by name the way media_kit's video output (libmpv) does it --
+ * CFBundleGetBundleWithIdentifier("com.apple.opengles"), then CFBundleGetFunctionPointerForName -- and glGetString /
+ * glGetIntegerv called through what came back, against the direct calls. (hakios-alioth #16: PiliPlus with hardware
+ * decoding got NULL for every name there, "Cannot get OpenGLES function pointer!", and ended.)
+ */
+static void
+t_ctx_bundle(Test *t)
+{
+	static const char *names[] = { "glGetString", "glGetIntegerv", "glGetStringi", "glBindFramebuffer", "glTexImage2D",
+	    "glDrawArrays", "glFenceSync" };
+	EAGLContext *ctx = gl_begin(t, ES3);
+	void *found[sizeof(names) / sizeof(names[0])];
+	NSMutableArray<NSString *> *missing = [NSMutableArray array];
+	CFBundleRef bundle;
+
+	if (ctx == nil) {
+		return;
+	}
+	bundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.opengles"));
+	if (bundle == NULL) {
+		[t fail:@"CFBundleGetBundleWithIdentifier(\"com.apple.opengles\") returned NULL: OpenGLES's bundle not found"];
+		gl_end(t, ctx);
+		return;
+	}
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, names[i], kCFStringEncodingASCII);
+
+		found[i] = name != NULL ? CFBundleGetFunctionPointerForName(bundle, name) : NULL;
+		if (name != NULL) {
+			CFRelease(name);
+		}
+		if (found[i] == NULL) {
+			[missing addObject:@(names[i])];
+		}
+	}
+	if (missing.count > 0) {
+		[t fail:@"CFBundleGetFunctionPointerForName returned NULL for %@ of %lu (the bundle %@, its executable %@)",
+		    [missing componentsJoinedByString:@", "], (unsigned long)(sizeof(names) / sizeof(names[0])),
+		    (__bridge NSString *)CFBundleGetIdentifier(bundle), CFBundleIsExecutableLoaded(bundle) ? @"loaded" :
+		    @"NOT loaded"];
+		gl_end(t, ctx);
+		return;
+	}
+	{
+		const GLubyte *(*get_string)(GLenum) = (const GLubyte *(*)(GLenum))found[0];
+		void (*get_integer)(GLenum, GLint *) = (void (*)(GLenum, GLint *))found[1];
+		const char *through = (const char *)get_string(GL_VERSION), *direct = (const char *)glGetString(GL_VERSION);
+		GLint a = -1, b = -2;
+
+		get_integer(GL_MAX_TEXTURE_SIZE, &a);
+		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &b);
+		if (!gl_step(t, @"the calls through the bundle's pointers")) {
+			/* (failed already) */
+		} else if (through == NULL || direct == NULL || strcmp(through, direct) != 0) {
+			[t fail:@"glGetString(GL_VERSION) through the bundle \"%s\", directly \"%s\"", through ?: "NULL",
+			    direct ?: "NULL"];
+		} else if (a != b) {
+			[t fail:@"glGetIntegerv(GL_MAX_TEXTURE_SIZE) through the bundle %d, directly %d", a, b];
+		} else {
+			[t pass:@"all %lu names found in OpenGLES's bundle; through them \"%s\", max texture %d, as the direct calls",
+			    (unsigned long)(sizeof(names) / sizeof(names[0])), through, a];
+		}
+	}
+	gl_end(t, ctx);
+}
+
 #pragma mark drawing off screen (es*.fbo.*, es*.depth, es*.blend, es3.glsl300)
 
 /* the stencil of a packed depth-stencil buffer: the triangle marks it (no colour), green then goes only where it is */
@@ -3870,6 +3937,7 @@ static const struct test {
 	{ "ctx.es2", G_CONTEXT, t_ctx_es2, "ES2 context: strings, limits, compressed formats, extensions" },
 	{ "ctx.es3", G_CONTEXT, t_ctx_es3, "ES3 context: strings, limits, compressed formats, extensions" },
 	{ "ctx.sharegroup", G_CONTEXT, t_ctx_sharegroup, "a texture seen from a second context of the same sharegroup" },
+	{ "ctx.bundle", G_CONTEXT, t_ctx_bundle, "gl* looked up through OpenGLES's bundle by name, as libmpv does" },
 
 	{ "es1.fbo.d16", G_OFFSCREEN, t_es1_fbo_d16, "ES1 fixed function, RGBA8 + DEPTH_COMPONENT16: a triangle" },
 	{ "es1.fbo.d24s8", G_OFFSCREEN, t_es1_fbo_d24s8, "ES1, RGBA8 + DEPTH24_STENCIL8_OES: a triangle, the stencil" },
