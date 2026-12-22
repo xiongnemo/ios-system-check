@@ -40,6 +40,16 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
   dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
   error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
+  Since build 50, `systemcheck://metal/stress?seconds=N` runs it for N seconds (at most 1800) -- as long as a game took
+  to hang the GPU -- and the Stress button runs `gpu.supply` and `gpu.hangs` around it. A GPU hang during the run
+  fails it too (the hang count below, read before and after). On the K40 port a 600 s run passed (30551 command
+  buffers, no hang) where Yamanote Rush hangs the GPU in 4-6 minutes, so this load alone does not reproduce that hang.
+- `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
+  `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
+  (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
+  the last case of a run and FAILs when the GPU has hung since the phone started, saying how many of those hangs came
+  during the run: each time, the kernel reset the GPU and dropped the work of the app that hung it. So a hang in a
+  game played before the run shows here.
 - Since 1.8 (build 41) the Metal tab's Run also has a case for each class of driver bug the Scene tab's known answers
   found on the K40 port. Each checks exact answers worked out in the app, and each failure says what it read and what
   it expected:

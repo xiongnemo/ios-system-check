@@ -438,6 +438,85 @@ test_gpu_params(MetalTest *t)
 	    (unsigned long long)(chip >> 32), answered, sizeof(params) / sizeof(params[0])];
 }
 
+/* a number of the K40 port's kernel (kern.hakios.*): NO when the kernel has none of that name */
+static BOOL
+hakios_number(const char *name, uint32_t *value)
+{
+	size_t size = sizeof(*value);
+
+	*value = 0;
+	return sysctlbyname(name, value, &size, NULL, 0) == 0 && size == sizeof(*value);
+}
+
+/* kern.hakios.gpu_hangs as the run found it at its start (UINT32_MAX: no such number) */
+static uint32_t g_hangs_at_run = UINT32_MAX;
+
+/*
+ * gpu.supply (1.8 (50), 2026-12-23): which speeds the K40 port's kernel runs the GPU at, and the supply level each
+ * speed asks the power controller for (kern.hakios.gpu_supply: 1 the phone's own table, 0 the old one, 2 another
+ * phone's) -- said, not judged. The old table runs each speed a level of supply below the one the phone's own table
+ * (its device tree's gpu-opp-table_v2, boot-arg gpu_opp=1) gives it -- 670 MHz at NOM, not NOM_L1 -- but Yamanote
+ * Rush's GPU hang came on both (12-23), so neither FAILs here; gpu.hangs (last of the run) counts the hangs.
+ */
+static void
+test_gpu_supply(MetalTest *t)
+{
+	uint32_t supply, hangs;
+
+	if (!hakios_number("kern.hakios.gpu_supply", &supply)) {
+		[t skip:@"the kernel says nothing of the GPU's speeds and supply levels (kern.hakios.gpu_supply: the K40 "
+		    "port's kernel, 12-23 on)"];
+		return;
+	}
+	if (hakios_number("kern.hakios.gpu_hangs", &hangs)) {
+		[t note:@"GPU hangs since the phone started: %u (kern.hakios.gpu_hangs; gpu.hangs, last, judges them)", hangs];
+	}
+	switch (supply) {
+	case 1:
+		[t pass:@"the GPU runs at the phone's own speeds and supply levels (its device tree's gpu-opp-table_v2: 305, "
+		    "400, 441.6, 490, 525, 587 and 670 MHz at LOW_SVS to NOM_L1)"];
+		break;
+	case 0:
+		[t pass:@"the GPU runs at the old table's speeds and supply levels (370, 470, 570 and 670 MHz at MIN_SVS to "
+		    "NOM; boot-arg gpu_opp=1 takes the phone's own, which gives each speed a level more)"];
+		break;
+	case 2:
+		[t skip:@"another phone's table (not the K40's: its supply levels are not judged here)"];
+		break;
+	default:
+		[t fail:@"kern.hakios.gpu_supply = %u: no table this build knows", supply];
+		break;
+	}
+}
+
+/*
+ * gpu.hangs (1.8 (50), 2026-12-23; the last of the run): the GPU hangs since the phone started, as the K40 port's
+ * kernel counts them (kern.hakios.gpu_hangs: each time its watch found the GPU stuck, reset it and brought it back,
+ * the work of the app whose work hung it thrown away and its later work refused). Any FAILs it, with how many came
+ * during this run: a hang is a graphics operation that failed, even an app's earlier (a game's frozen picture, then
+ * its end) -- what the cases above did not catch is still said here.
+ */
+static void
+test_gpu_hangs(MetalTest *t)
+{
+	uint32_t hangs, supply;
+	unsigned during;
+
+	if (!hakios_number("kern.hakios.gpu_hangs", &hangs)) {
+		[t skip:@"the kernel does not count GPU hangs (kern.hakios.gpu_hangs: the K40 port's kernel, 12-23 on)"];
+		return;
+	}
+	during = g_hangs_at_run != UINT32_MAX && hangs >= g_hangs_at_run ? hangs - g_hangs_at_run : 0;
+	if (hangs == 0) {
+		[t pass:@"the GPU has not hung since the phone started (kern.hakios.gpu_hangs 0)"];
+		return;
+	}
+	[t fail:@"the GPU hung %u time%s since the phone started, %u of them during this run (kern.hakios.gpu_hangs): each "
+	    "time the kernel reset it and threw away the work of the app that hung it (the phone's own supply table: %@)",
+	    hangs, hangs == 1 ? "" : "s", during, !hakios_number("kern.hakios.gpu_supply", &supply) ? @"not said" :
+	    supply == 1 ? @"yes" : supply == 0 ? @"no, the old one" : @"another phone's"];
+}
+
 /*
  * Metal's discovery, as MTLCreateSystemDefaultDevice() goes through it: the services of class "IOAcceleratorES", of
  * each its "MetalPluginName" (a bundle in /System/Library/Extensions) and "MetalPluginClassName". No service, or none
@@ -10806,11 +10885,13 @@ test_metal_samplepos(MetalTest *t)
 #define PERF_ARRAYS_VS_TABLES   3.0     /* ... and of the same chain read from a constant buffer: 0.8x healthy, 15.5x broken */
 #define PERF_TOON_MAX_MS        25.0    /* metal.perf.toon: 9.5 ms measured (34 had 90) */
 #define PERF_TOON_VS_CONTROL    40.0    /* ... and as a multiple of the control: 15.7x measured (34 had 70) */
-#define STRESS_SECONDS          30.0    /* metal.stress: how long it goes on */
+#define STRESS_SECONDS          30.0    /* metal.stress: how long it goes on (systemcheck://metal/stress?seconds=N) */
+#define STRESS_SECONDS_MAX      1800.0  /* ... at most, asked for */
 #define STRESS_SLOW_S           2.0     /* ... a command buffer longer than this from commit to completion fails it */
 #define STRESS_IN_FLIGHT        3u      /* ... command buffers committed and not yet completed, at most */
 
 static BOOL g_stress;                   /* the Stress button's run (systemcheck://metal/stress): metal.stress runs */
+static double g_stress_seconds = STRESS_SECONDS;        /* ... this long (build 50: the URL's seconds=, for a hang) */
 static double g_perf_control = -1;      /* metal.perf.control's median GPU ms in this run; < 0: none */
 
 /*
@@ -12246,7 +12327,9 @@ test_metal_local_arrays(MetalTest *t)
  * command buffer with the 100 draws at 4x, perf_toon and perf_arrays in turn, and a local_arrays dispatch -- at most
  * STRESS_IN_FLIGHT committed and not completed. FAIL if any ends with an error (the port's driver says "THE GPU DID NOT
  * FINISH" and fails the buffer), takes over STRESS_SLOW_S from its commit to its completion, or computes a wrong word;
- * or if one never comes back.
+ * or if one never comes back. (Build 50) systemcheck://metal/stress?seconds=N goes on N s (at most STRESS_SECONDS_MAX):
+ * a game's load for as long as Yamanote Rush took to hang the GPU (4-11 minutes at 670 MHz, 12-23); and the K40
+ * port's count of GPU hangs (kern.hakios.gpu_hangs) read before and after -- one more FAILs it.
  */
 @interface MetalStressTally : NSObject
 @property (nonatomic) unsigned completed, failed, slow, wrong;
@@ -12267,9 +12350,13 @@ test_metal_stress(MetalTest *t)
 	id<MTLTexture> readable = nil;
 
 	if (!g_stress) {
-		[t skip:@"opt-in, about %.0f s: the Stress button (top left), or systemcheck://metal/stress", STRESS_SECONDS];
+		[t skip:@"opt-in, about %.0f s: the Stress button (top left), or systemcheck://metal/stress[?seconds=N]",
+		    STRESS_SECONDS];
 		return;
 	}
+	const double length = g_stress_seconds;
+	uint32_t hangs_before = 0, hangs_after = 0;
+	const BOOL counted = hakios_number("kern.hakios.gpu_hangs", &hangs_before);
 	id<MTLLibrary> lib = perf_library(t);
 	if (lib == nil) {
 		return;
@@ -12327,8 +12414,17 @@ test_metal_stress(MetalTest *t)
 	tally.gpu = [NSMutableData data];
 	/* (the frames from a thread of their own: this one waits for them with a bound, as metal.queue70 does) */
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		while (CFAbsoluteTimeGetCurrent() - began < STRESS_SECONDS) {
+		while (CFAbsoluteTimeGetCurrent() - began < length) {
 			@autoreleasepool {
+				BOOL failing;
+
+				/* (build 50: a failed buffer ends the frames -- after a hang the kernel refuses the rest of a long run) */
+				@synchronized (tally) {
+					failing = tally.failed != 0;
+				}
+				if (failing) {
+					break;
+				}
 				if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) != 0) {
 					stuck = [NSString stringWithFormat:@"none of the %u command buffers in flight came back in 10 s "
 					    "(%u committed)", STRESS_IN_FLIGHT, committed];
@@ -12393,10 +12489,9 @@ test_metal_stress(MetalTest *t)
 		}
 		dispatch_semaphore_signal(over);
 	});
-	if (dispatch_semaphore_wait(over, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((STRESS_SECONDS + 30) *
-	    NSEC_PER_SEC))) != 0) {
+	if (dispatch_semaphore_wait(over, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((length + 30) * NSEC_PER_SEC))) != 0) {
 		[t fail:@"the frames had not ended %.0f s after they began: %u committed, %u completed (a commit or an encoder "
-		    "that never returns)", STRESS_SECONDS + 30, committed, tally.completed];
+		    "that never returns)", length + 30, committed, tally.completed];
 		return;
 	}
 	/* the last ones in flight back */
@@ -12424,8 +12519,19 @@ test_metal_stress(MetalTest *t)
 	    "local_arrays dispatch; the longest %.3f s from commit to completion (gate %.0f s), GPU %.1f ms median, %.1f ms "
 	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, (unsigned)N, tally.worst,
 	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
+	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time */
+	const unsigned hung = counted && hakios_number("kern.hakios.gpu_hangs", &hangs_after) && hangs_after > hangs_before ?
+	    hangs_after - hangs_before : 0;
 
-	if (stuck != nil) {
+	if (length != STRESS_SECONDS) {
+		[t note:@"%.0f s asked for (systemcheck://metal/stress?seconds=)", length];
+	}
+	if (hung != 0) {
+		[t fail:@"the GPU hung %u time%s during the frames (kern.hakios.gpu_hangs %u -> %u; the kernel reset it and threw "
+		    "the work away)%@: %@", hung, hung == 1 ? "" : "s", hangs_before, hangs_after, stuck != nil ? [@"; "
+		    stringByAppendingString:stuck] : failure != nil ? [@"; the first failed " stringByAppendingString:failure] :
+		    @"", numbers];
+	} else if (stuck != nil) {
 		[t fail:@"%@: %@", stuck, numbers];
 	} else if (failed != 0 || slow != 0 || wrong != 0 || completed == 0) {
 		[t fail:@"%u failed%@, %u slower than %.0f s, %u with wrong words: %@", failed, failure != nil ? [NSString
@@ -17593,6 +17699,8 @@ static const struct {
 	{ "app.no_opengles", test_no_opengles },
 	{ "gpu.service", test_gpu_service },
 	{ "gpu.params", test_gpu_params },
+	/* (build 50: the speeds and supply levels the GPU runs at, said; gpu.hangs, the very last, judges the hangs) */
+	{ "gpu.supply", test_gpu_supply },
 	{ "metal.services", test_metal_services },
 	{ "metal.private", test_metal_private },
 	{ "metal.adddevice", test_metal_adddevice },
@@ -17726,6 +17834,8 @@ static const struct {
 	{ "metal.stress", test_metal_stress },
 	/* (build 47: only from systemcheck://metal/skinning -- the game's frame built up until the GPU hangs) */
 	{ "metal.compute.skinning.frame", test_metal_compute_skinning_frame },
+	/* (build 50: the very last -- every GPU hang since the phone started, the run's own and an app's before it) */
+	{ "gpu.hangs", test_gpu_hangs },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
 
@@ -17894,12 +18004,14 @@ uncaught(NSException *exception)
 	});
 }
 
-/* Stress: metal.register (for the device), then metal.stress -- whatever the marks of earlier launches say */
+/* Stress: metal.register (for the device), then metal.stress -- whatever the marks of earlier launches say; (build 50)
+   between gpu.supply and gpu.hangs, the GPU's supply table and its hangs since the phone started */
 - (void)stressButton
 {
 	g_stress = YES;
-	[self runOnly:@[ @"metal.register", @"metal.stress" ]];
+	[self runOnly:@[ @"metal.register", @"gpu.supply", @"metal.stress", @"gpu.hangs" ]];
 	g_stress = NO;
+	g_stress_seconds = STRESS_SECONDS;
 }
 
 /* systemcheck://metal/skinning: metal.register, then metal.compute.skinning.frame alone (as Stress, once shown) */
@@ -17985,6 +18097,9 @@ uncaught(NSException *exception)
 
 	_tests = [NSMutableArray array];
 	g_perf_control = -1;            /* (metal.perf.control's time is this run's or none) */
+	if (!hakios_number("kern.hakios.gpu_hangs", &g_hangs_at_run)) {
+		g_hangs_at_run = UINT32_MAX;
+	}
 	record("run", "-", [NSString stringWithFormat:@"%@ %@%@", UIDevice.currentDevice.systemVersion,
 	    sysctl_string("kern.osversion"), only != nil ? [NSString stringWithFormat:@" (only %@)",
 	    [only componentsJoinedByString:@" "]] : @""]);
@@ -18090,8 +18205,10 @@ metal_run(void)
 }
 
 void
-metal_stress(void)
+metal_stress(double seconds)
 {
+	/* (build 50: seconds= of the URL, for as long as a game took to hang the GPU; 0 or none: STRESS_SECONDS) */
+	g_stress_seconds = seconds > 0 ? fmin(seconds, STRESS_SECONDS_MAX) : STRESS_SECONDS;
 	[(MetalController *)metal_controller() stressWhenShown];
 }
 

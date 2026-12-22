@@ -35,6 +35,15 @@
 - `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
   秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
   个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
+  从 build 50 起，`systemcheck://metal/stress?seconds=N` 让它跑 N 秒（最多 1800 秒，可以跑到和游戏卡死 GPU 一样
+  久），Stress 按钮会在它前后跑 `gpu.supply` 和 `gpu.hangs`。运行期间 GPU 卡死也判 FAIL（前后各读一次下面的卡死
+  次数）。在 K40 移植上跑 600 秒通过了（30551 个命令缓冲区，没有卡死），而 Yamanote Rush 4 到 6 分钟就会让 GPU
+  卡死，所以光靠这个负载复现不了那次卡死。
+- `gpu.supply` 和 `gpu.hangs`（build 50）读 K40 移植内核的计数，读不到时判 SKIP。`gpu.supply`
+  （`kern.hakios.gpu_supply`）说明 GPU 用的是哪套频率和供电表：手机自己的（开机参数 `gpu_opp=1`）还是移植原来的那套，
+  只作说明。`gpu.hangs`（`kern.hakios.gpu_hangs`）总是一次运行的最后一项：开机以来 GPU 卡死过就判 FAIL，并写明其中
+  几次发生在这次运行期间。每次卡死，内核都会重置 GPU，并丢掉让它卡死的那个应用的工作。所以运行之前玩游戏时出的卡死，
+  也会在这里显示出来。
 - 从 1.8（build 41）起，Metal 页的 Run 还为 Scene 页的已知答案在 K40 移植版上查出的每一类驱动 bug 各设了一个用例。
   答案都由应用自己算出、精确比较；失败时写明读到了什么、应该是什么：
   - `metal.sampler.index`：2D 纹理通过绑定在别的索引上的 sampler state 采样：索引 1 且 0 上没绑（这个 bug：读出全

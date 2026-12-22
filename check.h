@@ -16,7 +16,8 @@ UIViewController *scene_controller(void);       /* scene.m: a game-like Metal sc
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
 void metal_run(void);
-void metal_stress(void);                        /* systemcheck://metal/stress: the Metal tab's Stress button (~30 s) */
+/* systemcheck://metal/stress[?seconds=N]: the Metal tab's Stress button (~30 s; N s asked for, at most 1800 -- 0: 30) */
+void metal_stress(double seconds);
 void metal_skinning(void);                      /* systemcheck://metal/skinning: metal.compute.skinning.frame alone */
 void video_run(void);
 void gps_run(void);                             /* a DEMO sky: made-up satellites, to check the drawing */
