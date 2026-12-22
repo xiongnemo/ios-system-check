@@ -6313,23 +6313,171 @@ test_metal_msaa_stencil(MetalTest *t)
  * the colour) stored and loaded between them -- the round trip a pass split partway takes on a tiling GPU -- at 4x, at
  * 1x, and with Stencil8. Every edge is on a pixel boundary, so every sample of a pixel agrees: the resolved colour is
  * exact. Want: blue top left, red top right, green below.
+ *
+ * (1.8 (46)) And the one memoryless 4x pass cut partway in two ways the K40 port's driver cannot help: its GPU driver
+ * (freedreno) ends the pass's batch at the cut and starts another, which loads the attachments back from memory --
+ * where a memoryless depth/stencil the port keeps only in the tiles has one sample, or none, to come back from. The
+ * cuts draw nothing and leave the stencil alone: an indexed indirect draw from index-buffer offset 4 whose arguments a
+ * fragment function of the same pass wrote (the driver reads such arguments on the processor, after the GPU's writes
+ * to them: the pass's own batch is flushed for it) -- the five words the processor put there already, so whichever
+ * the draw sees is right; and a draw of 3,000,000 instances of an empty quad (freedreno ends a batch whose
+ * visibility streams would pass 64 Mbit). For each cut also an edge check (stencil_levels_edge): a triangle whose
+ * long edge is a diagonal written into the stencil, the cut, then green wherever the stencil is set, against the
+ * same pass uncut. The pixels on the diagonal are half covered and half green; a cut that kept one sample of the
+ * stencil makes them all or nothing.
  */
+static NSString *const kCutSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct V { float4 p [[position]]; };\n"
+"vertex V v_rect(uint i [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
+"    float2 c[6] = { float2(r.x, r.y), float2(r.z, r.y), float2(r.x, r.w), float2(r.z, r.y), float2(r.z, r.w),\n"
+"                    float2(r.x, r.w) };\n"
+"    V o; o.p = float4(c[i], 0.0, 1.0); return o;\n"
+"}\n"
+"fragment half4 f_args(device uint *a [[buffer(1)]]) {\n"
+"    a[0] = 6u; a[1] = 1u; a[2] = 0u; a[3] = 0u; a[4] = 0u;\n"
+"    return half4(0.0h);\n"
+"}\n";
+
+enum { CUT_NONE, CUT_ARGS, CUT_INSTANCES };
+
+/* metal.stencil.levels' cut, between two draws of a pass: nothing drawn, the stencil kept (`keep`: Always, Keep).
+ * `quiet` writes no colour; `writer` is kCutSource's f_args, also writing no colour. */
+static void
+stencil_levels_cut(id<MTLRenderCommandEncoder> e, unsigned cut, id<MTLRenderPipelineState> quiet,
+    id<MTLRenderPipelineState> writer, id<MTLDepthStencilState> keep, id<MTLBuffer> args, id<MTLBuffer> indices)
+{
+	static const float all[4] = { -1, -1, 1, 1 }, none[4] = { 0, 0, 0, 0 };
+
+	[e setDepthStencilState:keep];
+	[e setFragmentBytes:none length:sizeof(none) atIndex:0];
+	if (cut == CUT_ARGS) {
+		/* the arguments written by every fragment of a quad over everything (the words they hold already) ... */
+		[e setRenderPipelineState:writer];
+		[e setVertexBytes:all length:sizeof(all) atIndex:0];
+		[e setFragmentBuffer:args offset:0 atIndex:1];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+		/* ... and an indexed draw that takes them from there, its six indices from offset 4 */
+		[e setRenderPipelineState:quiet];
+		[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 indexBuffer:indices
+		    indexBufferOffset:4 indirectBuffer:args indirectBufferOffset:0];
+	} else {
+		/* 3,000,000 instances of a quad with no area */
+		[e setRenderPipelineState:quiet];
+		[e setVertexBytes:none length:sizeof(none) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:3000000];
+	}
+}
+
+/* metal.stencil.levels' edge check, one memoryless 4x Depth32Float_Stencil8 pass into a 64x64 BGRA8 texture read into
+ * px: 1 written into the stencil under the triangle bottom left, bottom right, top left (v_rect's first three
+ * corners), cut or not, then green where the stencil is 1 (`equalOne`). NO and why when it did not run. */
+static BOOL
+stencil_levels_edge(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> clip, id<MTLRenderPipelineState> cover,
+    id<MTLRenderPipelineState> writer, id<MTLDepthStencilState> seed, id<MTLDepthStencilState> keep,
+    id<MTLDepthStencilState> equalOne, id<MTLBuffer> args, id<MTLBuffer> indices, unsigned cut, unsigned char *px,
+    NSString **problem)
+{
+	enum { TS = 64 };
+	static const float all[4] = { -1, -1, 1, 1 }, green[4] = { 0, 1, 0, 1 };
+	MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:TS height:TS mipmapped:NO];
+	MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:TS height:TS mipmapped:NO];
+	MTLTextureDescriptor *zd = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:TS height:TS mipmapped:NO];
+	MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+	id<MTLTexture> colour, resolved, zs;
+	id<MTLCommandBuffer> b;
+	id<MTLRenderCommandEncoder> e;
+
+	cd.textureType = MTLTextureType2DMultisample;
+	cd.sampleCount = 4;
+	cd.storageMode = MTLStorageModeMemoryless;
+	cd.usage = MTLTextureUsageRenderTarget;
+	rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	zd.textureType = MTLTextureType2DMultisample;
+	zd.sampleCount = 4;
+	zd.storageMode = MTLStorageModeMemoryless;
+	zd.usage = MTLTextureUsageRenderTarget;
+	colour = [g_device newTextureWithDescriptor:cd];
+	resolved = [g_device newTextureWithDescriptor:rd];
+	zs = [g_device newTextureWithDescriptor:zd];
+	if (colour == nil || resolved == nil || zs == nil) {
+		*problem = @"a texture was not made";
+		return NO;
+	}
+	d.colorAttachments[0].texture = colour;
+	d.colorAttachments[0].resolveTexture = resolved;
+	d.colorAttachments[0].loadAction = MTLLoadActionClear;
+	d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+	d.depthAttachment.texture = zs;
+	d.depthAttachment.loadAction = MTLLoadActionClear;
+	d.depthAttachment.clearDepth = 1.0;
+	d.depthAttachment.storeAction = MTLStoreActionDontCare;
+	d.stencilAttachment.texture = zs;
+	d.stencilAttachment.loadAction = MTLLoadActionClear;
+	d.stencilAttachment.clearStencil = 0;
+	d.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	b = [queue commandBuffer];
+	e = [b renderCommandEncoderWithDescriptor:d];
+	[e setRenderPipelineState:clip];
+	[e setDepthStencilState:seed];
+	[e setStencilReferenceValue:1];
+	[e setVertexBytes:all length:sizeof(all) atIndex:0];
+	[e setFragmentBytes:green length:sizeof(green) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	if (cut != CUT_NONE) {
+		stencil_levels_cut(e, cut, clip, writer, keep, args, indices);
+	}
+	[e setRenderPipelineState:cover];
+	[e setDepthStencilState:equalOne];
+	[e setStencilReferenceValue:1];
+	[e setVertexBytes:all length:sizeof(all) atIndex:0];
+	[e setFragmentBytes:green length:sizeof(green) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[e endEncoding];
+	if (!finish(b, problem)) {
+		return NO;
+	}
+	[resolved getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+	return YES;
+}
+
 static void
 test_metal_stencil_levels(MetalTest *t)
 {
 	enum { TS = 64 };
-	static const struct { const char *name; MTLPixelFormat zf; unsigned samples; BOOL split; } ways[] = {
-		{ "one memoryless 4x pass, Depth32Float_Stencil8", MTLPixelFormatDepth32Float_Stencil8, 4, NO },
-		{ "two 4x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 4, YES },
-		{ "two 1x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 1, YES },
-		{ "two 4x passes, Stencil8 stored and loaded", MTLPixelFormatStencil8, 4, YES },
+	static const struct {
+		const char *name;
+		MTLPixelFormat zf;
+		unsigned samples;
+		BOOL split;
+		unsigned cut;
+	} ways[] = {
+		{ "one memoryless 4x pass, Depth32Float_Stencil8", MTLPixelFormatDepth32Float_Stencil8, 4, NO, CUT_NONE },
+		{ "two 4x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 4, YES,
+		    CUT_NONE },
+		{ "two 1x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 1, YES,
+		    CUT_NONE },
+		{ "two 4x passes, Stencil8 stored and loaded", MTLPixelFormatStencil8, 4, YES, CUT_NONE },
+		{ "one memoryless 4x pass cut by an indexed indirect draw (index offset 4) whose arguments the pass wrote",
+		    MTLPixelFormatDepth32Float_Stencil8, 4, NO, CUT_ARGS },
+		{ "one memoryless 4x pass cut by a draw of 3,000,000 instances", MTLPixelFormatDepth32Float_Stencil8, 4, NO,
+		    CUT_INSTANCES },
 	};
+	/* the cut's indexed draw: six indices after one it does not read; indexCount, instanceCount, indexStart,
+	 * baseVertex, baseInstance -- which the fragment function writes again */
+	static const uint32_t indices[7] = { 99, 0, 1, 2, 3, 4, 5 }, drawn[5] = { 6, 1, 0, 0, 0 };
 	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
-	NSError *error = nil;
-	id<MTLLibrary> lib;
+	NSError *error = nil, *cutError = nil;
+	id<MTLLibrary> lib, cutLib;
 	id<MTLCommandQueue> queue;
-	id<MTLDepthStencilState> seed, notEqual, greaterEqual, highBit;
-	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	id<MTLDepthStencilState> seed, notEqual, greaterEqual, highBit, keep, equalOne;
+	id<MTLBuffer> indexBuffer;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new], *kd = [MTLDepthStencilDescriptor new];
 
 	if (g_device == nil) {
 		[t skip:@"no device"];
@@ -6360,6 +6508,18 @@ test_metal_stencil_levels(MetalTest *t)
 	dd.frontFaceStencil.writeMask = 0;
 	dd.backFaceStencil = dd.frontFaceStencil;
 	highBit = [g_device newDepthStencilStateWithDescriptor:dd];
+	/* (1.8 (46)) the cuts': the stencil neither tested nor written; the edge check's equal on 1 */
+	kd.depthCompareFunction = MTLCompareFunctionAlways;
+	kd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+	kd.frontFaceStencil.writeMask = 0;
+	kd.backFaceStencil = kd.frontFaceStencil;
+	keep = [g_device newDepthStencilStateWithDescriptor:kd];
+	kd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+	kd.frontFaceStencil.readMask = 0xff;
+	kd.backFaceStencil = kd.frontFaceStencil;
+	equalOne = [g_device newDepthStencilStateWithDescriptor:kd];
+	cutLib = [g_device newLibraryWithSource:kCutSource options:nil error:&cutError];
+	indexBuffer = [g_device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
 	for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]); w++) {
 		MTLPixelFormat zf = ways[w].zf;
 		BOOL depth = zf == MTLPixelFormatDepth32Float_Stencil8, msaa = ways[w].samples > 1, split = ways[w].split;
@@ -6370,14 +6530,20 @@ test_metal_stencil_levels(MetalTest *t)
 		MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:zf width:TS height:TS
 		    mipmapped:NO];
 		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
-		id<MTLRenderPipelineState> clip, cover;
+		id<MTLRenderPipelineState> clip, cover, writer = nil;
 		id<MTLTexture> colour = nil, resolved, zs;
 		id<MTLCommandBuffer> b;
+		id<MTLBuffer> args = nil;
 		NSString *problem = nil;
 		unsigned char px[TS * TS * 4];
 		unsigned wrong = 0;
 		int first = -1;
 
+		if (ways[w].cut != CUT_NONE && cutLib == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: the cut's shaders did not compile: %@", ways[w].name,
+			    cutError.localizedDescription ?: @"nil, no error"]];
+			continue;
+		}
 		rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 		resolved = [g_device newTextureWithDescriptor:rd];
 		if (msaa) {
@@ -6406,7 +6572,17 @@ test_metal_stencil_levels(MetalTest *t)
 		clip = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
 		p.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
 		cover = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
-		if (clip == nil || cover == nil || seed == nil || notEqual == nil || greaterEqual == nil || highBit == nil) {
+		if (ways[w].cut != CUT_NONE) {
+			/* (1.8 (46)) the cut's: f_args, no colour; its buffer holds the arguments already */
+			p.vertexFunction = [cutLib newFunctionWithName:@"v_rect"];
+			p.fragmentFunction = [cutLib newFunctionWithName:@"f_args"];
+			p.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+			writer = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+			args = [g_device newBufferWithBytes:drawn length:sizeof(drawn) options:MTLResourceStorageModeShared];
+		}
+		if (clip == nil || cover == nil || seed == nil || notEqual == nil || greaterEqual == nil || highBit == nil ||
+		    (ways[w].cut != CUT_NONE && (writer == nil || args == nil || indexBuffer == nil || keep == nil ||
+		    equalOne == nil))) {
 			[bad addObject:[NSString stringWithFormat:@"%s: a pipeline or a depth/stencil state was refused: %@",
 			    ways[w].name, error.localizedDescription ?: @"nil, no error"]];
 			continue;
@@ -6455,6 +6631,9 @@ test_metal_stencil_levels(MetalTest *t)
 				[e setFragmentBytes:red length:sizeof(red) atIndex:0];
 				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 			}
+			if (ways[w].cut != CUT_NONE) {
+				stencil_levels_cut(e, ways[w].cut, clip, writer, keep, args, indexBuffer);   /* (1.8 (46)) */
+			}
 			if (last) {
 				/* 3: green everywhere 2 >= (s & 0x7f); 4: blue where the high bit is set; 5: the not-equal state
 				 * again, reference 2, magenta over the bottom left -- where 2 is stored now: nothing */
@@ -6500,14 +6679,48 @@ test_metal_stencil_levels(MetalTest *t)
 				}
 			}
 		}
-		if (wrong == 0) {
-			[good addObject:@(ways[w].name)];
-		} else {
+		if (wrong != 0) {
 			const unsigned char *q = px + first * 4;
 
 			[bad addObject:[NSString stringWithFormat:@"%s: %u pixels wrong, the first (%d,%d) BGRA %u %u %u %u",
 			    ways[w].name, wrong, first % TS, first / TS, q[0], q[1], q[2], q[3]]];
+			continue;
 		}
+		if (ways[w].cut != CUT_NONE) {
+			/* (1.8 (46)) the edge check: the same pass uncut and cut, pixel for pixel */
+			unsigned char plain[TS * TS * 4], cut[TS * TS * 4];
+			unsigned partial = 0, differ = 0;
+			int at = -1;
+
+			if (!stencil_levels_edge(queue, clip, cover, writer, seed, keep, equalOne, args, indexBuffer, CUT_NONE,
+			    plain, &problem) || !stencil_levels_edge(queue, clip, cover, writer, seed, keep, equalOne, args,
+			    indexBuffer, ways[w].cut, cut, &problem)) {
+				[bad addObject:[NSString stringWithFormat:@"%s, the edge check: %@", ways[w].name, problem]];
+				continue;
+			}
+			for (unsigned i = 0; i < TS * TS; i++) {
+				partial += plain[i * 4 + 1] > 32 && plain[i * 4 + 1] < 224;
+				if (!px_near(cut + i * 4, plain[i * 4], plain[i * 4 + 1], plain[i * 4 + 2], plain[i * 4 + 3], 8)) {
+					differ++;
+					if (at < 0) {
+						at = (int)i;
+					}
+				}
+			}
+			if (differ != 0) {
+				[bad addObject:[NSString stringWithFormat:@"%s: the diagonal edge cut differs from it uncut in %u "
+				    "pixels, the first (%d,%d) green %u where uncut %u (%u pixels partly covered uncut)",
+				    ways[w].name, differ, at % TS, at / TS, cut[at * 4 + 1], plain[at * 4 + 1], partial]];
+				continue;
+			}
+			if (partial == 0) {
+				[bad addObject:[NSString stringWithFormat:@"%s: the diagonal edge has no partly covered pixels even "
+				    "uncut (4 samples should make the diagonal's pixels half green), so the check says nothing",
+				    ways[w].name]];
+				continue;
+			}
+		}
+		[good addObject:@(ways[w].name)];
 	}
 	if (bad.count == 0) {
 		[t pass:@"Maps' tile-level stencil (not-equal / greater-or-equal on 0x7f, equal on 0x80, the reference changed "
@@ -6516,6 +6729,364 @@ test_metal_stencil_levels(MetalTest *t)
 		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], good.count ? [NSString stringWithFormat:@" (right: %@)",
 		    [good componentsJoinedByString:@"; "]] : @""];
 	}
+}
+
+/*
+ * metal.stencil.ref (1.8 (46); hakios-alioth #11): the stencil reference as Metal takes it. One 1x pass, a 64x64
+ * BGRA8 target and a Depth32Float_Stencil8 cleared to stencil 5, every edge on a pixel boundary.
+ *   - Top: a reference above 255 is CLAMPED to 255 (Apple's GPUs, measured by metal2vulkan), not masked to its low
+ *     byte. Top left: written (Replace) with reference 259, then blue where Equal 255 -- clamped, it holds 255; masked,
+ *     3. Top right: written with 255, then red where Equal 259 (read mask 0xff) -- clamped, 259 is 255; masked, 3.
+ *   - Bottom: -setStencilFrontReferenceValue:backReferenceValue: with ONE descriptor for both faces (Equal, Keep):
+ *     four columns, quads drawn counter-clockwise (front-facing: the winding is set so) and clockwise (back-facing):
+ *     front with references (5, 7): drawn; back with (5, 7): not; front with (7, 5): not; back with (7, 5): drawn.
+ *     Green, black, black, green.
+ */
+static void
+test_metal_stencil_ref(MetalTest *t)
+{
+	enum { TS = 64 };
+	/* (each rect is (x0, y0, x1, y1); v_rect's quads go counter-clockwise, and clockwise with x0 and x1 exchanged) */
+	static const float topLeft[4] = { -1, 0, 0, 1 }, topRight[4] = { 0, 0, 1, 1 }, red[4] = { 1, 0, 0, 1 },
+	    blue[4] = { 0, 0, 1, 1 }, green[4] = { 0, 1, 0, 1 };
+	static const float columns[4][4] = {
+		{ -1, -1, -0.5f, 0 },       /* front, (5, 7) */
+		{ 0, -1, -0.5f, 0 },        /* back, (5, 7) */
+		{ 0, -1, 0.5f, 0 },         /* front, (7, 5) */
+		{ 1, -1, 0.5f, 0 },         /* back, (7, 5) */
+	};
+	static const BOOL wanted[4] = { YES, NO, NO, YES };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:TS height:TS mipmapped:NO];
+	MTLTextureDescriptor *zd = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:TS height:TS mipmapped:NO];
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+	NSError *error = nil;
+	NSString *problem = nil;
+	id<MTLLibrary> lib;
+	id<MTLRenderPipelineState> clip, cover;
+	id<MTLDepthStencilState> replace, equal;
+	id<MTLTexture> colour, zs;
+	id<MTLCommandBuffer> b;
+	id<MTLRenderCommandEncoder> e;
+	unsigned char px[TS * TS * 4];
+	BOOL drawn[4], topLeftBlue, topRightRed;
+	unsigned wrong = 0;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((lib = [g_device newLibraryWithSource:kTargetSource options:nil error:&error]) == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	zd.storageMode = MTLStorageModePrivate;
+	zd.usage = MTLTextureUsageRenderTarget;
+	colour = [g_device newTextureWithDescriptor:cd];
+	zs = [g_device newTextureWithDescriptor:zd];
+	p.vertexFunction = [lib newFunctionWithName:@"v_rect"];
+	p.fragmentFunction = [lib newFunctionWithName:@"f_paint"];
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+	clip = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+	p.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+	cover = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+	dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+	dd.frontFaceStencil.readMask = 0xff;
+	dd.frontFaceStencil.writeMask = 0xff;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	replace = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+	dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationKeep;
+	dd.frontFaceStencil.writeMask = 0;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	equal = [g_device newDepthStencilStateWithDescriptor:dd];
+	if (colour == nil || zs == nil || clip == nil || cover == nil || replace == nil || equal == nil) {
+		[t fail:@"a texture, pipeline or depth/stencil state was not made: %@",
+		    error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	d.colorAttachments[0].texture = colour;
+	d.colorAttachments[0].loadAction = MTLLoadActionClear;
+	d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	d.colorAttachments[0].storeAction = MTLStoreActionStore;
+	d.depthAttachment.texture = zs;
+	d.depthAttachment.loadAction = MTLLoadActionClear;
+	d.depthAttachment.clearDepth = 1.0;
+	d.depthAttachment.storeAction = MTLStoreActionDontCare;
+	d.stencilAttachment.texture = zs;
+	d.stencilAttachment.loadAction = MTLLoadActionClear;
+	d.stencilAttachment.clearStencil = 5;
+	d.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	b = [[g_device newCommandQueue] commandBuffer];
+	e = [b renderCommandEncoderWithDescriptor:d];
+	[e setFrontFacingWinding:MTLWindingCounterClockwise];
+	[e setCullMode:MTLCullModeNone];
+	/* top left 259 (held as 255), top right 255, no colour */
+	[e setRenderPipelineState:clip];
+	[e setDepthStencilState:replace];
+	[e setFragmentBytes:blue length:sizeof(blue) atIndex:0];
+	[e setStencilReferenceValue:259];
+	[e setVertexBytes:topLeft length:sizeof(topLeft) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[e setStencilReferenceValue:255];
+	[e setVertexBytes:topRight length:sizeof(topRight) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	/* blue top left where 255 is; red top right where 259 is (255) */
+	[e setRenderPipelineState:cover];
+	[e setDepthStencilState:equal];
+	[e setStencilReferenceValue:255];
+	[e setVertexBytes:topLeft length:sizeof(topLeft) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[e setStencilReferenceValue:259];
+	[e setFragmentBytes:red length:sizeof(red) atIndex:0];
+	[e setVertexBytes:topRight length:sizeof(topRight) atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	/* the bottom's columns, green where each face's reference is the 5 cleared there */
+	[e setFragmentBytes:green length:sizeof(green) atIndex:0];
+	for (unsigned c = 0; c < 4; c++) {
+		if (c == 0) {
+			[e setStencilFrontReferenceValue:5 backReferenceValue:7];
+		} else if (c == 2) {
+			[e setStencilFrontReferenceValue:7 backReferenceValue:5];
+		}
+		[e setVertexBytes:columns[c] length:sizeof(columns[c]) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	}
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	[colour getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+	/* (BGRA bytes) each region by its middle pixel, and every pixel off its region's edges against it */
+	topLeftBlue = px_near(px + ((TS / 4) * TS + TS / 4) * 4, 255, 0, 0, 255, 2);
+	topRightRed = px_near(px + ((TS / 4) * TS + 3 * TS / 4) * 4, 0, 0, 255, 255, 2);
+	for (unsigned c = 0; c < 4; c++) {
+		drawn[c] = px_near(px + ((3 * TS / 4) * TS + c * (TS / 4) + TS / 8) * 4, 0, 255, 0, 255, 2);
+	}
+	for (unsigned y = 0; y < TS; y++) {
+		for (unsigned x = 0; x < TS; x++) {
+			const unsigned char *q = px + (y * TS + x) * 4;
+			BOOL top = y < TS / 2, ok;
+
+			if (y == TS / 2 - 1 || y == TS / 2 || (x % (TS / 4) == 0 && x != 0) || x % (TS / 4) == TS / 4 - 1) {
+				continue;   /* (the rows and columns at the regions' edges are left alone) */
+			}
+			if (top && x < TS / 2) {
+				ok = topLeftBlue ? px_near(q, 255, 0, 0, 255, 2) : px_near(q, 0, 0, 0, 255, 2);
+			} else if (top) {
+				ok = topRightRed ? px_near(q, 0, 0, 255, 255, 2) : px_near(q, 0, 0, 0, 255, 2);
+			} else {
+				ok = drawn[x / (TS / 4)] ? px_near(q, 0, 255, 0, 255, 2) : px_near(q, 0, 0, 0, 255, 2);
+			}
+			wrong += !ok;
+		}
+	}
+	if (!topLeftBlue) {
+		[bad addObject:@"top left, written with reference 259, is not 255 (masked to the low byte it is 3)"];
+	}
+	if (!topRightRed) {
+		[bad addObject:@"top right: Equal with reference 259 does not pass on 255 (masked to the low byte it is 3)"];
+	}
+	if (drawn[0] != wanted[0] || drawn[1] != wanted[1] || drawn[2] != wanted[2] || drawn[3] != wanted[3]) {
+		BOOL frontOnly = drawn[0] && drawn[1] && !drawn[2] && !drawn[3];
+		BOOL swapped = !drawn[0] && drawn[1] && drawn[2] && !drawn[3];
+
+		[bad addObject:[NSString stringWithFormat:@"the bottom's columns drawn %s %s %s %s where yes no no yes was "
+		    "wanted (front (5, 7), back (5, 7), front (7, 5), back (7, 5))%@", drawn[0] ? "yes" : "no",
+		    drawn[1] ? "yes" : "no", drawn[2] ? "yes" : "no", drawn[3] ? "yes" : "no",
+		    frontOnly ? @": back faces were tested against the FRONT reference" :
+		    swapped ? @": the faces came out the other way round (the winding taken in the other sense)" : @""]];
+	}
+	if (wrong != 0 && bad.count == 0) {
+		[bad addObject:[NSString stringWithFormat:@"%u pixels differ from their region's middle", wrong]];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"a stencil reference of 259 written and tested as 255 (clamped), and one descriptor for both faces "
+	    "tested against the front reference by front faces and the back one by back faces"];
+}
+
+/*
+ * metal.fresh.contents (1.8 (46); hakios-alioth #11): what a new resource holds before anything writes it. Apple's
+ * are zeros (measured: metal2vulkan's fresh_contents). On the K40 port memory comes back from earlier owners --
+ * freedreno's buffer cache, the kernel's kept buffers -- with their contents, and Yamanote Rush showed wrong strips at
+ * a scene's start that went away by themselves. Six rounds of: a 64x64 RGBA8 render target cleared to a colour and
+ * let go, then a new one of its shape read with -getBytes: before any write; and a 16 KB buffer filled with 0xA5 and
+ * let go, then a new one of its length read. Then a fresh render target sampled (read()) by a draw before anything was
+ * drawn into it, after one of its shape was drawn and let go. Want zeros everywhere.
+ */
+static NSString *const kFreshSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct V { float4 p [[position]]; };\n"
+"vertex V v_full(uint i [[vertex_id]]) {\n"
+"    float2 c[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+"    V o; o.p = float4(c[i], 0.0, 1.0); return o;\n"
+"}\n"
+"fragment float4 f_read(V in [[stage_in]], texture2d<float> s [[texture(0)]]) {\n"
+"    return s.read(uint2(in.p.xy));\n"
+"}\n";
+
+/* the first non-zero byte of n, its index in *at; 0 when all are zero, else how many are not */
+static unsigned
+nonzero_bytes(const unsigned char *bytes, size_t n, size_t *at)
+{
+	unsigned count = 0;
+
+	for (size_t i = 0; i < n; i++) {
+		if (bytes[i] != 0 && count++ == 0) {
+			*at = i;
+		}
+	}
+	return count;
+}
+
+static void
+test_metal_fresh_contents(MetalTest *t)
+{
+	enum { TS = 64, ROUNDS = 6, BYTES = TS * TS * 4 };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:TS height:TS mipmapped:NO];
+	unsigned char px[BYTES];
+	unsigned textures = 0, buffers = 0;
+	NSString *firstTexture = nil, *firstBuffer = nil;
+	NSError *error = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	for (unsigned r = 0; r < ROUNDS; r++) {
+		NSString *problem = nil;
+		size_t at = 0;
+		unsigned n;
+
+		/* drawn and filled, then let go with their command buffer (the pool) */
+		@autoreleasepool {
+			id<MTLTexture> used = [g_device newTextureWithDescriptor:td];
+			id<MTLBuffer> filled = [g_device newBufferWithLength:BYTES options:MTLResourceStorageModeShared];
+
+			if (used == nil || filled == nil || !clear_texture(used, MTLClearColorMake(0.65, 0.2, 0.9, 1.0),
+			    &problem)) {
+				[bad addObject:[NSString stringWithFormat:@"round %u: %@", r + 1, problem ?: @"a texture or a "
+				    "buffer was not made"]];
+				break;
+			}
+			memset(filled.contents, 0xa5, BYTES);
+		}
+		@autoreleasepool {
+			id<MTLTexture> fresh = [g_device newTextureWithDescriptor:td];
+			id<MTLBuffer> next = [g_device newBufferWithLength:BYTES options:MTLResourceStorageModeShared];
+
+			if (fresh == nil || next == nil) {
+				[bad addObject:[NSString stringWithFormat:@"round %u: a new texture or buffer was not made", r + 1]];
+				break;
+			}
+			memset(px, 0x5a, sizeof(px));   /* (so that a read that writes nothing is not zeros either) */
+			[fresh getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+			if ((n = nonzero_bytes(px, BYTES, &at)) != 0) {
+				textures++;
+				if (firstTexture == nil) {
+					firstTexture = [NSString stringWithFormat:@"round %u: %u of %u bytes not zero, the first "
+					    "at (%zu,%zu) RGBA %u %u %u %u", r + 1, n, (unsigned)BYTES, (at / 4) % TS, (at / 4) / TS,
+					    px[at & ~(size_t)3], px[(at & ~(size_t)3) + 1], px[(at & ~(size_t)3) + 2],
+					    px[(at & ~(size_t)3) + 3]];
+				}
+			}
+			if ((n = nonzero_bytes(next.contents, BYTES, &at)) != 0) {
+				buffers++;
+				if (firstBuffer == nil) {
+					firstBuffer = [NSString stringWithFormat:@"round %u: %u of %u bytes not zero, the first at "
+					    "%zu: 0x%02x", r + 1, n, (unsigned)BYTES, at, ((const unsigned char *)next.contents)[at]];
+				}
+			}
+		}
+	}
+	if (textures != 0) {
+		[bad addObject:[NSString stringWithFormat:@"a new texture read with -getBytes: was not zeros in %u of %u "
+		    "rounds (%@)", textures, ROUNDS, firstTexture]];
+	}
+	if (buffers != 0) {
+		[bad addObject:[NSString stringWithFormat:@"a new buffer was not zeros in %u of %u rounds (%@)", buffers,
+		    ROUNDS, firstBuffer]];
+	}
+
+	/* a fresh render target sampled before it is drawn, after one of its shape was drawn and let go */
+	@autoreleasepool {
+		NSString *problem = nil;
+
+		@autoreleasepool {
+			id<MTLTexture> used = [g_device newTextureWithDescriptor:td];
+
+			if (used == nil || !clear_texture(used, MTLClearColorMake(0.65, 0.2, 0.9, 1.0), &problem)) {
+				[bad addObject:[NSString stringWithFormat:@"sampled: %@", problem ?: @"no texture"]];
+			}
+		}
+		id<MTLTexture> fresh = [g_device newTextureWithDescriptor:td];
+		id<MTLTexture> target = [g_device newTextureWithDescriptor:td];
+		id<MTLLibrary> lib = [g_device newLibraryWithSource:kFreshSource options:nil error:&error];
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderPipelineState> reader = nil;
+		size_t at = 0;
+		unsigned n;
+
+		if (lib != nil) {
+			p.vertexFunction = [lib newFunctionWithName:@"v_full"];
+			p.fragmentFunction = [lib newFunctionWithName:@"f_read"];
+			p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+			reader = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+		}
+		if (fresh == nil || target == nil || reader == nil) {
+			[bad addObject:[NSString stringWithFormat:@"sampled: a texture or the pipeline was not made: %@",
+			    error.localizedDescription ?: @"nil, no error"]];
+		} else {
+			id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+			id<MTLRenderCommandEncoder> e;
+
+			d.colorAttachments[0].texture = target;
+			d.colorAttachments[0].loadAction = MTLLoadActionClear;
+			d.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.5, 0.5, 0.5);
+			d.colorAttachments[0].storeAction = MTLStoreActionStore;
+			e = [b renderCommandEncoderWithDescriptor:d];
+			[e setRenderPipelineState:reader];
+			[e setFragmentTexture:fresh atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[e endEncoding];
+			if (!finish(b, &problem)) {
+				[bad addObject:[NSString stringWithFormat:@"sampled: %@", problem]];
+			} else {
+				[target getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+				if ((n = nonzero_bytes(px, BYTES, &at)) != 0) {
+					[bad addObject:[NSString stringWithFormat:@"a fresh render target sampled before it was drawn "
+					    "read as %u non-zero bytes of %u, the first at (%zu,%zu) RGBA %u %u %u %u", n,
+					    (unsigned)BYTES, (at / 4) % TS, (at / 4) / TS, px[at & ~(size_t)3],
+					    px[(at & ~(size_t)3) + 1], px[(at & ~(size_t)3) + 2], px[(at & ~(size_t)3) + 3]]];
+				}
+			}
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"zeros: %u new 64x64 RGBA8 textures read with -getBytes: and %u new 16 KB buffers, each after one of its "
+	    "shape was written and let go, and a fresh render target sampled before it was drawn", ROUNDS, ROUNDS];
 }
 
 static NSString *const kRestartSource = @
@@ -13407,6 +13978,8 @@ static const struct {
 	{ "metal.cvtexture", test_metal_cvtexture },
 	{ "metal.msaa.stencil", test_metal_msaa_stencil },
 	{ "metal.stencil.levels", test_metal_stencil_levels },
+	{ "metal.stencil.ref", test_metal_stencil_ref },
+	{ "metal.fresh.contents", test_metal_fresh_contents },
 	{ "metal.restart", test_metal_restart },
 	{ "metal.enqueue", test_metal_enqueue },
 	{ "metal.status", test_metal_status },
