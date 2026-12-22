@@ -6304,6 +6304,220 @@ test_metal_msaa_stencil(MetalTest *t)
 	}
 }
 
+/*
+ * metal.stencil.levels (1.8 (45); hakios-alioth #11): the stencil Apple Maps uses to keep one level of its satellite tiles
+ * off another -- not-equal and greater-or-equal against a reference, with read mask 0x7f and write mask 0xff, and an
+ * equal on the high bit alone (read mask 0x80, write mask 0), the reference changing between draws -- drawn into a 4x
+ * multisampled pass with Depth32Float_Stencil8, as Maps does. On the K40 port Maps' coarser level came through the
+ * stencil in triangles. The same sequence in four ways: one memoryless pass (Maps'); two passes with the stencil (and
+ * the colour) stored and loaded between them -- the round trip a pass split partway takes on a tiling GPU -- at 4x, at
+ * 1x, and with Stencil8. Every edge is on a pixel boundary, so every sample of a pixel agrees: the resolved colour is
+ * exact. Want: blue top left, red top right, green below.
+ */
+static void
+test_metal_stencil_levels(MetalTest *t)
+{
+	enum { TS = 64 };
+	static const struct { const char *name; MTLPixelFormat zf; unsigned samples; BOOL split; } ways[] = {
+		{ "one memoryless 4x pass, Depth32Float_Stencil8", MTLPixelFormatDepth32Float_Stencil8, 4, NO },
+		{ "two 4x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 4, YES },
+		{ "two 1x passes, Depth32Float_Stencil8 stored and loaded", MTLPixelFormatDepth32Float_Stencil8, 1, YES },
+		{ "two 4x passes, Stencil8 stored and loaded", MTLPixelFormatStencil8, 4, YES },
+	};
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	NSError *error = nil;
+	id<MTLLibrary> lib;
+	id<MTLCommandQueue> queue;
+	id<MTLDepthStencilState> seed, notEqual, greaterEqual, highBit;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((lib = [g_device newLibraryWithSource:kTargetSource options:nil error:&error]) == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionAlways;
+	dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+	dd.frontFaceStencil.readMask = 0xff;
+	dd.frontFaceStencil.writeMask = 0xff;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	seed = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionNotEqual;
+	dd.frontFaceStencil.readMask = 0x7f;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	notEqual = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionGreaterEqual;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	greaterEqual = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+	dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationKeep;
+	dd.frontFaceStencil.readMask = 0x80;
+	dd.frontFaceStencil.writeMask = 0;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	highBit = [g_device newDepthStencilStateWithDescriptor:dd];
+	for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]); w++) {
+		MTLPixelFormat zf = ways[w].zf;
+		BOOL depth = zf == MTLPixelFormatDepth32Float_Stencil8, msaa = ways[w].samples > 1, split = ways[w].split;
+		MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:TS height:TS mipmapped:NO];
+		MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:TS height:TS mipmapped:NO];
+		MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:zf width:TS height:TS
+		    mipmapped:NO];
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		id<MTLRenderPipelineState> clip, cover;
+		id<MTLTexture> colour = nil, resolved, zs;
+		id<MTLCommandBuffer> b;
+		NSString *problem = nil;
+		unsigned char px[TS * TS * 4];
+		unsigned wrong = 0;
+		int first = -1;
+
+		rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		resolved = [g_device newTextureWithDescriptor:rd];
+		if (msaa) {
+			cd.textureType = MTLTextureType2DMultisample;
+			cd.sampleCount = ways[w].samples;
+			cd.storageMode = split ? MTLStorageModePrivate : MTLStorageModeMemoryless;
+			cd.usage = MTLTextureUsageRenderTarget;
+			colour = [g_device newTextureWithDescriptor:cd];
+			zd.textureType = MTLTextureType2DMultisample;
+			zd.sampleCount = ways[w].samples;
+		}
+		zd.storageMode = split ? MTLStorageModePrivate : MTLStorageModeMemoryless;
+		zd.usage = MTLTextureUsageRenderTarget;
+		zs = [g_device newTextureWithDescriptor:zd];
+		if (resolved == nil || zs == nil || (msaa && colour == nil)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: a texture was not made", ways[w].name]];
+			continue;
+		}
+		p.vertexFunction = [lib newFunctionWithName:@"v_rect"];
+		p.fragmentFunction = [lib newFunctionWithName:@"f_paint"];
+		p.rasterSampleCount = ways[w].samples;
+		p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		p.depthAttachmentPixelFormat = depth ? zf : MTLPixelFormatInvalid;
+		p.stencilAttachmentPixelFormat = zf;
+		p.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+		clip = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+		p.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+		cover = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+		if (clip == nil || cover == nil || seed == nil || notEqual == nil || greaterEqual == nil || highBit == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: a pipeline or a depth/stencil state was refused: %@",
+			    ways[w].name, error.localizedDescription ?: @"nil, no error"]];
+			continue;
+		}
+		b = [queue commandBuffer];
+		for (unsigned pass = 0; pass < (split ? 2u : 1u); pass++) {
+			MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+			BOOL last = !split || pass == 1;
+			id<MTLRenderCommandEncoder> e;
+			const float topLeft[4] = { -1, 0, 0, 1 }, top[4] = { -1, 0, 1, 1 }, all[4] = { -1, -1, 1, 1 },
+			    bottomLeft[4] = { -1, -1, 0, 0 }, red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 },
+			    blue[4] = { 0, 0, 1, 1 }, magenta[4] = { 1, 0, 1, 1 };
+
+			d.colorAttachments[0].texture = msaa ? colour : resolved;
+			d.colorAttachments[0].loadAction = pass == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+			d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+			if (msaa) {
+				d.colorAttachments[0].resolveTexture = resolved;
+				d.colorAttachments[0].storeAction = last ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+			} else {
+				d.colorAttachments[0].storeAction = MTLStoreActionStore;
+			}
+			if (depth) {
+				d.depthAttachment.texture = zs;
+				d.depthAttachment.loadAction = pass == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+				d.depthAttachment.clearDepth = 1.0;
+				d.depthAttachment.storeAction = last ? MTLStoreActionDontCare : MTLStoreActionStore;
+			}
+			d.stencilAttachment.texture = zs;
+			d.stencilAttachment.loadAction = pass == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+			d.stencilAttachment.clearStencil = 0;
+			d.stencilAttachment.storeAction = last ? MTLStoreActionDontCare : MTLStoreActionStore;
+			e = [b renderCommandEncoderWithDescriptor:d];
+			if (pass == 0) {
+				/* 1: 0x83 into the top left, no colour; 2: red over the top half where (s & 0x7f) != 3 */
+				[e setRenderPipelineState:clip];
+				[e setDepthStencilState:seed];
+				[e setStencilReferenceValue:0x83];
+				[e setVertexBytes:topLeft length:sizeof(topLeft) atIndex:0];
+				[e setFragmentBytes:blue length:sizeof(blue) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+				[e setRenderPipelineState:cover];
+				[e setDepthStencilState:notEqual];
+				[e setStencilReferenceValue:3];
+				[e setVertexBytes:top length:sizeof(top) atIndex:0];
+				[e setFragmentBytes:red length:sizeof(red) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			}
+			if (last) {
+				/* 3: green everywhere 2 >= (s & 0x7f); 4: blue where the high bit is set; 5: the not-equal state
+				 * again, reference 2, magenta over the bottom left -- where 2 is stored now: nothing */
+				[e setRenderPipelineState:cover];
+				[e setDepthStencilState:greaterEqual];
+				[e setStencilReferenceValue:2];
+				[e setVertexBytes:all length:sizeof(all) atIndex:0];
+				[e setFragmentBytes:green length:sizeof(green) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+				[e setDepthStencilState:highBit];
+				[e setStencilReferenceValue:128];
+				[e setFragmentBytes:blue length:sizeof(blue) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+				[e setDepthStencilState:notEqual];
+				[e setStencilReferenceValue:2];
+				[e setVertexBytes:bottomLeft length:sizeof(bottomLeft) atIndex:0];
+				[e setFragmentBytes:magenta length:sizeof(magenta) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			}
+			[e endEncoding];
+		}
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", ways[w].name, problem]];
+			continue;
+		}
+		[resolved getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+		for (unsigned y = 0; y < TS; y++) {
+			for (unsigned x = 0; x < TS; x++) {
+				const unsigned char *q = px + (y * TS + x) * 4;
+				BOOL ok;
+
+				if (x == TS / 2 - 1 || x == TS / 2 || y == TS / 2 - 1 || y == TS / 2) {
+					continue;   /* (the rows and columns at the quadrants' edges are left alone) */
+				}
+				/* (BGRA bytes) row 0 is the top: blue top left, red top right, green below */
+				ok = y < TS / 2 ? (x < TS / 2 ? px_near(q, 255, 0, 0, 255, 2) : px_near(q, 0, 0, 255, 255, 2)) :
+				    px_near(q, 0, 255, 0, 255, 2);
+				if (!ok) {
+					wrong++;
+					if (first < 0) {
+						first = (int)(y * TS + x);
+					}
+				}
+			}
+		}
+		if (wrong == 0) {
+			[good addObject:@(ways[w].name)];
+		} else {
+			const unsigned char *q = px + first * 4;
+
+			[bad addObject:[NSString stringWithFormat:@"%s: %u pixels wrong, the first (%d,%d) BGRA %u %u %u %u",
+			    ways[w].name, wrong, first % TS, first / TS, q[0], q[1], q[2], q[3]]];
+		}
+	}
+	if (bad.count == 0) {
+		[t pass:@"Maps' tile-level stencil (not-equal / greater-or-equal on 0x7f, equal on 0x80, the reference changed "
+		    "between draws) right in every way: %@", [good componentsJoinedByString:@"; "]];
+	} else {
+		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], good.count ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@"; "]] : @""];
+	}
+}
+
 static NSString *const kRestartSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -13192,6 +13406,7 @@ static const struct {
 	{ "mps.probe", test_mps_probe },
 	{ "metal.cvtexture", test_metal_cvtexture },
 	{ "metal.msaa.stencil", test_metal_msaa_stencil },
+	{ "metal.stencil.levels", test_metal_stencil_levels },
 	{ "metal.restart", test_metal_restart },
 	{ "metal.enqueue", test_metal_enqueue },
 	{ "metal.status", test_metal_status },
