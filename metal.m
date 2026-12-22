@@ -17002,6 +17002,260 @@ test_metal_varyings_names(MetalTest *t)
 }
 
 /*
+ * metal.msaa.bins (1.8 (49), 2026-12-23): Yamanote Rush's second scene pass as the game draws it, at the sizes its
+ * dynamic resolution went through: a 4x RG11B10Float colour and nothing else (no depth, no stencil), cleared, one
+ * draw over the whole target, stored MultisampleResolve into a one-sample RG11B10Float (the game's own, as the port's
+ * trace of it shows: cleared, one draw, resolved). The game's strips of its first seconds: thin bands of 16x4 blocks
+ * of other pixels at the same rows of its picture, every 384 rows at 886x1918 and every 256 at 779x1688, gone once it
+ * settled at 673x1458. The K40 port's driver under Metal (freedreno) draws such a pass a bin of GMEM at a time and
+ * lets a bin fill the whole GMEM, the A650's 1,179,648 bytes: 5x5 bins of 192x384 at 886x1918 (192 x 384 x 4 samples
+ * x 4 bytes), 3x7 of 288x256 at 779x1688 (the same bytes), 4x4 of 192x368 at 673x1458 (1,130,496). But the CCU keeps
+ * its colour cache in the GMEM's last 48 KB (from 1,130,496), and a format without an event blit, as RG11B10Float
+ * is, is resolved by the 2D engine (fd6_resolve_tile), which writes through that cache: the last 48 KB of a bin that
+ * fills the GMEM -- its last 16 rows at 192 wide, the last 10.7 at 288 -- are written over before they are read.
+ * Each pixel is drawn in a colour of its own (mb_code: x's and y's low 8 bits in red and green, a 6-bit mantissa in
+ * one of four octaves, 0.25-4; their high bits in blue, 0.5-2; every value exact in RG11B10Float, no two pixels below
+ * 1024x2048 alike), so a block from anywhere else is wrong in every pixel and a wrong pixel names the one whose colour
+ * it holds. The resolve copied out by a blit, every pixel against its word (a step off in a channel -- rounding, not
+ * a block out of place -- right, but said in a note); the rows wrong said as ranges, with how many pixels: where the
+ * bins fill the GMEM, the last rows of every bin (368-383, 752-767, ... at 886x1918). 673x1458 is the control. (On
+ * the port: fd6-gmem-ccu.patch ends the bins where the cache begins, on by default; boot-arg metal_gmem_ccu=0 takes
+ * it away. hakios-alioth w23-gmemccu.)
+ */
+static NSString *const kMsaaBinsSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.msaa.bins: one triangle over the whole target, each pixel in a colour of its own ---- */\n"
+"vertex float4 mb_v(uint v [[vertex_id]])\n"
+"{\n"
+"    return float4(v == 1u ? 3.0 : -1.0, v == 2u ? 3.0 : -1.0, 0.0, 1.0);\n"
+"}\n"
+"/* the app's mb_code: x's (y's) low 8 bits as 1 + the low 6 / 64, times 0.25, 0.5, 1 or 2 by the next 2 */\n"
+"float mb_low(uint v)\n"
+"{\n"
+"    return (1.0 + float(v & 63u) / 64.0) * float(1u << ((v >> 6) & 3u)) * 0.25;\n"
+"}\n"
+"fragment float4 mb_f(float4 pos [[position]])\n"
+"{\n"
+"    uint x = uint(pos.x), y = uint(pos.y), n = ((x >> 8) + (y >> 8) * 4u) * 2u;\n"
+"    return float4(mb_low(x), mb_low(y), (1.0 + float(n & 31u) / 32.0) * (n >= 32u ? 1.0 : 0.5), 1.0);\n"
+"}\n";
+
+/* the sizes: the two the game's strips were seen at, then the control; mb_code tells every pixel apart below
+   MB_MAX_W x MB_MAX_H */
+enum { MB_SIZES = 3, MB_MAX_W = 1024, MB_MAX_H = 2048 };
+static const unsigned kMbSizes[MB_SIZES][2] = { { 886, 1918 }, { 779, 1688 }, { 673, 1458 } };
+
+/* the clear: exact in RG11B10Float and no pixel's colour (MB_CLEAR its word) */
+static const double kMbClear[3] = { 0.0625, 0.125, 0.1875 };
+#define MB_CLEAR        (704u | (768u << 11) | (400u << 22))
+
+/*
+ * Pixel (x, y)'s RG11B10Float word as mb_f draws it: red 832 + (x & 255) -- an 11-bit float of exponent 13-16 (0.25
+ * to 4), x's low 6 bits its mantissa --, green the same of y, blue 448 + 2 ((x >> 8) + 4 (y >> 8)) -- a 10-bit float
+ * of exponent 14 or 15 (0.5 to 2), every other one, so that no two pixels' blues are a step apart.
+ */
+static uint32_t
+mb_code(unsigned x, unsigned y)
+{
+	return (832u + (x & 255)) | ((832u + (y & 255)) << 11) | ((448u + 2 * ((x >> 8) + 4 * (y >> 8))) << 22);
+}
+
+/* the pixel of a w x h target whose mb_code a word is, in *x and *y; NO when it is no pixel's */
+static BOOL
+mb_pixel(uint32_t word, unsigned w, unsigned h, unsigned *x, unsigned *y)
+{
+	const unsigned r = word & 0x7ff, g = (word >> 11) & 0x7ff, b = word >> 22;
+
+	if (r < 832 || r >= 1088 || g < 832 || g >= 1088 || b < 448 || b >= 512 || (b & 1) != 0) {
+		return NO;
+	}
+	*x = r - 832 + 256 * (((b - 448) / 2) & 3);
+	*y = g - 832 + 256 * (((b - 448) / 2) >> 2);
+	return *x < w && *y < h;
+}
+
+/* got within a step of want in every channel: each field at most one apart, the next value up or down */
+static BOOL
+mb_step(uint32_t got, uint32_t want)
+{
+	static const unsigned shift[3] = { 0, 11, 22 }, mask[3] = { 0x7ff, 0x7ff, 0x3ff };
+
+	for (unsigned c = 0; c < 3; c++) {
+		if (abs((int)((got >> shift[c]) & mask[c]) - (int)((want >> shift[c]) & mask[c])) > 1) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+/* what a wrong word holds: another pixel's colour, the clear's, or neither */
+static NSString *
+mb_whose(uint32_t word, unsigned w, unsigned h)
+{
+	unsigned x, y;
+
+	if (mb_pixel(word, w, h, &x, &y)) {
+		return [NSString stringWithFormat:@"the colour of (%u,%u)", x, y];
+	}
+	return word == MB_CLEAR ? @"the clear colour" : @"no pixel's colour";
+}
+
+/*
+ * One size of metal.msaa.bins: the 4x target and its resolve made, cleared, drawn, resolved and copied out in one
+ * command buffer (waited for at most 10 s: *hung), every pixel against mb_code. nil when every pixel is right, else
+ * what was wrong: the rows as ranges, how many pixels, how many of them hold another pixel's colour, the first. *near
+ * counts the pixels a step off (right). All it made is let go before it returns.
+ */
+static NSString *
+mb_size(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipe, unsigned w, unsigned h, unsigned *near,
+    BOOL *hung)
+{
+	static unsigned char rows[MB_MAX_H];
+
+	@autoreleasepool {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+		    width:w height:h mipmapped:NO];
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLBuffer> back = [g_device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+		id<MTLTexture> samples, resolve;
+		id<MTLCommandBuffer> b;
+		id<MTLRenderCommandEncoder> e;
+		id<MTLBlitCommandEncoder> blit;
+		const uint32_t *px;
+		unsigned wrong = 0, others = 0, lines = 0;
+		NSString *problem = nil, *first = nil;
+
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		resolve = [g_device newTextureWithDescriptor:d];
+		d.textureType = MTLTextureType2DMultisample;
+		d.sampleCount = 4;
+		d.usage = MTLTextureUsageRenderTarget;
+		samples = [g_device newTextureWithDescriptor:d];
+		if (samples == nil || resolve == nil || back == nil) {
+			return [NSString stringWithFormat:@"a %ux%u target was not made", w, h];
+		}
+		p.colorAttachments[0].texture = samples;
+		p.colorAttachments[0].resolveTexture = resolve;
+		p.colorAttachments[0].loadAction = MTLLoadActionClear;
+		p.colorAttachments[0].clearColor = MTLClearColorMake(kMbClear[0], kMbClear[1], kMbClear[2], 1);
+		p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		b = [queue commandBuffer];
+		b.label = @"metal.msaa.bins";
+		e = [b renderCommandEncoderWithDescriptor:p];
+		e.label = [NSString stringWithFormat:@"%ux%u 4x, colour only", w, h];
+		[e setRenderPipelineState:pipe];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		blit = [b blitCommandEncoder];
+		[blit copyFromTexture:resolve sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(w, h, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:w * 4
+		    destinationBytesPerImage:w * h * 4];
+		[blit endEncoding];
+		if (!finish_within(@[ b ], 10, hung, &problem)) {
+			return problem;
+		}
+		px = back.contents;
+		memset(rows, 0, h);
+		for (unsigned y = 0; y < h; y++) {
+			for (unsigned x = 0; x < w; x++) {
+				const uint32_t got = px[y * w + x], want = mb_code(x, y);
+				unsigned ox, oy;
+
+				if (got == want) {
+					continue;
+				}
+				if (mb_step(got, want)) {
+					(*near)++;
+					continue;
+				}
+				others += mb_pixel(got, w, h, &ox, &oy);
+				lines += !rows[y];
+				rows[y] = 1;
+				if (wrong++ == 0) {
+					double g[3], v[3];
+
+					ui_rg11b10(got, g);
+					ui_rg11b10(want, v);
+					first = [NSString stringWithFormat:@"(%u,%u): R G B %.6g %.6g %.6g, not %.6g %.6g %.6g -- %@", x,
+					    y, g[0], g[1], g[2], v[0], v[1], v[2], mb_whose(got, w, h)];
+				}
+			}
+		}
+		if (wrong == 0) {
+			return nil;
+		}
+		return [NSString stringWithFormat:@"rows %@ wrong (%u rows, %u pixels, %u of them another pixel's colour); the "
+		    "first %@", mm_rows(rows, h), lines, wrong, others, first];
+	}
+}
+
+static void
+test_metal_msaa_bins(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kMsaaBinsSource, &cache);
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	id<MTLRenderPipelineState> pipe;
+	id<MTLCommandQueue> queue;
+	NSError *error = nil;
+	unsigned near = 0;
+	BOOL hung = NO;
+
+	if (lib == nil) {
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t skip:@"the device does not offer 4 samples"];
+		return;
+	}
+	p.label = @"mb_f";
+	p.vertexFunction = [lib newFunctionWithName:@"mb_v"];
+	p.fragmentFunction = [lib newFunctionWithName:@"mb_f"];
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+	p.rasterSampleCount = 4;
+	if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+		[t fail:@"no function %s", p.vertexFunction == nil ? "mb_v" : "mb_f"];
+		return;
+	}
+	if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		[t fail:@"the 4x RG11B10Float pipeline was refused: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned i = 0; i < MB_SIZES && !hung; i++) {
+		const unsigned w = kMbSizes[i][0], h = kMbSizes[i][1];
+		NSString *size = [NSString stringWithFormat:@"%ux%u%s", w, h, i + 1 == MB_SIZES ? " (the control)" : ""];
+		NSString *wrong = mb_size(queue, pipe, w, h, &near, &hung);
+
+		if (wrong == nil) {
+			[good addObject:size];
+		} else {
+			[bad addObject:[NSString stringWithFormat:@"%@: %@%@", size, wrong, hung && i + 1 < MB_SIZES ?
+			    @" (the sizes after it were not run)" : @""]];
+		}
+	}
+	if (near != 0) {
+		[t note:@"%u pixels a step off in a channel, counted right: rounding, not a block out of place", near];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@ (on the K40 port: freedreno lets a bin fill the whole GMEM -- 5x5 bins of 192x384 at 886x1918, "
+		    "3x7 of 288x256 at 779x1688, 1,179,648 bytes each; 673x1458's 4x4 of 192x368 stop short -- and a bin's "
+		    "last 48 KB lie under the CCU's colour cache, which the 2D engine's resolve of RG11B10Float writes "
+		    "through: the last rows of every bin; fd6-gmem-ccu.patch ends the bins where the cache begins, on by "
+		    "default; boot-arg metal_gmem_ccu=0 takes it away)", [bad componentsJoinedByString:@"; "], good.count != 0 ?
+		    [NSString stringWithFormat:@" (right: %@)", [good componentsJoinedByString:@", "]] : @""];
+		return;
+	}
+	[t pass:@"the game's 4x RG11B10Float colour-only pass (cleared, one draw over the whole target, MultisampleResolve "
+	    "into a one-sample RG11B10Float) right in every pixel at %@: no block out of place at a bin's edge", [good
+	    componentsJoinedByString:@", "]];
+}
+
+/*
  * metal.compute.skinning.frame (1.8 (47); opt-in, systemcheck://metal/skinning): the skinning kernel in Yamanote Rush's
  * frame, built up a step at a time until the GPU hangs. The game's hung command buffer (12-22): the skinning dispatch
  * first, then ~320 draws (150-185 of them YR/Toon; one the skinned hand, from the kernel's output), a pass that only
@@ -17464,6 +17718,8 @@ static const struct {
 	{ "metal.apple.packed.read", test_metal_apple_packed_read },
 	/* (build 48: Yamanote Rush's UI mask -- a fragment stage that skips a vertex output or orders them otherwise) */
 	{ "metal.varyings.names", test_metal_varyings_names },
+	/* (build 49: Yamanote Rush's strips -- a 4x colour-only pass whose bins fill the GMEM, every pixel checked) */
+	{ "metal.msaa.bins", test_metal_msaa_bins },
 	{ "metal.gputime", test_metal_gputime },
 	/* (build 47: last of the run, its waits bounded -- a GPU that hangs on it FAILs it, the application goes on) */
 	{ "metal.compute.skinning", test_metal_compute_skinning },

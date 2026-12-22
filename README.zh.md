@@ -87,6 +87,17 @@
     Rush 带 RectMask2D 的 UI/Default：vertex 阶段写 COLOR0、TEXCOORD0、TEXCOORD1、TEXCOORD2，fragment 阶段读 COLOR0、
     TEXCOORD0、TEXCOORD2。第二组换了声明顺序：vertex 阶段是 TEXCOORD0、5、1，fragment 阶段是 TEXCOORD0、1、5。每个值都
     不一样，所以读错时能看出读到的是哪个输出。
+- 从 1.8（build 49）起：
+  - `metal.msaa.bins` 照游戏的做法画 Yamanote Rush 的第二个场景 pass：只有一个 4x RG11B10Float 颜色目标（没有深度和
+    模板），先清除，再用一次绘制盖满整个目标，然后 resolve（MultisampleResolve）进一张单采样的 RG11B10Float 纹理。
+    尺寸有三个：886x1918 和 779x1688，游戏在最初几秒出现细横条时就是这两个尺寸；还有 673x1458，到这个尺寸横条就没了
+    （对照组）。每个像素都有自己独有的颜色（x 和 y 分散在红、绿、蓝里，每个值在 RG11B10Float 里都是精确的），所以从
+    别处来的一块像素每个像素都会错，读错的像素还能看出装的是哪个像素的颜色。每次 resolve 的每个像素都检查；失败时报告
+    是哪个尺寸、错的行（按区间）和错了多少像素。在 K40 移植版上，freedreno 让一个 bin 占满整个 GMEM（886x1918 是 5x5 个
+    192x384 的 bin，779x1688 是 3x7 个 288x256），这样的 bin 最后 48 KB 落在 CCU 的颜色缓存下面，而 2D 引擎 resolve
+    RG11B10Float 时正是经过这个缓存写的。这样的驱动在前两个尺寸会 FAIL：每个 bin 的最后几行都是错的（886x1918 是
+    368-383、752-767……；779x1688 是每 256 行的最后 11 行左右）。对照组在那里能通过，因为它的 bin（4x4 个 192x368）
+    停在缓存之前。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

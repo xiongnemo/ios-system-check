@@ -107,6 +107,19 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     TEXCOORD2, and the fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2. A second pair declares them in another
     order: TEXCOORD0, 5, 1 in the vertex stage and TEXCOORD0, 1, 5 in the fragment stage. Every value is different,
     so a wrong read names the output it came from.
+- Since 1.8 (build 49):
+  - `metal.msaa.bins` draws Yamanote Rush's second scene pass the way the game does: a 4x RG11B10Float colour target
+    and nothing else (no depth or stencil), cleared, one draw over the whole target, resolved (MultisampleResolve)
+    into a one-sample RG11B10Float texture. It does this at 886x1918 and 779x1688, the sizes at which the game showed
+    thin horizontal strips in its first seconds, and at 673x1458, where the strips were gone (the control). Every
+    pixel gets a colour of its own (x and y spread over red, green and blue, each value exact in RG11B10Float), so a
+    block of pixels from anywhere else is wrong in every pixel, and a wrong pixel says whose colour it holds. Every
+    pixel of each resolve is checked; a failure gives the size, the wrong rows as ranges, and how many pixels. On the
+    K40 port, freedreno lets a bin fill the whole GMEM (5x5 bins of 192x384 at 886x1918, 3x7 of 288x256 at
+    779x1688), and the last 48 KB of such a bin lie under the CCU's colour cache, which the 2D engine's resolve of
+    RG11B10Float writes through. A driver like that FAILs at the first two sizes: the last rows of every bin are wrong
+    (368-383, 752-767, ... at 886x1918; about the last 11 of every 256 at 779x1688). The control passes there,
+    because its bins (4x4 of 192x368) stop short of the cache.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
