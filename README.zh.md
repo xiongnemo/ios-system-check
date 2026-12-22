@@ -56,6 +56,25 @@
   - `metal.gputime`：六个已知工作量的命令缓冲区（大小交替），再加一个空的。它们的 `GPUStartTime`/`GPUEndTime` 要
     有序、不重叠、做了事的要大于 0，每个的时间要和工作量相称。K40 移植版的驱动报的是缓冲区完成的时刻，不是真正运行
     的时间，所以这个用例在那里预计会失败；它照实报告读到的数。
+- 从 1.8（build 47）起，Run 还按预期结果测试 Metal 功能，照着一个 Unity 游戏（Yamanote Rush）画的东西和 Apple
+  自己录下的答案来写：
+  - `metal.msaa.memory`：游戏的 4x 场景 pass，用它的尺寸 673x1458：RG11B10Float 加 Depth32Float_Stencil8，先清除并
+    resolve，再两次载入、在上面画、再 resolve，中间夹一个在载入的深度和模板上画的 4x BGRA8Unorm_sRGB pass。三种变体：
+    游戏自己的 store action、用 StoreAndMultisampleResolve 保留 4x 颜色、以及颜色换成 BGRA8Unorm_sRGB。每个 resolve
+    的每个像素都检查，错的行按区间报告。
+  - `metal.ui.text`：Unity 的 UI/Default 文字（A8 字模图集 64x64、512x1024、1024x1024，加 (1, 1, 1, 0) 再乘顶点颜色，
+    alpha 混合）画进 BGRA8Unorm_sRGB 和 RG11B10Float。然后在一个命令缓冲区里走完整条 UI 链：4x RG11B10Float 场景并
+    resolve；它的 443x959 副本；一块采样副本的磨砂面板；一条 1825x200 的 sRGB 横幅；面板上的文字。整条链画进
+    2048x1536 的 RGBA8Unorm 和 1080x2400 的 BGRA8Unorm_sRGB。
+  - `metal.apple.stencil.refs`、`metal.apple.stencil.masks`、`metal.apple.ds.copy`、`metal.apple.packed.read`：取自
+    [metal2vulkan](https://github.com/steelbrain/metal2vulkan) 一致性测试的四个用例，预期答案就是它录下的结果（Apple
+    M3 Max）：正反面模板参考值、模板读写掩码、Depth32Float_Stencil8 两个平面的复制、经过 swizzle 读取 16 位打包格式。
+  - `metal.compute.skinning`：Unity 的 GPU 蒙皮 kernel（每个顶点两根骨骼，顶点数来自常量缓冲区），以多种方式读回并
+    用来绘制。它排在最后，因为卡死在它上面的 GPU 会挡住后面的一切。每次等待最多 10 秒，所以卡死只让这个用例 FAIL，
+    应用继续运行。
+  - `metal.compute.skinning.frame` 只由 `systemcheck://metal/skinning` 启动。它把游戏的一帧一步一步搭起来：只有
+    kernel、kernel 加一次绘制、整帧（dispatch、300 次重绘制和上面的 4x pass）、先画 30 帧不带 kernel 再上整帧。遇到第一
+    个卡死的步骤就停下，报告走到了哪一步。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
@@ -118,7 +137,8 @@
   和计数的最后一个值。公式也写在 `scene.m`（`pattern_pixel`）里。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` 切到那个标签页，带
-  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://scene/pattern` 是上面的
+  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://metal/skinning` 单独运行
+  `metal.compute.skinning.frame`（可能让 GPU 卡死）。`systemcheck://scene/pattern` 是上面的
   测试图。`systemcheck://effects/photos` 往相册里加
   60 张编号的测试图。
   `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在

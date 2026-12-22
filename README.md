@@ -69,6 +69,28 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     `GPUStartTime`/`GPUEndTime` must be in order, must not overlap, must be above 0 for buffers that did work, and
     each buffer's time must match the size of its work. The K40 port's driver reports when buffers complete, not when
     they ran, so this case is expected to fail there; it reports what it read.
+- Since 1.8 (build 47) Run also tests Metal features against expected results, shaped after what a Unity game
+  (Yamanote Rush) draws and after Apple's own recorded answers:
+  - `metal.msaa.memory`: the game's 4x scene passes at its size, 673x1458: RG11B10Float with Depth32Float_Stencil8,
+    cleared and resolved, then loaded, drawn on and resolved twice, with a 4x BGRA8Unorm_sRGB pass on the loaded depth
+    and stencil between. It has three variants: the game's store actions, the 4x colour kept with
+    StoreAndMultisampleResolve, and the same with a BGRA8Unorm_sRGB colour. Every pixel of every resolve is checked;
+    wrong rows are reported as ranges.
+  - `metal.ui.text`: Unity's UI/Default text (A8 atlases, 64x64, 512x1024 and 1024x1024, plus (1, 1, 1, 0), times the
+    vertex colour, alpha-blended) into BGRA8Unorm_sRGB and RG11B10Float. Then the whole UI chain in one command buffer:
+    a 4x RG11B10Float scene, resolved; a 443x959 copy of it; a frosted panel that samples the copy; a 1825x200 sRGB
+    banner; text on the panel. The chain goes into a 2048x1536 RGBA8Unorm and a 1080x2400 BGRA8Unorm_sRGB.
+  - `metal.apple.stencil.refs`, `metal.apple.stencil.masks`, `metal.apple.ds.copy` and `metal.apple.packed.read`: four
+    cases of [metal2vulkan](https://github.com/steelbrain/metal2vulkan)'s conformance suite. The expected answers are
+    the ones its recordings hold (an Apple M3 Max): front and back stencil references, stencil read and write masks,
+    Depth32Float_Stencil8 copies of both planes, and reads of the packed 16-bit formats through swizzles.
+  - `metal.compute.skinning`: Unity's GPU skinning kernel (two bones a vertex, the count from a constant buffer),
+    read back and drawn from in several ways. It runs last, because a GPU that hangs on it would stop everything after
+    it. Every wait is bounded at 10 s, so a hang FAILs the case and the app keeps running.
+  - `metal.compute.skinning.frame` runs only from `systemcheck://metal/skinning`. It builds the game's frame up one step
+    at a time: the kernel alone, the kernel with a draw, the whole frame (the dispatch, 300 heavy draws and the 4x
+    passes above), and the frame after 30 frames without the kernel. It stops at the first step that hangs and reports
+    how far it got.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
@@ -144,7 +166,8 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   (`pattern_pixel`).
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
 - From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` opens that tab,
-  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://scene/pattern` is the
+  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://metal/skinning` runs
+  `metal.compute.skinning.frame` alone (it may hang the GPU). `systemcheck://scene/pattern` is the
   test pattern above. `systemcheck://effects/photos` adds
   60 numbered test pictures to Photos.
   `systemcheck://effects/still?scene=NAME` (without `?scene`: every scenario in turn) shows an Effects scenario frozen
