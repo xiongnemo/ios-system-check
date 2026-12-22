@@ -15932,6 +15932,34 @@ test_metal_apple_packed_read(MetalTest *t)
  *     pixel, pass 2's and 3's rectangles); the rest, which the port's driver keeps, is said in a note when wrong;
  *   - RG11B10Float, the 4x colour kept (StoreAndMultisampleResolve) before each load: every pixel counts;
  *   - the same with the 4x colour BGRA8Unorm_sRGB (the colours a third, in 0-1).
+ *
+ * (1.8 (48), 2026-12-23) ON RECYCLED MEMORY. Build 47's ways PASSED on the port where the game shows its strips
+ * (alioth 4767e58e), and their textures land on clean memory: those were the first 4x 673x1458 textures of their
+ * kind in the process. The game's land on memory earlier textures had -- the port's kernel and freedreno's buffer
+ * cache give memory back as it was (metal.fresh.contents FAILs there) -- and its first pass resolves in the tiles, so
+ * the 4x samples a later pass loads were never written by the GPU: what is read is what the memory held, through
+ * UBWC compression metadata that is not this texture's. Its picture was right with UBWC off. So three more ways, each
+ * a NEW set of targets made right after this:
+ *   - six 4x textures of the target's format at 576x1808 (MM_JUNK_W x MM_JUNK_H): the same 16 MiB of memory as a
+ *     673x1458 4x target with or without UBWC (fd6_layout: 16,752,640 and 16,662,528 bytes against 16,654,336 and
+ *     16,580,608; freedreno's buffer cache gives a texture a freed one's memory of the same size class and flags) but
+ *     another row pitch and another UBWC metadata size, so that what one leaves is not the next one's layout. Each is
+ *     drawn with a palette in flat or split 4x4 blocks (kMmJunk: what UBWC compresses, block by block) and stored;
+ *     two 16 MiB buffers filled with 0x5a by a blit and one written with 0x5a by the processor (memory the kernel may
+ *     give back); all of it let go, then the way before's targets (so that the cache's order hands the new targets the
+ *     textures' memory first), then a command buffer waited for;
+ *   - the busy picture (k->busy): the ramp, the rectangles and the sRGB pass's ramp drawn as mm_busy_rgb (noise, a
+ *     gradient with faint noise, flat 4x4 blocks, dark noise, in 32x32 squares) so that UBWC compresses every block a
+ *     different way, pass 2's rectangle the whole width over rows 150-1049 (more of what goes through memory checked);
+ *   - RG11B10Float and BGRA8Unorm_sRGB with the game's store actions: the pixels only the loads carry are counted
+ *     too (k->recycled), not against the picture (Metal leaves them undefined) but against what memory can hold:
+ *     the picture, the recycled textures' palette, the 0x5a fill, zero or pass 1's clear. Anything else is noise --
+ *     values nothing wrote, as the game's strips are -- and FAILs, its rows said as ranges. Without UBWC the samples
+ *     come back as the palette (a 4x texture is 16 bytes a pixel in both layouts, all of it drawn); with it, read
+ *     through metadata that was another layout's or cleared over compressed blocks, they do not;
+ *   - RG11B10Float kept before each load: every pixel counts, as above.
+ * The way's note says which of the four a loaded pixel matched, so a PASS still shows whether the targets got the
+ * recycled memory (palette) or fresh (zero).
  */
 static NSString *const kMsaaMemorySource = @
 "#include <metal_stdlib>\n"
@@ -15950,6 +15978,44 @@ static NSString *const kMsaaMemorySource = @
 "fragment float4 mm_ramp(float4 pos [[position]], constant float4 *k [[buffer(0)]])\n"
 "{\n"
 "    return float4(k[1].x * pos.x / k[0].x, k[1].y * pos.y / k[0].y, k[1].z, 1.0);\n"
+"}\n"
+"\n"
+"/* (1.8 (48)) the recycled ways' pictures; mm_hash and mm_busy_rgb are the same in the app (mm_busy_rgb there) */\n"
+"uint mm_hash(uint x, uint y, uint seed)\n"
+"{\n"
+"    uint h = x * 0x8da6b343u + y * 0xd8163841u + seed * 0xcb1ab31fu;\n"
+"    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;\n"
+"    return h;\n"
+"}\n"
+"float3 mm_busy_rgb(uint x, uint y, uint seed)\n"
+"{\n"
+"    uint kind = ((x >> 5) + (y >> 5)) & 3u, h = mm_hash(x, y, seed);\n"
+"    if (kind == 0u) {\n"
+"        return float3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)) / 1023.0;\n"
+"    }\n"
+"    if (kind == 1u) {\n"
+"        return float3(float(x) / 673.0, float(y) / 1458.0, 0.5) * 0.9 + float(h & 255u) / 255.0 * 0.1;\n"
+"    }\n"
+"    if (kind == 2u) {\n"
+"        uint b = mm_hash(x >> 2, y >> 2, seed + 1u);\n"
+"        return float3(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u)) / 255.0;\n"
+"    }\n"
+"    return float3(float(h & 63u), float((h >> 6) & 63u), float((h >> 12) & 63u)) / 63.0 * 0.06 + 0.02;\n"
+"}\n"
+"/* k[0].rgb: the scale; k[1].x: the seed */\n"
+"fragment float4 mm_busy(float4 pos [[position]], constant float4 *k [[buffer(0)]])\n"
+"{\n"
+"    return float4(mm_busy_rgb(uint(pos.x), uint(pos.y), uint(k[1].x)) * k[0].rgb, 1.0);\n"
+"}\n"
+"/* the memory to recycle: one triangle over the whole target, k[0-7] the palette, flat or split 4x4 blocks */\n"
+"vertex float4 mm_full(uint v [[vertex_id]])\n"
+"{\n"
+"    return float4(v == 1u ? 3.0 : -1.0, v == 2u ? 3.0 : -1.0, 0.0, 1.0);\n"
+"}\n"
+"fragment float4 mm_junk(float4 pos [[position]], constant float4 *k [[buffer(0)]])\n"
+"{\n"
+"    uint x = uint(pos.x), y = uint(pos.y), h = mm_hash(x >> 2, y >> 2, 99u);\n"
+"    return float4(k[((h >> 6) & 3u) == 3u && (x & 3u) >= 2u ? (h >> 3) & 7u : h & 7u].rgb, 1.0);\n"
 "}\n";
 
 enum { MM_EDGE, MM_DRAWN, MM_LOADED };  /* a pixel: by the diagonal edge (unchecked), drawn in the pass, only loaded */
@@ -15962,14 +16028,34 @@ static const double kMmRect2[3] = { 0.125, 1.75, 0.3125 };
 static const double kMmRect3[3] = { 3.0, 3.0, 0.125 };
 static const double kMmClearS[3] = { 0.02, 0.6, 0.1 };  /* the sRGB pass's clear */
 
+/* (1.8 (48)) the recycled ways: the busy picture's scale (a third in BGRA8Unorm_sRGB, 1 in the sRGB pass), pass 2's
+   rows there, and the palette the memory to recycle is drawn with (each value exact in RG11B10Float) */
+static const double kMmBusy[3] = { 2.5, 2.0, 1.5 };
+static const double kMmOne[3] = { 1, 1, 1 };
+enum { MM_BUSY2_Y0 = 150, MM_BUSY2_Y1 = 1050 };
+static const double kMmJunk[8][3] = {
+	{ 0.125, 0.875, 0.25 }, { 1.5, 0.1875, 0.0625 }, { 0.5, 0.5, 1.75 }, { 2.25, 1.25, 0.625 },
+	{ 0.0625, 0.0625, 0.0625 }, { 0.75, 2.0, 0.1875 }, { 1.125, 0.125, 1.375 }, { 0.3125, 0.625, 0.875 },
+};
+/* six 4x textures of 576x1808: 16 MiB as a 673x1458 4x target is, in another layout (the case's comment says why);
+   two 16 MiB buffers and one of a resolve's size filled with MM_FILL */
+enum { MM_JUNK = 6, MM_JUNK_W = 576, MM_JUNK_H = 1808, MM_FILL = 0x5a, MM_FILL_BYTES = 16u << 20 };
+/* what a pixel only the loads carry matched on recycled memory, when not the picture: the recycled textures'
+   palette, the MM_FILL bytes, zero, pass 1's clear; MM_NOISE: none of them */
+enum { MM_STALE_JUNK, MM_STALE_FILL, MM_STALE_ZERO, MM_STALE_CLEAR, MM_NOISE };
+
 /* metal.msaa.memory's pipelines (index 0: RG11B10Float, 1: BGRA8Unorm_sRGB; 4x over Depth32Float_Stencil8), depth and
-   stencil states and targets (made when first wanted), and the buffers the four resolves are copied into */
+   stencil states and targets (made when first wanted), and the buffers the four resolves are copied into. (1.8 (48))
+   busy: the busy picture; recycled: the pixels only the loads carry are checked for noise, stale[] counting what
+   the others matched (MM_STALE_*) */
 @interface MsaaMemoryKit : NSObject {
 @public
-	id<MTLRenderPipelineState> flat[2], ramp[2], mask[2];
+	id<MTLRenderPipelineState> flat[2], ramp[2], mask[2], busyPipe[2], junk[2];
 	id<MTLDepthStencilState> write, band, test, rect3;
 	id<MTLTexture> colour[2], depth, srgb, resolve[2][3], resolveS;
 	id<MTLBuffer> back[4];
+	BOOL busy, recycled;
+	unsigned stale[MM_NOISE];
 }
 @end
 
@@ -15983,7 +16069,7 @@ mm_kit(MetalTest *t)
 	static const MTLPixelFormat formats[2] = { MTLPixelFormatRG11B10Float, MTLPixelFormatBGRA8Unorm_sRGB };
 	static id<MTLLibrary> cache;
 	MsaaMemoryKit *k = [MsaaMemoryKit new];
-	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new], *q = [MTLRenderPipelineDescriptor new];
 	MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
 	MTLStencilDescriptor *s = [MTLStencilDescriptor new];
 	id<MTLLibrary> lib = gate_library(t, kMsaaMemorySource, &cache);
@@ -16000,6 +16086,11 @@ mm_kit(MetalTest *t)
 	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
 	p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
 	p.rasterSampleCount = 4;
+	/* (1.8 (48)) the memory to recycle is drawn without depth: a pipeline of its own */
+	q.label = @"mm_junk";
+	q.vertexFunction = [lib newFunctionWithName:@"mm_full"];
+	q.fragmentFunction = [lib newFunctionWithName:@"mm_junk"];
+	q.rasterSampleCount = 4;
 	for (unsigned f = 0; f < 2; f++) {
 		p.colorAttachments[0].pixelFormat = formats[f];
 		p.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
@@ -16009,10 +16100,15 @@ mm_kit(MetalTest *t)
 		p.label = @"mm_ramp";
 		p.fragmentFunction = [lib newFunctionWithName:@"mm_ramp"];
 		k->ramp[f] = k->flat[f] != nil ? [g_device newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+		p.label = @"mm_busy";
+		p.fragmentFunction = [lib newFunctionWithName:@"mm_busy"];
+		k->busyPipe[f] = k->ramp[f] != nil ? [g_device newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+		q.colorAttachments[0].pixelFormat = formats[f];
+		k->junk[f] = k->busyPipe[f] != nil ? [g_device newRenderPipelineStateWithDescriptor:q error:&error] : nil;
 		p.label = @"mm_mask";
 		p.fragmentFunction = [lib newFunctionWithName:@"mm_flat"];
 		p.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
-		k->mask[f] = k->ramp[f] != nil ? [g_device newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+		k->mask[f] = k->junk[f] != nil ? [g_device newRenderPipelineStateWithDescriptor:p error:&error] : nil;
 		if (k->mask[f] == nil) {
 			[t fail:@"a 4x %s pipeline was refused: %@", f == 0 ? "RG11B10Float" : "BGRA8Unorm_sRGB",
 			    error.localizedDescription ?: @"nil, no error"];
@@ -16121,10 +16217,23 @@ mm_ramp_rows(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pipe, flo
 	mm_rect(e, 0, 0, PERF_W, rows, z);
 }
 
+/* (1.8 (48)) the busy picture (mm_busy, seed `seed`, times scale and s) over the pixels [x0, x1) x [y0, y1) at z */
+static void
+mm_busy_rect(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> pipe, float x0, float y0, float x1, float y1,
+    float z, unsigned seed, const double scale[3], double s)
+{
+	const float k[8] = { (float)(scale[0] * s), (float)(scale[1] * s), (float)(scale[2] * s), 0, (float)seed, 0, 0, 0 };
+
+	[e setRenderPipelineState:pipe];
+	[e setFragmentBytes:k length:sizeof(k) atIndex:0];
+	mm_rect(e, x0, y0, x1, y1, z);
+}
+
 /*
  * A way's passes into b (pass 1, pass 2, the sRGB pass, pass 3), the 4x colour format f, kept before a load (keep) or
  * not, then the four resolves copied into k->back[0-3]. extra (metal.compute.skinning.frame's) draws more into pass 1,
- * before the picture (after NO) and after it (YES).
+ * before the picture (after NO) and after it (YES). k->busy (1.8 (48)): the busy picture where the ramps and the
+ * rectangles are (seeds 1 pass 1, 2 pass 2, 4 the sRGB pass, 3 pass 3), pass 2's over rows MM_BUSY2_Y0-Y1.
  */
 static void
 mm_encode(MsaaMemoryKit *k, id<MTLCommandBuffer> b, unsigned f, BOOL keep,
@@ -16164,7 +16273,12 @@ mm_encode(MsaaMemoryKit *k, id<MTLCommandBuffer> b, unsigned f, BOOL keep,
 				extra(e, NO);
 			}
 			[e setDepthStencilState:k->write];
-			mm_ramp_rows(e, k->ramp[f], MM_RAMP_ROWS, 0.5f, (float)(3 * s), (float)(1.5 * s), (float)(0.5 * s));
+			if (k->busy) {
+				mm_busy_rect(e, k->busyPipe[f], 0, 0, PERF_W, MM_RAMP_ROWS, 0.5f, 1, kMmBusy, s);
+			} else {
+				mm_ramp_rows(e, k->ramp[f], MM_RAMP_ROWS, 0.5f, (float)(3 * s), (float)(1.5 * s),
+				    (float)(0.5 * s));
+			}
 			[e setRenderPipelineState:k->flat[f]];
 			mm_colour(e, kMmTri, s);
 			mm_draw(e, tri, 3, 0.3f);
@@ -16177,20 +16291,32 @@ mm_encode(MsaaMemoryKit *k, id<MTLCommandBuffer> b, unsigned f, BOOL keep,
 			}
 			break;
 		case 1:
-			[e setRenderPipelineState:k->flat[f]];
 			[e setDepthStencilState:k->write];
+			if (k->busy) {
+				mm_busy_rect(e, k->busyPipe[f], 0, MM_BUSY2_Y0, PERF_W, MM_BUSY2_Y1, 0.4f, 2, kMmBusy, s);
+				break;
+			}
+			[e setRenderPipelineState:k->flat[f]];
 			mm_colour(e, kMmRect2, s);
 			mm_rect(e, 300, 200, 640, 1000, 0.4f);
 			break;
 		case 2:
 			[e setDepthStencilState:k->test];
 			[e setStencilReferenceValue:1];
-			mm_ramp_rows(e, k->ramp[1], PERF_H, 0.35f, 1, 1, 0.5f);
+			if (k->busy) {
+				mm_busy_rect(e, k->busyPipe[1], 0, 0, PERF_W, PERF_H, 0.35f, 4, kMmOne, 1);
+			} else {
+				mm_ramp_rows(e, k->ramp[1], PERF_H, 0.35f, 1, 1, 0.5f);
+			}
 			break;
 		default:
-			[e setRenderPipelineState:k->flat[f]];
 			[e setDepthStencilState:k->rect3];
 			[e setStencilReferenceValue:1];
+			if (k->busy) {
+				mm_busy_rect(e, k->busyPipe[f], 100, 400, 500, 1400, 0.45f, 3, kMmBusy, s);
+				break;
+			}
+			[e setRenderPipelineState:k->flat[f]];
 			mm_colour(e, kMmRect3, s);
 			mm_rect(e, 100, 400, 500, 1400, 0.45f);
 			break;
@@ -16206,18 +16332,66 @@ mm_encode(MsaaMemoryKit *k, id<MTLCommandBuffer> b, unsigned f, BOOL keep,
 	[blit endEncoding];
 }
 
+/* (1.8 (48)) the shaders' mm_hash and mm_busy_rgb, in the same 32-bit steps, the result times scale and s */
+static uint32_t
+mm_hash(uint32_t x, uint32_t y, uint32_t seed)
+{
+	uint32_t h = x * 0x8da6b343u + y * 0xd8163841u + seed * 0xcb1ab31fu;
+
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	h *= 0x846ca68bu;
+	h ^= h >> 16;
+	return h;
+}
+
+static void
+mm_busy_rgb(unsigned x, unsigned y, unsigned seed, const double scale[3], double s, double rgb[3])
+{
+	const uint32_t h = mm_hash(x, y, seed), b = mm_hash(x >> 2, y >> 2, seed + 1);
+	const double faint = (h & 255u) / 255.0 * 0.1;
+
+	switch (((x >> 5) + (y >> 5)) & 3u) {
+	case 0:         /* noise */
+		rgb[0] = (h & 1023u) / 1023.0;
+		rgb[1] = ((h >> 10) & 1023u) / 1023.0;
+		rgb[2] = ((h >> 20) & 1023u) / 1023.0;
+		break;
+	case 1:         /* a gradient, faint noise on it */
+		rgb[0] = x / 673.0 * 0.9 + faint;
+		rgb[1] = y / 1458.0 * 0.9 + faint;
+		rgb[2] = 0.5 * 0.9 + faint;
+		break;
+	case 2:         /* flat 4x4 blocks */
+		rgb[0] = (b & 255u) / 255.0;
+		rgb[1] = ((b >> 8) & 255u) / 255.0;
+		rgb[2] = ((b >> 16) & 255u) / 255.0;
+		break;
+	default:        /* dark, faint noise */
+		rgb[0] = (h & 63u) / 63.0 * 0.06 + 0.02;
+		rgb[1] = ((h >> 6) & 63u) / 63.0 * 0.06 + 0.02;
+		rgb[2] = ((h >> 12) & 63u) / 63.0 * 0.06 + 0.02;
+		break;
+	}
+	for (unsigned c = 0; c < 3; c++) {
+		rgb[c] *= scale[c] * s;
+	}
+}
+
 /*
  * Pixel (x, y) of resolve r (0: pass 1's, 1: pass 2's, 2: the sRGB pass's, 3: pass 3's) for 4x colour format f, in rgb
- * (linear); quads: metal.compute.skinning.frame's skinned quads, drawn over pass 1's top-left 64x64. MM_EDGE (not
- * checked), MM_DRAWN (drawn in that pass) or MM_LOADED (there only through the loads).
+ * (linear); quads: metal.compute.skinning.frame's skinned quads, drawn over pass 1's top-left 64x64; busy: the busy
+ * picture (1.8 (48)). MM_EDGE (not checked), MM_DRAWN (drawn in that pass) or MM_LOADED (there only through the loads).
  */
 static unsigned
-mm_want(unsigned r, unsigned x, unsigned y, unsigned f, unsigned quads, double rgb[3])
+mm_want(unsigned r, unsigned x, unsigned y, unsigned f, unsigned quads, BOOL busy, double rgb[3])
 {
 	const double s = f == 0 ? 1 : 1.0 / 3, cx = x + 0.5, cy = y + 0.5;
 	const double edge = (580 * (cy - 100) - 1200 * (cx - 40)) / sqrt(580.0 * 580 + 1200.0 * 1200);
 	const BOOL tri = edge > 0 && x >= 40 && y < 1300, band = y >= 700 && y < 760;
-	const BOOL in2 = x >= 300 && x < 640 && y >= 200 && y < 1000, in3 = x >= 100 && x < 500 && y >= 400 && y < 1400;
+	const BOOL in2 = busy ? y >= MM_BUSY2_Y0 && y < MM_BUSY2_Y1 : x >= 300 && x < 640 && y >= 200 && y < 1000;
+	const BOOL in3 = x >= 100 && x < 500 && y >= 400 && y < 1400;
 	const unsigned q = y / 4 * SKIN_CELLS + x / 4;
 	const double *colour = kMmClear;
 	unsigned kind = r == 0 ? MM_DRAWN : MM_LOADED;
@@ -16228,6 +16402,8 @@ mm_want(unsigned r, unsigned x, unsigned y, unsigned f, unsigned quads, double r
 	if (r == 2) {
 		if (tri || band) {
 			memcpy(rgb, kMmClearS, sizeof(kMmClearS));
+		} else if (busy) {
+			mm_busy_rgb(x, y, 4, kMmOne, 1, rgb);
 		} else {
 			rgb[0] = cx / PERF_W;
 			rgb[1] = cy / PERF_H;
@@ -16240,9 +16416,17 @@ mm_want(unsigned r, unsigned x, unsigned y, unsigned f, unsigned quads, double r
 	} else if (in2 && r != 0) {
 		colour = kMmRect2;
 		kind = r == 1 ? MM_DRAWN : kind;
+		if (busy) {
+			mm_busy_rgb(x, y, 2, kMmBusy, s, rgb);
+			return kind;
+		}
 	} else if (in3 && !band && r == 3) {
 		colour = kMmRect3;
 		kind = MM_DRAWN;
+		if (busy) {
+			mm_busy_rgb(x, y, 3, kMmBusy, s, rgb);
+			return kind;
+		}
 	} else if (quads != 0 && x < SKIN_SIDE && y < SKIN_SIDE && q < quads) {
 		unsigned bone[2];
 		float w[2], c[3], move[2];
@@ -16254,6 +16438,9 @@ mm_want(unsigned r, unsigned x, unsigned y, unsigned f, unsigned quads, double r
 		return kind;
 	} else if (y >= MM_RAMP_ROWS) {
 		colour = kMmClear;
+	} else if (busy) {
+		mm_busy_rgb(x, y, 1, kMmBusy, s, rgb);
+		return kind;
 	} else {
 		rgb[0] = 3 * s * cx / PERF_W;
 		rgb[1] = 1.5 * s * cy / PERF_H;
@@ -16292,17 +16479,85 @@ mm_rows(const unsigned char *rows, unsigned n)
 	    stringWithFormat:@" and %u more", count - 8] : @""];
 }
 
+/* a resolved word against rgb (linear): RG11B10Float within 4 % + 0.004, an sRGB format's bytes within 3 (alpha 255);
+   got: what was read (an sRGB format's bytes) */
+static BOOL
+mm_near(uint32_t word, BOOL srgb, const double rgb[3], double got[3])
+{
+	const unsigned char *q = (const unsigned char *)&word;
+
+	if (srgb) {
+		for (unsigned c = 0; c < 3; c++) {
+			got[c] = q[2 - c];
+		}
+		return px_near(q, (unsigned)lround(ui_srgb(rgb[2]) * 255), (unsigned)lround(ui_srgb(rgb[1]) * 255),
+		    (unsigned)lround(ui_srgb(rgb[0]) * 255), 255, 3);
+	}
+	ui_rg11b10(word, got);
+	for (unsigned c = 0; c < 3; c++) {
+		if (!(fabs(got[c] - rgb[c]) <= 0.04 * rgb[c] + 0.004)) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+/*
+ * (1.8 (48)) What a pixel only the loads carry, and not the picture, matched of what recycled memory holds, in 4x
+ * colour format f (MM_STALE_*), or MM_NOISE: the recycled textures' palette (a third in BGRA8Unorm_sRGB), the MM_FILL
+ * bytes, zero, pass 1's clear. A 4x pixel is 16 bytes in every layout, so the samples of one come from one pixel of
+ * whatever had the memory, and four equal samples resolve to that pixel's colour.
+ */
+static unsigned
+mm_stale(uint32_t word, unsigned f)
+{
+	const BOOL srgb = f == 1;
+	const double s = f == 0 ? 1 : 1.0 / 3;
+	const unsigned char *q = (const unsigned char *)&word;
+	double rgb[3], got[3];
+
+	for (unsigned i = 0; i < 8; i++) {
+		for (unsigned c = 0; c < 3; c++) {
+			rgb[c] = kMmJunk[i][c] * s;
+		}
+		if (mm_near(word, srgb, rgb, got)) {
+			return MM_STALE_JUNK;
+		}
+	}
+	if (srgb) {
+		if (px_near(q, MM_FILL, MM_FILL, MM_FILL, MM_FILL, 3)) {
+			return MM_STALE_FILL;
+		}
+		if (q[0] <= 3 && q[1] <= 3 && q[2] <= 3) {
+			return MM_STALE_ZERO;
+		}
+	} else {
+		ui_rg11b10(MM_FILL * 0x01010101u, rgb);
+		if (mm_near(word, NO, rgb, got)) {
+			return MM_STALE_FILL;
+		}
+		if (got[0] <= 0.004 && got[1] <= 0.004 && got[2] <= 0.004) {
+			return MM_STALE_ZERO;
+		}
+	}
+	for (unsigned c = 0; c < 3; c++) {
+		rgb[c] = kMmClear[c] * s;
+	}
+	return mm_near(word, srgb, rgb, got) ? MM_STALE_CLEAR : MM_NOISE;
+}
+
 /*
  * Resolve r of a way, copied into k->back[r], against the picture: nil when right, else the pixels wrong among those
  * that count, with the rows they are on. *loose: the pixels wrong that Metal leaves undefined (only loaded, after a
- * MultisampleResolve: keep NO).
+ * MultisampleResolve: keep NO). (1.8 (48)) k->recycled with keep NO: of those, the ones that are none of what memory
+ * can hold (mm_stale) count too, as noise; the others are counted in k->stale.
  */
 static NSString *
 mm_check(MsaaMemoryKit *k, unsigned r, unsigned f, BOOL keep, unsigned quads, unsigned *loose)
 {
 	static unsigned char rows[PERF_H];
 	const uint32_t *px = k->back[r].contents;
-	const BOOL srgb = r == 2 || f == 1;
+	const BOOL srgb = r == 2 || f == 1, noise = k->recycled && !keep;
 	unsigned wrong[3] = { 0, 0, 0 }, lines = 0;
 	NSString *first = nil;
 
@@ -16310,37 +16565,28 @@ mm_check(MsaaMemoryKit *k, unsigned r, unsigned f, BOOL keep, unsigned quads, un
 	*loose = 0;
 	for (unsigned y = 0; y < PERF_H; y++) {
 		for (unsigned x = 0; x < PERF_W; x++) {
-			const unsigned char *q = (const unsigned char *)&px[y * PERF_W + x];
+			const uint32_t word = px[y * PERF_W + x];
 			double want[3], got[3];
-			unsigned kind = mm_want(r, x, y, f, quads, want);
-			BOOL off = NO;
+			const unsigned kind = mm_want(r, x, y, f, quads, k->busy, want);
 
-			if (kind == MM_EDGE) {
-				continue;
-			}
-			if (srgb) {
-				for (unsigned c = 0; c < 3; c++) {
-					want[c] = ui_srgb(want[c]) * 255;
-					got[c] = q[2 - c];
-				}
-				off = !px_near(q, (unsigned)lround(want[2]), (unsigned)lround(want[1]), (unsigned)lround(want[0]), 255,
-				    3);
-			} else {
-				ui_rg11b10(px[y * PERF_W + x], got);
-				for (unsigned c = 0; c < 3; c++) {
-					off |= !(fabs(got[c] - want[c]) <= 0.04 * want[c] + 0.004);
-				}
-			}
-			if (!off) {
+			if (kind == MM_EDGE || mm_near(word, srgb, want, got)) {
 				continue;
 			}
 			if (kind == MM_LOADED && !keep) {
-				(*loose)++;
-				continue;
+				const unsigned stale = noise ? mm_stale(word, f) : MM_STALE_JUNK;
+
+				if (stale != MM_NOISE) {
+					k->stale[stale] += noise;
+					(*loose)++;
+					continue;
+				}
 			}
 			lines += !rows[y];
 			rows[y] = 1;
 			if (wrong[MM_DRAWN] + wrong[MM_LOADED] == 0) {
+				for (unsigned c = 0; c < 3 && srgb; c++) {
+					want[c] = round(ui_srgb(want[c]) * 255);
+				}
 				first = [NSString stringWithFormat:@"(%u,%u), %s: R G B %.4g %.4g %.4g, not %.4g %.4g %.4g%s", x, y,
 				    kind == MM_DRAWN ? "drawn in the pass" : "loaded", got[0], got[1], got[2], want[0], want[1],
 				    want[2], srgb ? " (sRGB bytes)" : ""];
@@ -16351,9 +16597,110 @@ mm_check(MsaaMemoryKit *k, unsigned r, unsigned f, BOOL keep, unsigned quads, un
 	if (wrong[MM_DRAWN] + wrong[MM_LOADED] == 0) {
 		return nil;
 	}
-	return [NSString stringWithFormat:@"%u pixels wrong (%u drawn in the pass, %u only loaded into it) on %u rows: %@; "
-	    "the first %@", wrong[MM_DRAWN] + wrong[MM_LOADED], wrong[MM_DRAWN], wrong[MM_LOADED], lines, mm_rows(rows,
-	    PERF_H), first];
+	return [NSString stringWithFormat:@"%u pixels wrong (%u drawn in the pass, %u only loaded into it%@) on %u rows: "
+	    "%@; the first %@", wrong[MM_DRAWN] + wrong[MM_LOADED], wrong[MM_DRAWN], wrong[MM_LOADED], noise ?
+	    @" and noise: not the picture, the recycled memory's palette or fill, zero or the clear" : @"", lines,
+	    mm_rows(rows, PERF_H), first];
+}
+
+/* (1.8 (48)) a command buffer of one small blit, waited for: what was let go before it, the driver lets go too */
+static BOOL
+mm_settle(id<MTLCommandQueue> queue, BOOL *hung, NSString **problem)
+{
+	@autoreleasepool {
+		id<MTLBuffer> poke = [g_device newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
+
+		if (poke != nil) {
+			[blit fillBuffer:poke range:NSMakeRange(0, 256) value:0];
+		}
+		[blit endEncoding];
+		b.label = @"metal.msaa.memory: let go";
+		return finish_within(@[ b ], 10, hung, problem);
+	}
+}
+
+/*
+ * (1.8 (48)) Memory given back as it was, before a recycled way makes its targets (the case's comment says what and
+ * why): MM_JUNK 4x textures of format f drawn with kMmJunk and stored, two MM_FILL_BYTES buffers filled with MM_FILL by
+ * a blit and one of a resolve's size by the processor, all let go; then the targets the ways before made -- after the
+ * junk, as freedreno's cache hands out the longest-freed of a size first and the new targets should get the junk's
+ * memory (making the junk took the cache's older ones of that size); then a command buffer waited for. NO, and why,
+ * when something was not made or did not finish.
+ */
+static BOOL
+mm_recycle(MsaaMemoryKit *k, id<MTLCommandQueue> queue, unsigned f, BOOL *hung, NSString **problem)
+{
+	static const MTLPixelFormat formats[2] = { MTLPixelFormatRG11B10Float, MTLPixelFormatBGRA8Unorm_sRGB };
+	const double s = f == 0 ? 1 : 1.0 / 3;
+
+	@autoreleasepool {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[f]
+		    width:MM_JUNK_W height:MM_JUNK_H mipmapped:NO];
+		id<MTLTexture> junk[MM_JUNK];
+		id<MTLBuffer> fill[3];
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> blit;
+		float palette[8][4];
+
+		for (unsigned i = 0; i < 8; i++) {
+			for (unsigned c = 0; c < 3; c++) {
+				palette[i][c] = (float)(kMmJunk[i][c] * s);
+			}
+			palette[i][3] = 1;
+		}
+		d.textureType = MTLTextureType2DMultisample;
+		d.sampleCount = 4;
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageRenderTarget;
+		b.label = @"metal.msaa.memory: memory to recycle";
+		for (unsigned i = 0; i < MM_JUNK; i++) {
+			MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+			id<MTLRenderCommandEncoder> e;
+
+			if ((junk[i] = [g_device newTextureWithDescriptor:d]) == nil) {
+				*problem = [NSString stringWithFormat:@"a 4x %ux%u texture to recycle was not made", MM_JUNK_W,
+				    MM_JUNK_H];
+				return NO;
+			}
+			p.colorAttachments[0].texture = junk[i];
+			p.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			p.colorAttachments[0].storeAction = MTLStoreActionStore;
+			e = [b renderCommandEncoderWithDescriptor:p];
+			e.label = @"memory to recycle";
+			[e setRenderPipelineState:k->junk[f]];
+			[e setFragmentBytes:palette length:sizeof(palette) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[e endEncoding];
+		}
+		fill[0] = [g_device newBufferWithLength:MM_FILL_BYTES options:MTLResourceStorageModePrivate];
+		fill[1] = [g_device newBufferWithLength:MM_FILL_BYTES options:MTLResourceStorageModePrivate];
+		fill[2] = [g_device newBufferWithLength:PERF_W * PERF_H * 4 options:MTLResourceStorageModeShared];
+		if (fill[0] == nil || fill[1] == nil || fill[2] == nil) {
+			*problem = @"a buffer to recycle was not made";
+			return NO;
+		}
+		memset(fill[2].contents, MM_FILL, fill[2].length);
+		blit = [b blitCommandEncoder];
+		for (unsigned i = 0; i < 2; i++) {
+			[blit fillBuffer:fill[i] range:NSMakeRange(0, fill[i].length) value:MM_FILL];
+		}
+		[blit endEncoding];
+		if (!finish_within(@[ b ], 10, hung, problem)) {
+			return NO;
+		}
+	}
+	for (unsigned g = 0; g < 2; g++) {
+		k->colour[g] = nil;
+		for (unsigned r = 0; r < 3; r++) {
+			k->resolve[g][r] = nil;
+		}
+	}
+	k->srgb = nil;
+	k->depth = nil;
+	k->resolveS = nil;
+	return mm_settle(queue, hung, problem);
 }
 
 static NSString *const kMmResolves[4] = { @"pass 1's resolve", @"pass 2's", @"the sRGB pass's", @"pass 3's" };
@@ -16363,13 +16710,18 @@ test_metal_msaa_memory(MetalTest *t)
 {
 	static const struct {
 		unsigned f;
-		BOOL keep;
+		BOOL keep, recycled;
 		const char *name;
-	} ways[3] = {
-		{ 0, NO, "RG11B10Float 4x, the game's store actions (MultisampleResolve, then loaded)" },
-		{ 0, YES, "RG11B10Float 4x kept (StoreAndMultisampleResolve) before each load" },
-		{ 1, YES, "BGRA8Unorm_sRGB 4x kept before each load" },
+	} ways[] = {
+		{ 0, NO, NO, "RG11B10Float 4x, the game's store actions (MultisampleResolve, then loaded)" },
+		{ 0, YES, NO, "RG11B10Float 4x kept (StoreAndMultisampleResolve) before each load" },
+		{ 1, YES, NO, "BGRA8Unorm_sRGB 4x kept before each load" },
+		/* (1.8 (48)) new targets on recycled memory, the busy picture (the case's comment) */
+		{ 0, NO, YES, "recycled memory, RG11B10Float 4x, the game's store actions" },
+		{ 1, NO, YES, "recycled memory, BGRA8Unorm_sRGB 4x, the game's store actions" },
+		{ 0, YES, YES, "recycled memory, RG11B10Float 4x kept before each load" },
 	};
+	enum { WAYS = sizeof(ways) / sizeof(ways[0]) };
 	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
 	MsaaMemoryKit *k = mm_kit(t);
 	id<MTLCommandQueue> queue;
@@ -16378,7 +16730,7 @@ test_metal_msaa_memory(MetalTest *t)
 		return;
 	}
 	queue = [g_device newCommandQueue];
-	for (unsigned w = 0; w < 3; w++) {
+	for (unsigned w = 0; w < WAYS; w++) {
 		@autoreleasepool {
 			NSMutableArray<NSString *> *parts = [NSMutableArray array];
 			NSString *problem = nil;
@@ -16386,6 +16738,17 @@ test_metal_msaa_memory(MetalTest *t)
 			BOOL hung = NO;
 			id<MTLCommandBuffer> b;
 
+			k->busy = ways[w].recycled;
+			k->recycled = ways[w].recycled;
+			memset(k->stale, 0, sizeof(k->stale));
+			if (ways[w].recycled && !mm_recycle(k, queue, ways[w].f, &hung, &problem)) {
+				[bad addObject:[NSString stringWithFormat:@"%s: %@%@", ways[w].name, problem, hung && w + 1 < WAYS ?
+				    @" (the ways after it were not run)" : @""]];
+				if (hung) {
+					break;
+				}
+				continue;
+			}
 			if (!mm_targets(k, ways[w].f)) {
 				[bad addObject:[NSString stringWithFormat:@"%s: a %ux%u target was not made", ways[w].name, PERF_W,
 				    PERF_H]];
@@ -16395,7 +16758,7 @@ test_metal_msaa_memory(MetalTest *t)
 			b.label = @"metal.msaa.memory";
 			mm_encode(k, b, ways[w].f, ways[w].keep, nil);
 			if (!finish_within(@[ b ], 10, &hung, &problem)) {
-				[bad addObject:[NSString stringWithFormat:@"%s: %@%@", ways[w].name, problem, hung && w < 2 ?
+				[bad addObject:[NSString stringWithFormat:@"%s: %@%@", ways[w].name, problem, hung && w + 1 < WAYS ?
 				    @" (the ways after it were not run)" : @""]];
 				if (hung) {
 					break;
@@ -16410,7 +16773,12 @@ test_metal_msaa_memory(MetalTest *t)
 					[parts addObject:[NSString stringWithFormat:@"%@ %@", kMmResolves[r], s]];
 				}
 			}
-			if (looseAll != 0) {
+			if (looseAll != 0 && ways[w].recycled) {
+				[t note:@"%s: %u pixels that only the loads carry are not the picture but what memory may hold (Metal "
+				    "leaves them undefined after a MultisampleResolve): %u the recycled textures' palette, %u the "
+				    "0x%02x fill, %u zero, %u pass 1's clear", ways[w].name, looseAll, k->stale[MM_STALE_JUNK],
+				    k->stale[MM_STALE_FILL], MM_FILL, k->stale[MM_STALE_ZERO], k->stale[MM_STALE_CLEAR]];
+			} else if (looseAll != 0) {
 				[t note:@"%s: %u pixels that only the loads carry differ from the picture (Metal leaves them undefined "
 				    "after a MultisampleResolve; the game's frame needs them as they were)", ways[w].name, looseAll];
 			}
@@ -16422,15 +16790,215 @@ test_metal_msaa_memory(MetalTest *t)
 			[good addObject:@(ways[w].name)];
 		}
 	}
+	k->busy = k->recycled = NO;
 	if (bad.count != 0) {
-		[t fail:@"%@%@ (on the K40 port: UBWC on 4x textures through memory? metal_fd_debug=noubwc takes UBWC away)",
+		[t fail:@"%@%@ (on the K40 port: UBWC on 4x textures -- a new one on recycled memory loads noise; boot-arg "
+		    "metal_msaa_ubwc off, the default from 2026-12-23, or metal_fd_debug=noubwc takes UBWC away)",
 		    [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)", [good
 		    componentsJoinedByString:@"; "]] : @""];
 		return;
 	}
 	[t pass:@"the game's 4x scene passes at %ux%u (cleared and resolved; loaded, drawn on and resolved twice; an sRGB "
-	    "4x pass on the loaded depth and stencil) right in every pixel each way: %@", PERF_W, PERF_H, [good
+	    "4x pass on the loaded depth and stencil) right in every pixel that counts each way, on fresh and on recycled "
+	    "memory (no noise where only the loads carry a pixel): %@", PERF_W, PERF_H, [good
 	    componentsJoinedByString:@"; "]];
+}
+
+/*
+ * metal.varyings.names (1.8 (48), 2026-12-23): a fragment input gets the vertex output of the same [[user(NAME)]],
+ * whatever else each stage declares and in whatever order. Yamanote Rush's title screen (Unity's UI/Default with a
+ * RectMask2D): its vertex stage writes COLOR0, TEXCOORD0, TEXCOORD1 (the world position) and TEXCOORD2 (the clip
+ * mask), its fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2. The K40 port's translator numbered each stage's
+ * varyings in the order that stage declares them, nothing linking them by name, so the mask read the world position,
+ * its alpha came out 0, and the start button's label and the dot-matrix board were never seen. The game's 3D vertex
+ * stage writes TEXCOORD0, 5, 1, 2, 3, 4 in that order. Two pairs of stages, as the game's, through the app's own
+ * compile; each fragment input drawn into a pixel of its own (RGBA32Float), every value a different one, so that a
+ * wrong read names the output it came from:
+ *   - GAP: vertex COLOR0 (half4), TEXCOORD0 (float2), TEXCOORD1, TEXCOORD2 (float4); fragment COLOR0, TEXCOORD0,
+ *     TEXCOORD2 -- the vertex's third output not read;
+ *   - ORDER: vertex TEXCOORD0, TEXCOORD5, TEXCOORD1; fragment TEXCOORD0, TEXCOORD1, TEXCOORD5 (float4 each).
+ * PASS only when every input is its own output. (On the port: boot-arg metal_link_names=1 links them by name,
+ * hakios-alioth w23-varnames.)
+ */
+static NSString *const kVaryingNamesSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.varyings.names: vertex outputs to fragment inputs by [[user(NAME)]] ---- */\n"
+"struct VnGapOut {\n"
+"    float4 pos [[position]];\n"
+"    half4 c [[user(COLOR0)]];\n"
+"    float2 uv [[user(TEXCOORD0)]];\n"
+"    float4 wpos [[user(TEXCOORD1)]];\n"
+"    float4 mask [[user(TEXCOORD2)]];\n"
+"};\n"
+"struct VnGapIn {\n"
+"    half4 c [[user(COLOR0)]];\n"
+"    float2 uv [[user(TEXCOORD0)]];\n"
+"    float4 mask [[user(TEXCOORD2)]];\n"
+"};\n"
+"vertex VnGapOut vn_gap_v(uint vid [[vertex_id]], constant float4 *k [[buffer(0)]])\n"
+"{\n"
+"    VnGapOut o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.c = half4(k[0]);\n"
+"    o.uv = k[1].xy;\n"
+"    o.wpos = k[2];\n"
+"    o.mask = k[3];\n"
+"    return o;\n"
+"}\n"
+"fragment float4 vn_gap_f(VnGapIn in [[stage_in]], constant uint &which [[buffer(0)]])\n"
+"{\n"
+"    return which == 0u ? float4(in.c) : which == 1u ? float4(in.uv, 0.0, 0.0) : in.mask;\n"
+"}\n"
+"struct VnOrderOut {\n"
+"    float4 pos [[position]];\n"
+"    float4 t0 [[user(TEXCOORD0)]];\n"
+"    float4 t5 [[user(TEXCOORD5)]];\n"
+"    float4 t1 [[user(TEXCOORD1)]];\n"
+"};\n"
+"struct VnOrderIn {\n"
+"    float4 t0 [[user(TEXCOORD0)]];\n"
+"    float4 t1 [[user(TEXCOORD1)]];\n"
+"    float4 t5 [[user(TEXCOORD5)]];\n"
+"};\n"
+"vertex VnOrderOut vn_order_v(uint vid [[vertex_id]], constant float4 *k [[buffer(0)]])\n"
+"{\n"
+"    VnOrderOut o;\n"
+"    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+"    o.pos = float4(p, 0.0, 1.0);\n"
+"    o.t0 = k[0];\n"
+"    o.t5 = k[1];\n"
+"    o.t1 = k[2];\n"
+"    return o;\n"
+"}\n"
+"fragment float4 vn_order_f(VnOrderIn in [[stage_in]], constant uint &which [[buffer(0)]])\n"
+"{\n"
+"    return which == 0u ? in.t0 : which == 1u ? in.t1 : in.t5;\n"
+"}\n";
+
+/* a vertex output of metal.varyings.names: its [[user(NAME)]], the components a read is compared on, its value */
+typedef struct {
+	const char *name;
+	unsigned n;
+	float v[4];
+} VnVarying;
+
+/* a pair of stages: the vertex outputs in the order it declares them (its buffer 0, a float4 each); the fragment
+   inputs in the order it declares them, as indexes into out[] (the output of the same name) */
+typedef struct {
+	const char *label, *vs, *fs, *vertexNames, *fragmentNames;
+	unsigned outs, ins;
+	VnVarying out[4];
+	unsigned in[3];
+} VnPair;
+
+static const VnPair kVnPairs[2] = {
+	{ "GAP", "vn_gap_v", "vn_gap_f", "COLOR0, TEXCOORD0, TEXCOORD1, TEXCOORD2", "COLOR0, TEXCOORD0, TEXCOORD2", 4, 3,
+	  { { "COLOR0", 4, { 0.0625f, 0.1875f, 0.3125f, 0.4375f } }, { "TEXCOORD0", 2, { 0.5625f, 0.6875f, 0, 0 } },
+	    { "TEXCOORD1", 4, { 3.5f, 1.25f, 7.0f, 1.0f } }, { "TEXCOORD2", 4, { 0.25f, 0.5f, 0.75f, 1.0f } } },
+	  { 0, 1, 3 } },
+	{ "ORDER", "vn_order_v", "vn_order_f", "TEXCOORD0, TEXCOORD5, TEXCOORD1", "TEXCOORD0, TEXCOORD1, TEXCOORD5", 3, 3,
+	  { { "TEXCOORD0", 4, { 0.125f, 0.25f, 0.375f, 0.5f } }, { "TEXCOORD5", 4, { 1.5f, 2.5f, 3.5f, 4.5f } },
+	    { "TEXCOORD1", 4, { 5.25f, 6.25f, 7.25f, 8.25f } } },
+	  { 0, 2, 1 } },
+};
+
+/* the first n components of a and b within 1e-3 (every value is exact in half and float) */
+static BOOL
+vn_same(const float *a, const float *b, unsigned n)
+{
+	for (unsigned c = 0; c < n; c++) {
+		if (!(fabsf(a[c] - b[c]) <= 1e-3f)) {
+			return NO;
+		}
+	}
+	return YES;
+}
+
+static NSString *
+vn_text(const float *v, unsigned n)
+{
+	return n == 2 ? [NSString stringWithFormat:@"%.4g %.4g", v[0], v[1]] : gate_f4(v);
+}
+
+static void
+test_metal_varyings_names(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kVaryingNamesSource, &cache);
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	id<MTLCommandQueue> queue;
+
+	if (lib == nil) {
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned p = 0; p < 2; p++) {
+		const VnPair *pair = &kVnPairs[p];
+		NSMutableArray<NSString *> *wrong = [NSMutableArray array];
+		NSString *problem = nil;
+		id<MTLRenderPipelineState> pipe = gate_pipe(lib, @(pair->vs), @(pair->fs), MTLPixelFormatRGBA32Float, &problem);
+		id<MTLTexture> target = gate_texture(MTLPixelFormatRGBA32Float, pair->ins, 1,
+		    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		float k[4][4], px[3][4];
+		id<MTLCommandBuffer> b;
+		id<MTLRenderCommandEncoder> e;
+
+		if (pipe == nil || target == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", pair->label, pipe == nil ? problem :
+			    @"no RGBA32Float target"]];
+			continue;
+		}
+		for (unsigned i = 0; i < pair->outs; i++) {
+			memcpy(k[i], pair->out[i].v, sizeof(k[i]));
+		}
+		b = [queue commandBuffer];
+		e = gate_pass(b, target, YES);
+		[e setRenderPipelineState:pipe];
+		[e setVertexBytes:k length:sizeof(k[0]) * pair->outs atIndex:0];
+		for (uint32_t j = 0; j < pair->ins; j++) {
+			gate_pixel(e, j, 0);
+			[e setFragmentBytes:&j length:sizeof(j) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", pair->label, problem]];
+			continue;
+		}
+		[target getBytes:px bytesPerRow:sizeof(px[0]) * pair->ins fromRegion:MTLRegionMake2D(0, 0, pair->ins, 1)
+		    mipmapLevel:0];
+		for (unsigned j = 0; j < pair->ins; j++) {
+			const VnVarying *want = &pair->out[pair->in[j]];
+			NSString *from = @"none of the vertex's outputs";
+
+			if (vn_same(px[j], want->v, want->n)) {
+				continue;
+			}
+			for (unsigned i = 0; i < pair->outs; i++) {
+				if (i != pair->in[j] && vn_same(px[j], pair->out[i].v, MIN(want->n, pair->out[i].n))) {
+					from = [NSString stringWithFormat:@"the vertex's %s", pair->out[i].name];
+					break;
+				}
+			}
+			[wrong addObject:[NSString stringWithFormat:@"the fragment's %s read %@: %@ (the vertex's %s is %@)",
+			    want->name, vn_text(px[j], want->n), from, want->name, vn_text(want->v, want->n)]];
+		}
+		if (wrong.count != 0) {
+			[bad addObject:[NSString stringWithFormat:@"%s (vertex %s; fragment %s): %@", pair->label,
+			    pair->vertexNames, pair->fragmentNames, [wrong componentsJoinedByString:@"; "]]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@ (on the K40 port: each stage's varyings numbered in its own declaration order; boot-arg "
+		    "metal_link_names=1 links them by name)", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"every fragment input read the vertex output of its own name: GAP (vertex %s; fragment %s) and ORDER "
+	    "(vertex %s; fragment %s)", kVnPairs[0].vertexNames, kVnPairs[0].fragmentNames, kVnPairs[1].vertexNames,
+	    kVnPairs[1].fragmentNames];
 }
 
 /*
@@ -16894,6 +17462,8 @@ static const struct {
 	{ "metal.apple.stencil.masks", test_metal_apple_stencil_masks },
 	{ "metal.apple.ds.copy", test_metal_apple_ds_copy },
 	{ "metal.apple.packed.read", test_metal_apple_packed_read },
+	/* (build 48: Yamanote Rush's UI mask -- a fragment stage that skips a vertex output or orders them otherwise) */
+	{ "metal.varyings.names", test_metal_varyings_names },
 	{ "metal.gputime", test_metal_gputime },
 	/* (build 47: last of the run, its waits bounded -- a GPU that hangs on it FAILs it, the application goes on) */
 	{ "metal.compute.skinning", test_metal_compute_skinning },

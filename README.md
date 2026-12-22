@@ -91,6 +91,22 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     at a time: the kernel alone, the kernel with a draw, the whole frame (the dispatch, 300 heavy draws and the 4x
     passes above), and the frame after 30 frames without the kernel. It stops at the first step that hangs and reports
     how far it got.
+- Since 1.8 (build 48):
+  - `metal.msaa.memory` also runs on recycled memory, the way the game's textures are made. Before each of three
+    more variants it draws six 4x textures of the same memory size but another layout (576x1808) with a palette and
+    fills three buffers with 0x5a, lets them all go, and only then makes new targets, which then usually get that
+    memory. These variants draw a busy picture (noise, gradients, flat blocks) so that UBWC compression has varied
+    blocks to handle. With the game's store actions, the first pass resolves in tile memory and never writes the 4x
+    samples, so a pixel that only the next pass's load carries can hold only what the memory held before: the
+    picture, the palette, the 0x5a fill, zero, or the clear colour. Anything else is noise, as the game's thin strips
+    are; it FAILs, and the case reports the rows as ranges. The variant's note counts which of these the loaded
+    pixels matched. A third recycled variant keeps the 4x colour, so every pixel counts. The three build 47 variants
+    are still there, on fresh memory.
+  - `metal.varyings.names`: each fragment input must get the vertex output with the same `[[user(NAME)]]`. The case
+    copies Yamanote Rush's UI/Default with a RectMask2D: the vertex stage writes COLOR0, TEXCOORD0, TEXCOORD1 and
+    TEXCOORD2, and the fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2. A second pair declares them in another
+    order: TEXCOORD0, 5, 1 in the vertex stage and TEXCOORD0, 1, 5 in the fragment stage. Every value is different,
+    so a wrong read names the output it came from.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

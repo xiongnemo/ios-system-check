@@ -75,6 +75,18 @@
   - `metal.compute.skinning.frame` 只由 `systemcheck://metal/skinning` 启动。它把游戏的一帧一步一步搭起来：只有
     kernel、kernel 加一次绘制、整帧（dispatch、300 次重绘制和上面的 4x pass）、先画 30 帧不带 kernel 再上整帧。遇到第一
     个卡死的步骤就停下，报告走到了哪一步。
+- 从 1.8（build 48）起：
+  - `metal.msaa.memory` 还在回收来的内存上跑，和游戏的纹理一样。另外三种变体每种开始前，先用一组调色板颜色画六张
+    内存大小相同、布局不同（576x1808）的 4x 纹理，再往三个缓冲区里填 0x5a，全部释放，然后才建新的目标；新目标通常
+    就拿到这些内存。这几种变体画的是一张“忙”的图（噪点、渐变、纯色小块），让 UBWC 压缩遇到各种各样的块。用游戏自己的
+    store action 时，第一个 pass 在 tile 内存里 resolve，从不写 4x 采样，所以只靠下一个 pass 载入带来的像素只可能是
+    内存里原来的东西：画面本身、调色板颜色、0x5a、零或清除色。其他值都是噪点，就像游戏里那些细横条；这会 FAIL，
+    并按区间报告是哪些行。变体的注释会统计载入的像素各对上了哪一种。第三种回收内存的变体保留 4x 颜色，每个像素都算。
+    build 47 的三种变体仍在，用的是干净的内存。
+  - `metal.varyings.names`：每个 fragment 输入都要拿到同名 `[[user(NAME)]]` 的 vertex 输出。这个用例照搬 Yamanote
+    Rush 带 RectMask2D 的 UI/Default：vertex 阶段写 COLOR0、TEXCOORD0、TEXCOORD1、TEXCOORD2，fragment 阶段读 COLOR0、
+    TEXCOORD0、TEXCOORD2。第二组换了声明顺序：vertex 阶段是 TEXCOORD0、5、1，fragment 阶段是 TEXCOORD0、1、5。每个值都
+    不一样，所以读错时能看出读到的是哪个输出。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
