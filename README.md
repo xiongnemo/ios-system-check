@@ -83,9 +83,9 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     the last frame must be (1, 0.125, 0) on the left and (0.25, 0.625, 0.75) on the right. A second way gives pass B
     no draw at all; it must then resolve pass A's picture. A wrong pixel says what it holds: an older frame's colour
     or zero, plus the green once for every pass B that added it (samples pass A never wrote), or pass A's colour
-    without the green. A driver that never writes the samples there FAILs from the first frame. The port's candidate
-    fix is its driver's switch `metal_tile_unresolve=1`, which copies the resolve back into every sample before such
-    a load.
+    without the green. A driver that never writes the samples there FAILs from the first frame. The port's fix is
+    its driver's `metal_tile_unresolve` (on by default since 2026-12-23; `metal_tile_unresolve=0` is the old road),
+    which copies the resolve back into every sample before such a load.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

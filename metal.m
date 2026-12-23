@@ -13618,8 +13618,8 @@ test_metal_gputime(MetalTest *t)
  * and (0.25, 0.625, 0.75) on the right. A wrong pixel is named (mr_whose): pass A's colour without the green (pass B's
  * draw or its resolve lost); an older frame's C or Q, or zero, plus the green as many times as pass B added it
  * (samples pass A did not write, the green piling up a frame at a time as the game's reflection does); none of them
- * (memory from before the case). On the port, metal_tile_unresolve=1 -- the candidate fix -- copies the resolve back
- * into every sample before a pass loads them.
+ * (memory from before the case). On the port, metal_tile_unresolve (the fix, on by default since 2026-12-23;
+ * metal_tile_unresolve=0 brings back the old road) copies the resolve back into every sample before a pass loads them.
  */
 static NSString *const kMsaaReloadSource = @
 "#include <metal_stdlib>\n"
@@ -13954,8 +13954,8 @@ test_metal_msaa_reload(MetalTest *t)
 		[t fail:@"%@%@ (Yamanote Rush's rain on the K40 port: its driver resolves a 4x pass that clears and stores "
 		    "MultisampleResolve inside the GPU's tiles, writing the resolve and never the 4x samples, which the next "
 		    "pass then loads; Metal leaves those samples undefined, but Unity on this device relies on them being "
-		    "kept; metal_tile_unresolve=1, the candidate fix, copies the resolve back into every sample before such a "
-		    "load)",
+		    "kept; its fix, metal_tile_unresolve (on by default since 2026-12-23; metal_tile_unresolve=0 is the old road), "
+		    "copies the resolve back into every sample before such a load)",
 		    [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
 		    [good componentsJoinedByString:@"; "]] : @""];
 		return;

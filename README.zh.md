@@ -67,8 +67,9 @@
     整个目标上加 (0, 0.125, 0)，再 resolve。每帧 resolve 出来的每个像素都精确比较：最后一帧左边必须是 (1, 0.125, 0)，
     右边必须是 (0.25, 0.625, 0.75)。第二种做法让 pass B 什么都不画，这时它 resolve 出来的必须就是 pass A 的画面。读错
     的像素会说明它装的是什么：更早一帧的颜色或 0，加上每个叠过绿色的 pass B 各一份绿色（pass A 从没写过的采样），或者
-    是 pass A 的颜色却少了绿色。从不在那里写采样的驱动从第一帧起就 FAIL。移植版的候选修复是驱动的开关
-    `metal_tile_unresolve=1`：在这种读回之前把 resolve 的结果复制回每个采样。
+    是 pass A 的颜色却少了绿色。从不在那里写采样的驱动从第一帧起就 FAIL。移植版的修复是驱动的
+    `metal_tile_unresolve`（2026-12-23 起默认开启；`metal_tile_unresolve=0` 回到旧做法）：在这种读回之前把 resolve
+    的结果复制回每个采样。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
