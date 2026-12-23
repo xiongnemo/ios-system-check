@@ -190,9 +190,9 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     (only `metal.compute.skinning` and the GPU counters after it), so that a crash hides few other cases. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
 - Since 1.8 (build 60):
   - `metal.maps.satellite` (right after `metal.stencil.edges`) draws Apple Maps' satellite pass as the K40 port's
-    driver logged it ([hakios-alioth #11](https://github.com/xiongnemo/hakios-alioth/issues/11): there the roads come
-    out as a faint translucent veil with thin straight lines running out from their junctions, and they are right when
-    the driver is held to one sample; every other 4x and stencil case passes there). One scene, its picture worked out
+    driver logged it ([hakios-alioth #11](https://github.com/xiongnemo/hakios-alioth/issues/11): there the roads came
+    out as a faint translucent veil with thin straight lines running out from their junctions, and they were right when
+    the driver was held to one sample; every other 4x and stencil case passes there). One scene, its picture worked out
     in the app: a 4x BGRA8Unorm colour and a 4x Depth32Float_Stencil8 at the screen's size (1125x2436 on the phone),
     Private, loaded DontCare and resolved into one sample, with a visibility result buffer; cleared by a draw (stencil
     128); a satellite picture of flat colour blocks sampled nearest (stencil 1 everywhere); three concave road shapes,
@@ -205,7 +205,10 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     C, the 4x textures memoryless; D, loads that clear instead of DontCare; E, no visibility buffer; F, no framebuffer
     read; G, one sample (the control); H, Stencil8 with no depth. A wrong way gives how many of its pixels are wrong
     (on the roads and off them), the first with what it should be and what it holds (the road untinted, the satellite
-    with no road, ...), and the rows. New in build 60; not run on the phone yet.
+    with no road, ...), and the rows. On the phone (2026-12-24), before the port's fix: ways A, B, C, D, E and H wrong, F (no framebuffer read)
+    and G (one sample) right -- the framebuffer read of a 4x attachment resolved in the tiles. With the fix (the port's
+    alioth branch since 2026-12-24) every way is right, and with it turned off (boot-arg `metal_fbread_samples=0`) the
+    same six are wrong again; Maps' satellite view came out right with it.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
