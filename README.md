@@ -97,7 +97,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     The fragment shader is drawn over 64x64 RGBA32Float and the kernel writes 256 float4; every value must be the
     exact sum, and a wrong one names the way, how many are wrong and what the first holds. A driver whose block is too
     small crashes the app here; the next launch marks the case CRASHED and goes on, and the case is the last of a Run,
-    so that a crash hides no other case. The port's candidate fix sizes the block for the shader's immediates.
+    so that a crash hides no other case. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

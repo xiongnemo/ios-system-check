@@ -13977,8 +13977,9 @@ test_metal_msaa_reload(MetalTest *t)
  * its first dispatch. ir3 puts there every literal an instruction cannot hold (a mad holds none), once however often it
  * is used, four to a vec4. The ring cannot grow: past its end the driver took it for a ring that can and died on the
  * address 0x1 (SIGSEGV). System Check 55's stress shader (mesh_big: ~9,000 instructions, ~1,000 distinct literals,
- * ir3's "constlen 260") took the application down at its first draw that way. The port's candidate fix sizes those
- * rings for the shader's immediates.
+ * ir3's "constlen 260") took the application down at its first draw that way. The port's fix (in its alioth branch since
+ * 2026-12-23) sizes those rings for the shader's immediates; on the phone this case passed with it and crashed without it
+ * (the compute way first).
  *
  * Why 1,400: 350 vec4 of immediates, 1,400 dwords -- past the ring with nothing else in it -- while the fragment shader
  * stays well under ir3's 512 vec4 for the vertex and fragment shader together, past which it would switch to the
