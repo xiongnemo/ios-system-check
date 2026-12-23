@@ -35,6 +35,26 @@
 - `metal.stress` 只由 **Stress** 按钮（左上角）或 `systemcheck://metal/stress` 启动：先 `metal.register`，然后约 30
   秒连续提交命令缓冲区，每个是一个 100 次绘制的 4x pass（卡通和局部数组两种着色器轮流）加一次 compute，同时最多 3
   个在途。这期间屏幕不动。有命令缓冲区以错误结束、从提交到完成超过 2 秒、算出错的结果，或者一去不回，都判 FAIL。
+  从 build 50 起，`systemcheck://metal/stress?seconds=N` 让它跑 N 秒（最多 1800 秒，可以跑到和游戏卡死 GPU 一样
+  久），Stress 按钮会在它前后跑 `gpu.supply` 和 `gpu.hangs`。运行期间 GPU 卡死也判 FAIL（前后各读一次下面的卡死
+  次数）。在 K40 移植上跑 600 秒通过了（30551 个命令缓冲区，没有卡死），而 Yamanote Rush 4 到 6 分钟就会让 GPU
+  卡死，所以光靠这个负载复现不了那次卡死。从 build 51 起，它的绘制所用的顶点着色器还会像游戏的顶点着色器那样，每次绘制
+  用 uniform 算一遍同样的东西（Mesa 在 Adreno 650 上把这部分作为 early preamble 运行）。这是对卡死原因的一个猜测，
+  后来证明猜错了：关掉 early preamble 游戏照样会卡死 GPU。从 build 52 起，每一帧先画游戏卡死时那种几何：一张由约
+  2.5 像素的小三角形组成的密网格，顶点带 Unity 网格顶点的那些属性（位置、法线、切线、两组 UV、颜色，经顶点描述符读取），
+  并有 7 个 varying，从后往前在整个目标上画 6 遍（每帧 240 万个三角形；游戏的场景
+  pass 约 270 万个），然后才是那 100 个方块绘制。从 build 53 起，这 6 层里有 4 层用“重”片元着色器来画，每个要同时在
+  寄存器里放 18 到 24 个 vec4。原因是：游戏卡死 GPU 时，它的场景着色器以 128 线程宽运行，寄存器占用正好占满 Adreno 650
+  的整个寄存器堆。在 K40 移植上，build 53 跑了 900 秒没有卡死 GPU，而游戏几分钟内就会卡死，所以它复现不了那次卡死。
+  从 build 54 起，网格按游戏场景的方式来画：16 位索引的绘制，剔除背面（一半三角形朝向背面）。另外再加两层，把整张网格
+  压进第 800 到 880 行，也就是游戏卡死的地方：那里的三角形比一个像素还小，就像远处的几何体那样。从 build 55 起，还有
+  三层会画一个非常长的片元着色器（约 7000 条指令，带分支），和一个短的着色器一次一个交替着画：游戏的场景着色器约 7300
+  条指令，远超 GPU 指令缓存的容量，而且是夹在短着色器中间画的。build 54 和 55 能不能复现这次卡死，还没在手机上试过。
+- `gpu.supply` 和 `gpu.hangs`（build 50）读 K40 移植内核的计数，读不到时判 SKIP。`gpu.supply`
+  （`kern.hakios.gpu_supply`）说明 GPU 用的是哪套频率和供电表：手机自己的（开机参数 `gpu_opp=1`）还是移植原来的那套，
+  只作说明。`gpu.hangs`（`kern.hakios.gpu_hangs`）总是一次运行的最后一项：开机以来 GPU 卡死过就判 FAIL，并写明其中
+  几次发生在这次运行期间。每次卡死，内核都会重置 GPU，并丢掉让它卡死的那个应用的工作。所以运行之前玩游戏时出的卡死，
+  也会在这里显示出来。
 - 从 1.8（build 41）起，Metal 页的 Run 还为 Scene 页的已知答案在 K40 移植版上查出的每一类驱动 bug 各设了一个用例。
   答案都由应用自己算出、精确比较；失败时写明读到了什么、应该是什么：
   - `metal.sampler.index`：2D 纹理通过绑定在别的索引上的 sampler state 采样：索引 1 且 0 上没绑（这个 bug：读出全
@@ -56,6 +76,48 @@
   - `metal.gputime`：六个已知工作量的命令缓冲区（大小交替），再加一个空的。它们的 `GPUStartTime`/`GPUEndTime` 要
     有序、不重叠、做了事的要大于 0，每个的时间要和工作量相称。K40 移植版的驱动报的是缓冲区完成的时刻，不是真正运行
     的时间，所以这个用例在那里预计会失败；它照实报告读到的数。
+- 从 1.8（build 47）起，Run 还按预期结果测试 Metal 功能，照着一个 Unity 游戏（Yamanote Rush）画的东西和 Apple
+  自己录下的答案来写：
+  - `metal.msaa.memory`：游戏的 4x 场景 pass，用它的尺寸 673x1458：RG11B10Float 加 Depth32Float_Stencil8，先清除并
+    resolve，再两次载入、在上面画、再 resolve，中间夹一个在载入的深度和模板上画的 4x BGRA8Unorm_sRGB pass。三种变体：
+    游戏自己的 store action、用 StoreAndMultisampleResolve 保留 4x 颜色、以及颜色换成 BGRA8Unorm_sRGB。每个 resolve
+    的每个像素都检查，错的行按区间报告。
+  - `metal.ui.text`：Unity 的 UI/Default 文字（A8 字模图集 64x64、512x1024、1024x1024，加 (1, 1, 1, 0) 再乘顶点颜色，
+    alpha 混合）画进 BGRA8Unorm_sRGB 和 RG11B10Float。然后在一个命令缓冲区里走完整条 UI 链：4x RG11B10Float 场景并
+    resolve；它的 443x959 副本；一块采样副本的磨砂面板；一条 1825x200 的 sRGB 横幅；面板上的文字。整条链画进
+    2048x1536 的 RGBA8Unorm 和 1080x2400 的 BGRA8Unorm_sRGB。
+  - `metal.apple.stencil.refs`、`metal.apple.stencil.masks`、`metal.apple.ds.copy`、`metal.apple.packed.read`：取自
+    [metal2vulkan](https://github.com/steelbrain/metal2vulkan) 一致性测试的四个用例，预期答案就是它录下的结果（Apple
+    M3 Max）：正反面模板参考值、模板读写掩码、Depth32Float_Stencil8 两个平面的复制、经过 swizzle 读取 16 位打包格式。
+  - `metal.compute.skinning`：Unity 的 GPU 蒙皮 kernel（每个顶点两根骨骼，顶点数来自常量缓冲区），以多种方式读回并
+    用来绘制。它排在最后，因为卡死在它上面的 GPU 会挡住后面的一切。每次等待最多 10 秒，所以卡死只让这个用例 FAIL，
+    应用继续运行。
+  - `metal.compute.skinning.frame` 只由 `systemcheck://metal/skinning` 启动。它把游戏的一帧一步一步搭起来：只有
+    kernel、kernel 加一次绘制、整帧（dispatch、300 次重绘制和上面的 4x pass）、先画 30 帧不带 kernel 再上整帧。遇到第一
+    个卡死的步骤就停下，报告走到了哪一步。
+- 从 1.8（build 48）起：
+  - `metal.msaa.memory` 还在回收来的内存上跑，和游戏的纹理一样。另外三种变体每种开始前，先用一组调色板颜色画六张
+    内存大小相同、布局不同（576x1808）的 4x 纹理，再往三个缓冲区里填 0x5a，全部释放，然后才建新的目标；新目标通常
+    就拿到这些内存。这几种变体画的是一张“忙”的图（噪点、渐变、纯色小块），让 UBWC 压缩遇到各种各样的块。用游戏自己的
+    store action 时，第一个 pass 在 tile 内存里 resolve，从不写 4x 采样，所以只靠下一个 pass 载入带来的像素只可能是
+    内存里原来的东西：画面本身、调色板颜色、0x5a、零或清除色。其他值都是噪点，就像游戏里那些细横条；这会 FAIL，
+    并按区间报告是哪些行。变体的注释会统计载入的像素各对上了哪一种。第三种回收内存的变体保留 4x 颜色，每个像素都算。
+    build 47 的三种变体仍在，用的是干净的内存。
+  - `metal.varyings.names`：每个 fragment 输入都要拿到同名 `[[user(NAME)]]` 的 vertex 输出。这个用例照搬 Yamanote
+    Rush 带 RectMask2D 的 UI/Default：vertex 阶段写 COLOR0、TEXCOORD0、TEXCOORD1、TEXCOORD2，fragment 阶段读 COLOR0、
+    TEXCOORD0、TEXCOORD2。第二组换了声明顺序：vertex 阶段是 TEXCOORD0、5、1，fragment 阶段是 TEXCOORD0、1、5。每个值都
+    不一样，所以读错时能看出读到的是哪个输出。
+- 从 1.8（build 49）起：
+  - `metal.msaa.bins` 照游戏的做法画 Yamanote Rush 的第二个场景 pass：只有一个 4x RG11B10Float 颜色目标（没有深度和
+    模板），先清除，再用一次绘制盖满整个目标，然后 resolve（MultisampleResolve）进一张单采样的 RG11B10Float 纹理。
+    尺寸有三个：886x1918 和 779x1688，游戏在最初几秒出现细横条时就是这两个尺寸；还有 673x1458，到这个尺寸横条就没了
+    （对照组）。每个像素都有自己独有的颜色（x 和 y 分散在红、绿、蓝里，每个值在 RG11B10Float 里都是精确的），所以从
+    别处来的一块像素每个像素都会错，读错的像素还能看出装的是哪个像素的颜色。每次 resolve 的每个像素都检查；失败时报告
+    是哪个尺寸、错的行（按区间）和错了多少像素。在 K40 移植版上，freedreno 让一个 bin 占满整个 GMEM（886x1918 是 5x5 个
+    192x384 的 bin，779x1688 是 3x7 个 288x256），这样的 bin 最后 48 KB 落在 CCU 的颜色缓存下面，而 2D 引擎 resolve
+    RG11B10Float 时正是经过这个缓存写的。这样的驱动在前两个尺寸会 FAIL：每个 bin 的最后几行都是错的（886x1918 是
+    368-383、752-767……；779x1688 是每 256 行的最后 11 行左右）。对照组在那里能通过，因为它的 bin（4x4 个 192x368）
+    停在缓存之前。
 - 从 1.8（build 57）起：
   - `metal.msaa.reload` 重现 Yamanote Rush 下雨时的问题：一个在 tile 里 resolve 的 4x pass，被下一个 pass 读回。游戏
     的一帧（673x1458）里，一个 4x RG11B10Float 颜色先清除、绘制，再以 MultisampleResolve 存进一张单采样纹理；之后的
@@ -78,8 +140,8 @@
     `fma(a, s, 字面量)` 逐个加上它的字面量，s = 1 在运行时读入，这样什么都不会被折叠；每个字面量都是 2^-22 的奇数倍，
     在 0.00098 到 0.0025 之间，所以每个分量的和在 float32 里无论按什么顺序相加都是精确的。片段着色器画满 64x64 的
     RGBA32Float，kernel 写 256 个 float4；每个值都必须正好等于这个和，读错时会说明是哪种做法、错了多少个、第一个错的
-    装的是什么。区域太小的驱动会在这里让应用崩溃；下次启动时把这个用例标成 CRASHED 并继续，而且它是 Run 的最后一个，
-    崩溃不会挡住别的用例。移植版的修复（2026-12-23 起在它的 alioth 分支里）按着色器的立即数来定这块区域的大小：在手机上，有这个修复时本用例通过，没有时应用崩溃。
+    装的是什么。区域太小的驱动会在这里让应用崩溃；下次启动时把这个用例标成 CRASHED 并继续，而且它排在 Run 的末尾（后面
+    只有 `metal.compute.skinning` 和 GPU 计数），崩溃挡不住几个别的用例。移植版的修复（2026-12-23 起在它的 alioth 分支里）按着色器的立即数来定这块区域的大小：在手机上，有这个修复时本用例通过，没有时应用崩溃。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
@@ -142,7 +204,8 @@
   和计数的最后一个值。公式也写在 `scene.m`（`pattern_pixel`）里。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` 切到那个标签页，带
-  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://scene/pattern` 是上面的
+  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://metal/skinning` 单独运行
+  `metal.compute.skinning.frame`（可能让 GPU 卡死）。`systemcheck://scene/pattern` 是上面的
   测试图。`systemcheck://effects/photos` 往相册里加
   60 张编号的测试图。
   `systemcheck://effects/still?scene=NAME`（不带 `?scene` 就依次显示全部场景）把一个 Effects 场景定格显示——动画停在

@@ -40,6 +40,32 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   then about 30 s of command buffers, each a 100-draw 4x pass (the toon and the arrays shaders in turn) and a compute
   dispatch, at most 3 in flight. The screen does not change meanwhile. It fails on any command buffer that ends with an
   error, takes over 2 s from commit to completion, or computes a wrong result, and on one that never comes back.
+  Since build 50, `systemcheck://metal/stress?seconds=N` runs it for N seconds (at most 1800) -- as long as a game took
+  to hang the GPU -- and the Stress button runs `gpu.supply` and `gpu.hangs` around it. A GPU hang during the run
+  fails it too (the hang count below, read before and after). On the K40 port a 600 s run passed (30551 command
+  buffers, no hang) where Yamanote Rush hangs the GPU in 4-6 minutes, so this load alone does not reproduce that hang.
+  Since build 51 its draws' vertex shader also computes, once a draw, what the game's vertex shaders compute from their
+  uniforms (Mesa runs that part on the Adreno 650 as an early preamble). That was a guess at the hang's cause, and
+  it was wrong: the game hangs the GPU with early preambles turned off as well. Since build 52 each frame starts with
+  the kind of geometry the game hangs in -- a dense mesh of ~2.5-pixel triangles whose vertices carry what a Unity
+  mesh's do (position, normal, tangent, two UV sets, a colour, read through a vertex descriptor) and 7 varyings,
+  drawn 6 times back to front over the whole target (2.4 million triangles a frame; the game's scene pass has about
+  2.7 million) -- and then the 100 tile draws. Since build 53, four of the 6 layers are drawn with heavy fragment
+  shaders, each holding 18-24 vec4 values in registers at once. The reason: when the game hung the GPU, its scene
+  shader ran 128 threads wide with a register footprint that filled the Adreno 650's whole register file. On the K40
+  port, build 53 ran 900 s without a GPU hang, where the game hangs the GPU within minutes, so it does not reproduce
+  that hang. Since build 54 the mesh is drawn as the game's scene is: in draws of 16-bit indices, with back faces
+  culled (half of its triangles face away). Two more layers squeeze the whole mesh into rows 800-880, where the game
+  hangs: there the triangles are smaller than a pixel, as distant geometry is. Since build 55 three layers also draw
+  a very long fragment shader (about 7,000 instructions, with branches), in turn with a short one, draw by draw: the
+  game's scene shader is about 7,300 instructions, far more than the GPU's instruction cache holds, and it is drawn
+  among short ones. Whether builds 54 and 55 reproduce the hang has not been tried on the phone yet.
+- `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
+  `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
+  (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
+  the last case of a run and FAILs when the GPU has hung since the phone started, saying how many of those hangs came
+  during the run: each time, the kernel reset the GPU and dropped the work of the app that hung it. So a hang in a
+  game played before the run shows here.
 - Since 1.8 (build 41) the Metal tab's Run also has a case for each class of driver bug the Scene tab's known answers
   found on the K40 port. Each checks exact answers worked out in the app, and each failure says what it read and what
   it expected:
@@ -69,6 +95,57 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     `GPUStartTime`/`GPUEndTime` must be in order, must not overlap, must be above 0 for buffers that did work, and
     each buffer's time must match the size of its work. The K40 port's driver reports when buffers complete, not when
     they ran, so this case is expected to fail there; it reports what it read.
+- Since 1.8 (build 47) Run also tests Metal features against expected results, shaped after what a Unity game
+  (Yamanote Rush) draws and after Apple's own recorded answers:
+  - `metal.msaa.memory`: the game's 4x scene passes at its size, 673x1458: RG11B10Float with Depth32Float_Stencil8,
+    cleared and resolved, then loaded, drawn on and resolved twice, with a 4x BGRA8Unorm_sRGB pass on the loaded depth
+    and stencil between. It has three variants: the game's store actions, the 4x colour kept with
+    StoreAndMultisampleResolve, and the same with a BGRA8Unorm_sRGB colour. Every pixel of every resolve is checked;
+    wrong rows are reported as ranges.
+  - `metal.ui.text`: Unity's UI/Default text (A8 atlases, 64x64, 512x1024 and 1024x1024, plus (1, 1, 1, 0), times the
+    vertex colour, alpha-blended) into BGRA8Unorm_sRGB and RG11B10Float. Then the whole UI chain in one command buffer:
+    a 4x RG11B10Float scene, resolved; a 443x959 copy of it; a frosted panel that samples the copy; a 1825x200 sRGB
+    banner; text on the panel. The chain goes into a 2048x1536 RGBA8Unorm and a 1080x2400 BGRA8Unorm_sRGB.
+  - `metal.apple.stencil.refs`, `metal.apple.stencil.masks`, `metal.apple.ds.copy` and `metal.apple.packed.read`: four
+    cases of [metal2vulkan](https://github.com/steelbrain/metal2vulkan)'s conformance suite. The expected answers are
+    the ones its recordings hold (an Apple M3 Max): front and back stencil references, stencil read and write masks,
+    Depth32Float_Stencil8 copies of both planes, and reads of the packed 16-bit formats through swizzles.
+  - `metal.compute.skinning`: Unity's GPU skinning kernel (two bones a vertex, the count from a constant buffer),
+    read back and drawn from in several ways. It runs last, because a GPU that hangs on it would stop everything after
+    it. Every wait is bounded at 10 s, so a hang FAILs the case and the app keeps running.
+  - `metal.compute.skinning.frame` runs only from `systemcheck://metal/skinning`. It builds the game's frame up one step
+    at a time: the kernel alone, the kernel with a draw, the whole frame (the dispatch, 300 heavy draws and the 4x
+    passes above), and the frame after 30 frames without the kernel. It stops at the first step that hangs and reports
+    how far it got.
+- Since 1.8 (build 48):
+  - `metal.msaa.memory` also runs on recycled memory, the way the game's textures are made. Before each of three
+    more variants it draws six 4x textures of the same memory size but another layout (576x1808) with a palette and
+    fills three buffers with 0x5a, lets them all go, and only then makes new targets, which then usually get that
+    memory. These variants draw a busy picture (noise, gradients, flat blocks) so that UBWC compression has varied
+    blocks to handle. With the game's store actions, the first pass resolves in tile memory and never writes the 4x
+    samples, so a pixel that only the next pass's load carries can hold only what the memory held before: the
+    picture, the palette, the 0x5a fill, zero, or the clear colour. Anything else is noise, as the game's thin strips
+    are; it FAILs, and the case reports the rows as ranges. The variant's note counts which of these the loaded
+    pixels matched. A third recycled variant keeps the 4x colour, so every pixel counts. The three build 47 variants
+    are still there, on fresh memory.
+  - `metal.varyings.names`: each fragment input must get the vertex output with the same `[[user(NAME)]]`. The case
+    copies Yamanote Rush's UI/Default with a RectMask2D: the vertex stage writes COLOR0, TEXCOORD0, TEXCOORD1 and
+    TEXCOORD2, and the fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2. A second pair declares them in another
+    order: TEXCOORD0, 5, 1 in the vertex stage and TEXCOORD0, 1, 5 in the fragment stage. Every value is different,
+    so a wrong read names the output it came from.
+- Since 1.8 (build 49):
+  - `metal.msaa.bins` draws Yamanote Rush's second scene pass the way the game does: a 4x RG11B10Float colour target
+    and nothing else (no depth or stencil), cleared, one draw over the whole target, resolved (MultisampleResolve)
+    into a one-sample RG11B10Float texture. It does this at 886x1918 and 779x1688, the sizes at which the game showed
+    thin horizontal strips in its first seconds, and at 673x1458, where the strips were gone (the control). Every
+    pixel gets a colour of its own (x and y spread over red, green and blue, each value exact in RG11B10Float), so a
+    block of pixels from anywhere else is wrong in every pixel, and a wrong pixel says whose colour it holds. Every
+    pixel of each resolve is checked; a failure gives the size, the wrong rows as ranges, and how many pixels. On the
+    K40 port, freedreno lets a bin fill the whole GMEM (5x5 bins of 192x384 at 886x1918, 3x7 of 288x256 at
+    779x1688), and the last 48 KB of such a bin lie under the CCU's colour cache, which the 2D engine's resolve of
+    RG11B10Float writes through. A driver like that FAILs at the first two sizes: the last rows of every bin are wrong
+    (368-383, 752-767, ... at 886x1918; about the last 11 of every 256 at 779x1688). The control passes there,
+    because its bins (4x4 of 192x368) stop short of the cache.
 - Since 1.8 (build 57):
   - `metal.msaa.reload` reproduces Yamanote Rush's rain: a 4x pass resolved in the tiles, loaded by the next pass. In
     the game's frame (673x1458) a 4x RG11B10Float colour is cleared, drawn and stored with MultisampleResolve into a
@@ -96,8 +173,8 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     an odd number of 2^-22 steps between 0.00098 and 0.0025, so each component's sum is exact in float32 in any order.
     The fragment shader is drawn over 64x64 RGBA32Float and the kernel writes 256 float4; every value must be the
     exact sum, and a wrong one names the way, how many are wrong and what the first holds. A driver whose block is too
-    small crashes the app here; the next launch marks the case CRASHED and goes on, and the case is the last of a Run,
-    so that a crash hides no other case. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
+    small crashes the app here; the next launch marks the case CRASHED and goes on, and the case comes late in a Run
+    (only `metal.compute.skinning` and the GPU counters after it), so that a crash hides few other cases. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
@@ -173,7 +250,8 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   (`pattern_pixel`).
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
 - From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` opens that tab,
-  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://scene/pattern` is the
+  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://metal/skinning` runs
+  `metal.compute.skinning.frame` alone (it may hang the GPU). `systemcheck://scene/pattern` is the
   test pattern above. `systemcheck://effects/photos` adds
   60 numbered test pictures to Photos.
   `systemcheck://effects/still?scene=NAME` (without `?scene`: every scenario in turn) shows an Effects scenario frozen

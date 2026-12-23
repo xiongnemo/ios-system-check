@@ -6,7 +6,8 @@
 // an iPhone it is an ordinary application. Nothing runs by itself: a tab's Run button, or a URL from the computer --
 //     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
-//     systemcheck://metal/stress                                 (the Metal tab's Stress button: ~30 s of heavy frames)
+//     systemcheck://metal/stress[?seconds=N]                     (the Metal tab's Stress button: ~30 s of heavy frames)
+//     systemcheck://metal/skinning                               (metal.compute.skinning.frame alone: may hang the GPU)
 //     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque][&lut=off]...
 //                                                                (the Scene tab's Run: 30 s at 0.6 by default)
 //     systemcheck://scene/pattern[?seconds=N][&pattern=anim]     (a fixed test pattern full screen, 10 s: README)
@@ -378,7 +379,9 @@ query_value(NSURL *url, NSString *name)
 				/* (the tab in front first: the scenario goes into its window) */
 				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
 			} else if ([url.path isEqualToString:@"/stress"] && [tabs[i].name isEqualToString:@"metal"]) {
-				metal_stress();
+				metal_stress(query_value(url, @"seconds").doubleValue);
+			} else if ([url.path isEqualToString:@"/skinning"] && [tabs[i].name isEqualToString:@"metal"]) {
+				metal_skinning();
 			} else if (([url.path isEqualToString:@"/run"] || [url.path isEqualToString:@"/pattern"]) &&
 			    [tabs[i].name isEqualToString:@"scene"]) {
 				NSMutableDictionary<NSString *, NSString *> *query = [NSMutableDictionary dictionary];
