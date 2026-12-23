@@ -548,8 +548,8 @@ test_gpu_dropped(MetalTest *t)
 		[t pass:@"the kernel gave every GPU submission to the GPU since the phone started (kern.hakios.gpu_dropped 0)"];
 		return;
 	}
-	[t fail:@"%u GPU submission%s the kernel never gave to the GPU since the phone started: their work was not drawn "
-	    "(kern.hakios.gpu_dropped)", dropped, dropped == 1 ? "" : "s"];
+	[t fail:@"%u GPU submission%s the kernel never gave to the GPU since the phone started: %s work was not drawn "
+	    "(kern.hakios.gpu_dropped)", dropped, dropped == 1 ? "" : "s", dropped == 1 ? "its" : "their"];
 }
 
 /*
@@ -11406,7 +11406,8 @@ mesh_heavy_source(void)
  * never arrives would. Mesa works around such a fetch for compute (the fetch bounds-checked against the other register
  * context's SP_FS_INSTRLEN); nothing does for draws. Every shader here was short until now. mesh_big: MESH_BIG_BLOCKS
  * if/else blocks over MESH_BIG_ACC float4 values, MESH_BIG_STEPS steps a side (the condition differs pixel to pixel, so
- * the branches are real and their targets far apart), a nested if in each, a texture sample every 4 blocks: ~7,000
+ * the branches are real and their targets far apart), a nested if in each, a texture sample every 4 blocks: ~9,000 (ir3
+ * on the K40 port, 12-23: 9,080; YR/Toon 8,487 by the same count)
  * instructions in the binary. Drawn in turn with a short one, draw by draw (MESH_TURN_SPLIT draws a band: the two
  * register contexts hold a long and a short fragment shader, as the game's do). Generated text.
  */
@@ -13193,7 +13194,7 @@ test_metal_stress(MetalTest *t)
 	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, MESH_DRAWS + MESH_HORIZON,
 	    MESH_COLS * MESH_ROWS * 2, MESH_BANDS, (unsigned long)heavy.count + (heavy.count != 0), MESH_HEAVY_FIRST,
 	    MESH_HEAVY_FIRST + MESH_HEAVY_STEP * (MESH_HEAVY_KINDS - 1),
-	    big != nil ? "3 layers in 16 draws a band, the long fragment shader mesh_big (~8,000 instructions, branches) and a "
+	    big != nil ? "3 layers in 16 draws a band, the long fragment shader mesh_big (~9,000 instructions, branches) and a "
 	    "short one in turn" : "no mesh_big", MESH_HORIZON, (unsigned)N, tally.worst,
 	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
 	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time */

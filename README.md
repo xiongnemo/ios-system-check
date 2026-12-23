@@ -57,9 +57,13 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   that hang. Since build 54 the mesh is drawn as the game's scene is: in draws of 16-bit indices, with back faces
   culled (half of its triangles face away). Two more layers squeeze the whole mesh into rows 800-880, where the game
   hangs: there the triangles are smaller than a pixel, as distant geometry is. Since build 55 three layers also draw
-  a very long fragment shader (about 7,000 instructions, with branches), in turn with a short one, draw by draw: the
-  game's scene shader is about 7,300 instructions, far more than the GPU's instruction cache holds, and it is drawn
-  among short ones. Whether builds 54 and 55 reproduce the hang has not been tried on the phone yet.
+  a very long fragment shader (about 9,000 instructions as the port's compiler builds it, with branches), in turn with
+  a short one, draw by draw: the game's scene shader is about 8,500, far more than the GPU's instruction cache
+  holds, and it is drawn among short ones. On the K40 port (2026-12-23/24), build 55 first crashed at its first draw
+  of that shader (the driver's fixed-size program state: `metal.consts.many`). With that fixed, a 900-s run stopped
+  274 s in with four command buffers failed and no GPU hang: the kernel had dropped another app's submission while
+  half a second of the stress's work was queued (`gpu.dropped`, build 59). With that fixed too, the whole 900 s
+  passed with no GPU hang: like build 53, build 55 does not reproduce the game's hang.
 - `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
   `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
   (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
@@ -70,7 +74,11 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   `kern.hakios.gpu_dropped` (the K40 port's kernel, 2026-12-23 on): the GPU submissions of its clients that the kernel
   never gave to the GPU since the phone started, so their work was never drawn. It FAILs when there is any, saying how
   many, passes at 0, and says SKIP where the kernel does not count them. `gpu.supply` notes the count beside the hang
-  count.
+  count. The port's kernel dropped one whenever another app's work had to wait over 500 ms for a busy GPU (the stress
+  above, 2026-12-23); since 2026-12-24 it waits instead (boot-arg `gpu_switch_wait`, on by default). Tested both
+  ways on the phone (2026-12-24, build 59's 900-s stress): with the old way one submission was dropped 285 s in, and
+  `metal.stress` and `gpu.dropped` both FAILED (`gpu.dropped` had passed at 0 before the stress); with the new way
+  the same stress (build 55's) passed all 900 s.
 - Since 1.8 (build 41) the Metal tab's Run also has a case for each class of driver bug the Scene tab's known answers
   found on the K40 port. Each checks exact answers worked out in the app, and each failure says what it read and what
   it expected:
