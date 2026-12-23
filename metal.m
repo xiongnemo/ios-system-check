@@ -6518,6 +6518,257 @@ test_metal_stencil_levels(MetalTest *t)
 	}
 }
 
+static NSString *const kEdgesSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"vertex float4 v_pos(uint i [[vertex_id]], constant float2 *p [[buffer(0)]]) { return float4(p[i], 0.0, 1.0); }\n"
+"fragment half4 f_paint(constant float4 &c [[buffer(0)]]) { return half4(c); }\n";
+
+/*
+ * metal.stencil.edges (1.8 (56); hakios-alioth #11): metal.stencil.levels' stencil where a pixel is covered only in
+ * part. On the K40 port Maps' satellite view shows translucent wedges along its triangles' edges, and metal.stencil.levels
+ * -- every edge on a pixel boundary, every sample of a pixel alike -- passes there. Here a mesh of 128 triangles (8 x 8
+ * cells of 6 pixels, each split by a diagonal; the vertices moved by fractions of a pixel, each shared by its
+ * neighbours) covers the square from pixel 8 to 56 exactly, with no gap and no overlap, and its inner edges are slanted
+ * across pixels: every sample inside is covered by one triangle, whatever the sample positions, so a stencil kept per
+ * sample is set at every one of them. Maps' Depth32Float_Stencil8 and its two writing states (depth always, read mask
+ * 0x7f, write mask 0xff, keep / keep / replace):
+ *   greater-or-equal: the mesh green at reference 4, then a red cover at reference 3, which passes only where
+ *   (s & 0x7f) <= 3 -- want green inside and no red at all, red outside;
+ *   not-equal (Maps' "each sample once"): each cell covered twice, by both of its splits, green at alpha 0.5 blended
+ *   over black at reference 3 -- at each sample the second triangle fails on the 3 the first stored -- then the red
+ *   cover at 3; want G 128 inside (a sample blended twice is 191), red outside.
+ * Each in a memoryless 4x pass resolved (Maps'), and at 1x (Private) as a control. A red tint or a brighter green along
+ * the inner edges at 4x alone is the stencil (or the coverage) going wrong between the samples of one pixel; at 1x as
+ * well, the mesh's rasterisation. The pixel either side of the square's outline is left alone.
+ */
+static void
+test_metal_stencil_edges(MetalTest *t)
+{
+	enum { TS = 64, LO = 8, HI = 56, N = 8, ONCE = N * N * 6, TWICE = N * N * 12 };
+	static const struct { const char *name; unsigned samples; BOOL twice; } ways[] = {
+		{ "4x memoryless, greater-or-equal, the mesh once", 4, NO },
+		{ "4x memoryless, not-equal, the mesh twice blended", 4, YES },
+		{ "1x, greater-or-equal, the mesh once", 1, NO },
+		{ "1x, not-equal, the mesh twice blended", 1, YES },
+	};
+	static const float all[6][2] = { { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	float grid[N + 1][N + 1][2], once[ONCE + 6][2], twice[TWICE + 6][2];  /* (each mesh, then the cover) */
+	unsigned seed = 11, k = 0, m = 0;
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	NSError *error = nil;
+	id<MTLLibrary> lib;
+	id<MTLCommandQueue> queue;
+	id<MTLBuffer> onceBuffer, twiceBuffer;
+	id<MTLDepthStencilState> greaterEqual, notEqual;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((lib = [g_device newLibraryWithSource:kEdgesSource options:nil error:&error]) == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	/* the grid's vertices, in pixels (row 0 the top) to clip space; each moved -1.12 .. +1.38 pixel along x and y, the
+	 * ones on the square's outline only along it (more than 1.5 could make a cell of 6 concave, its split overlap) */
+	for (unsigned j = 0; j <= N; j++) {
+		for (unsigned i = 0; i <= N; i++) {
+			float x = LO + (float)(HI - LO) * i / N, y = LO + (float)(HI - LO) * j / N;
+
+			seed = seed * 1103515245u + 12345u;
+			if (i > 0 && i < N) {
+				x += (float)((seed >> 16) % 1000u) * 0.0025f - 1.12f;
+			}
+			seed = seed * 1103515245u + 12345u;
+			if (j > 0 && j < N) {
+				y += (float)((seed >> 16) % 1000u) * 0.0025f - 1.12f;
+			}
+			grid[j][i][0] = x * 2 / TS - 1;
+			grid[j][i][1] = 1 - y * 2 / TS;
+		}
+	}
+	/* once: each cell split along one diagonal, the two diagonals in turn; twice: each cell split both ways */
+	for (unsigned j = 0; j < N; j++) {
+		for (unsigned i = 0; i < N; i++) {
+			const float *a = grid[j][i], *b = grid[j][i + 1], *c = grid[j + 1][i + 1], *d = grid[j + 1][i];
+			const float *split[2][6] = { { a, b, c, a, c, d }, { a, b, d, b, c, d } };
+
+			for (unsigned v = 0; v < 6; v++, k++) {
+				once[k][0] = split[(i + j) & 1][v][0];
+				once[k][1] = split[(i + j) & 1][v][1];
+			}
+			for (unsigned v = 0; v < 12; v++, m++) {
+				twice[m][0] = split[v / 6][v % 6][0];
+				twice[m][1] = split[v / 6][v % 6][1];
+			}
+		}
+	}
+	memcpy(once + ONCE, all, sizeof(all));
+	memcpy(twice + TWICE, all, sizeof(all));
+	onceBuffer = [g_device newBufferWithBytes:once length:sizeof(once) options:MTLResourceStorageModeShared];
+	twiceBuffer = [g_device newBufferWithBytes:twice length:sizeof(twice) options:MTLResourceStorageModeShared];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionGreaterEqual;
+	dd.frontFaceStencil.stencilFailureOperation = MTLStencilOperationKeep;
+	dd.frontFaceStencil.depthFailureOperation = MTLStencilOperationKeep;
+	dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+	dd.frontFaceStencil.readMask = 0x7f;
+	dd.frontFaceStencil.writeMask = 0xff;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	greaterEqual = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionNotEqual;
+	dd.backFaceStencil = dd.frontFaceStencil;
+	notEqual = [g_device newDepthStencilStateWithDescriptor:dd];
+	for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]); w++) {
+		BOOL msaa = ways[w].samples > 1, overlap = ways[w].twice;
+		MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:TS height:TS mipmapped:NO];
+		MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:TS height:TS mipmapped:NO];
+		MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+		    MTLPixelFormatDepth32Float_Stencil8 width:TS height:TS mipmapped:NO];
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderPipelineState> pipe;
+		id<MTLTexture> colour = nil, resolved, zs;
+		id<MTLCommandBuffer> b;
+		id<MTLRenderCommandEncoder> e;
+		NSString *problem = nil;
+		unsigned char px[TS * TS * 4];
+		unsigned insideWrong = 0, outsideWrong = 0, want = overlap ? 128u : 255u;
+		int first = -1, worst = -1, worstOff = -1;
+		const float green[4] = { 0, 1, 0, overlap ? 0.5f : 1 }, red[4] = { 1, 0, 0, 1 };
+
+		rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		resolved = [g_device newTextureWithDescriptor:rd];
+		if (msaa) {
+			cd.textureType = MTLTextureType2DMultisample;
+			cd.sampleCount = ways[w].samples;
+			cd.storageMode = MTLStorageModeMemoryless;
+			cd.usage = MTLTextureUsageRenderTarget;
+			colour = [g_device newTextureWithDescriptor:cd];
+			zd.textureType = MTLTextureType2DMultisample;
+			zd.sampleCount = ways[w].samples;
+			zd.storageMode = MTLStorageModeMemoryless;
+		} else {
+			zd.storageMode = MTLStorageModePrivate;
+		}
+		zd.usage = MTLTextureUsageRenderTarget;
+		zs = [g_device newTextureWithDescriptor:zd];
+		if (resolved == nil || zs == nil || (msaa && colour == nil) || onceBuffer == nil || twiceBuffer == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: a texture or a buffer was not made", ways[w].name]];
+			continue;
+		}
+		p.vertexFunction = [lib newFunctionWithName:@"v_pos"];
+		p.fragmentFunction = [lib newFunctionWithName:@"f_paint"];
+		p.rasterSampleCount = ways[w].samples;
+		p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		if (overlap) {
+			p.colorAttachments[0].blendingEnabled = YES;
+			p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+			p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+			p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+			p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+		}
+		pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+		if (pipe == nil || greaterEqual == nil || notEqual == nil) {
+			[bad addObject:[NSString stringWithFormat:@"%s: the pipeline or a depth/stencil state was refused: %@",
+			    ways[w].name, error.localizedDescription ?: @"nil, no error"]];
+			continue;
+		}
+		d.colorAttachments[0].texture = msaa ? colour : resolved;
+		d.colorAttachments[0].loadAction = MTLLoadActionClear;
+		d.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+		if (msaa) {
+			d.colorAttachments[0].resolveTexture = resolved;
+			d.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		} else {
+			d.colorAttachments[0].storeAction = MTLStoreActionStore;
+		}
+		d.depthAttachment.texture = zs;
+		d.depthAttachment.loadAction = MTLLoadActionClear;
+		d.depthAttachment.clearDepth = 1.0;
+		d.depthAttachment.storeAction = MTLStoreActionDontCare;
+		d.stencilAttachment.texture = zs;
+		d.stencilAttachment.loadAction = MTLLoadActionClear;
+		d.stencilAttachment.clearStencil = 0;
+		d.stencilAttachment.storeAction = MTLStoreActionDontCare;
+		b = [queue commandBuffer];
+		e = [b renderCommandEncoderWithDescriptor:d];
+		/* 1: the mesh, green (alpha 0.5 when twice), reference 4 (greater-or-equal) or 3 (not-equal); 2: the cover, red,
+		 * reference 3 -- greater-or-equal passes where (s & 0x7f) <= 3, not-equal where it is not 3: outside alone */
+		[e setRenderPipelineState:pipe];
+		[e setDepthStencilState:overlap ? notEqual : greaterEqual];
+		[e setVertexBuffer:overlap ? twiceBuffer : onceBuffer offset:0 atIndex:0];
+		[e setStencilReferenceValue:overlap ? 3 : 4];
+		[e setFragmentBytes:green length:sizeof(green) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:overlap ? TWICE : ONCE];
+		[e setStencilReferenceValue:3];
+		[e setFragmentBytes:red length:sizeof(red) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:overlap ? TWICE : ONCE vertexCount:6];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", ways[w].name, problem]];
+			continue;
+		}
+		[resolved getBytes:px bytesPerRow:TS * 4 fromRegion:MTLRegionMake2D(0, 0, TS, TS) mipmapLevel:0];
+		for (unsigned y = 0; y < TS; y++) {
+			for (unsigned x = 0; x < TS; x++) {
+				const unsigned char *q = px + (y * TS + x) * 4;
+				/* (pixels LO..HI-1 are the square's; the one either side of its outline is left alone) */
+				BOOL inside = x > LO && x < HI - 1 && y > LO && y < HI - 1,
+				    outside = x < LO - 1 || x > HI || y < LO - 1 || y > HI;
+				unsigned g = inside ? want : 0, r = inside ? 0 : 255;
+				int off;
+
+				if (!inside && !outside) {
+					continue;
+				}
+				/* (BGRA bytes) green inside -- G 255, or 128 blended once -- red outside */
+				if (px_near(q, 0, g, r, 255, 2)) {
+					continue;
+				}
+				if (inside) {
+					insideWrong++;
+				} else {
+					outsideWrong++;
+				}
+				if (first < 0) {
+					first = (int)(y * TS + x);
+				}
+				off = abs((int)q[0]) + abs((int)q[1] - (int)g) + abs((int)q[2] - (int)r) + abs((int)q[3] - 255);
+				if (off > worstOff) {
+					worstOff = off;
+					worst = (int)(y * TS + x);
+				}
+			}
+		}
+		if (insideWrong + outsideWrong == 0) {
+			[good addObject:@(ways[w].name)];
+		} else {
+			const unsigned char *q = px + first * 4, *o = px + worst * 4;
+
+			[bad addObject:[NSString stringWithFormat:@"%s: %u pixels wrong inside the square, %u outside it (want BGRA 0 %u "
+			    "0 255 inside, 0 0 255 255 outside), the first (%d,%d) BGRA %u %u %u %u, the worst (%d,%d) BGRA %u %u %u %u",
+			    ways[w].name, insideWrong, outsideWrong, want, first % TS, first / TS, q[0], q[1], q[2], q[3], worst % TS,
+			    worst / TS, o[0], o[1], o[2], o[3]]];
+		}
+	}
+	if (bad.count == 0) {
+		[t pass:@"Maps' stencil where its triangles cover pixels in part (a mesh with no gap or overlap, its inner edges "
+		    "slanted across pixels): green and no red inside, red outside, in every way: %@",
+		    [good componentsJoinedByString:@"; "]];
+	} else {
+		[t fail:@"%@%@", [bad componentsJoinedByString:@"; "], good.count ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@"; "]] : @""];
+	}
+}
+
 static NSString *const kRestartSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -13407,6 +13658,7 @@ static const struct {
 	{ "metal.cvtexture", test_metal_cvtexture },
 	{ "metal.msaa.stencil", test_metal_msaa_stencil },
 	{ "metal.stencil.levels", test_metal_stencil_levels },
+	{ "metal.stencil.edges", test_metal_stencil_edges },
 	{ "metal.restart", test_metal_restart },
 	{ "metal.enqueue", test_metal_enqueue },
 	{ "metal.status", test_metal_status },
