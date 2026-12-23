@@ -69,6 +69,23 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     `GPUStartTime`/`GPUEndTime` must be in order, must not overlap, must be above 0 for buffers that did work, and
     each buffer's time must match the size of its work. The K40 port's driver reports when buffers complete, not when
     they ran, so this case is expected to fail there; it reports what it read.
+- Since 1.8 (build 57):
+  - `metal.msaa.reload` reproduces Yamanote Rush's rain: a 4x pass resolved in the tiles, loaded by the next pass. In
+    the game's frame (673x1458) a 4x RG11B10Float colour is cleared, drawn and stored with MultisampleResolve into a
+    one-sample texture; the next passes load the 4x colour, draw on it (the sky; in rain, a reflection added over the
+    whole picture) and resolve it again. The K40 port's driver resolves the first pass inside the GPU's tile memory
+    and never writes the 4x samples, so the next pass loads what the frame before left, its added reflection
+    included. The sum grows every frame until it is inf or NaN: black blots with white bloom edges in the rain. Metal
+    leaves the samples undefined after a store that only resolves, but Unity on this device relies on them being
+    kept. The case runs 4 frames on one 4x target with a 4x Depth32Float_Stencil8. Pass A clears to the frame's own
+    colour, draws a quad over the left half on whole pixels and resolves; pass B loads it, adds (0, 0.125, 0) over the
+    whole target with One/One blending and resolves again. Every pixel of every frame's resolve is checked exactly:
+    the last frame must be (1, 0.125, 0) on the left and (0.25, 0.625, 0.75) on the right. A second way gives pass B
+    no draw at all; it must then resolve pass A's picture. A wrong pixel says what it holds: an older frame's colour
+    or zero, plus the green once for every pass B that added it (samples pass A never wrote), or pass A's colour
+    without the green. A driver that never writes the samples there FAILs from the first frame. The port's candidate
+    fix is its driver's switch `metal_tile_unresolve=1`, which copies the resolve back into every sample before such
+    a load.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

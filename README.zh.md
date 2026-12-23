@@ -56,6 +56,19 @@
   - `metal.gputime`：六个已知工作量的命令缓冲区（大小交替），再加一个空的。它们的 `GPUStartTime`/`GPUEndTime` 要
     有序、不重叠、做了事的要大于 0，每个的时间要和工作量相称。K40 移植版的驱动报的是缓冲区完成的时刻，不是真正运行
     的时间，所以这个用例在那里预计会失败；它照实报告读到的数。
+- 从 1.8（build 57）起：
+  - `metal.msaa.reload` 重现 Yamanote Rush 下雨时的问题：一个在 tile 里 resolve 的 4x pass，被下一个 pass 读回。游戏
+    的一帧（673x1458）里，一个 4x RG11B10Float 颜色先清除、绘制，再以 MultisampleResolve 存进一张单采样纹理；之后的
+    pass 读回这个 4x 颜色，在上面画（天空；下雨时还有一个盖满整个画面的叠加反射），再 resolve 一次。K40 移植版的驱动
+    在 GPU 的 tile 内存里 resolve 第一个 pass，从不写 4x 的采样，于是下一个 pass 读到的是上一帧留下的东西，连同上一帧
+    叠加的反射。这个和每帧都在变大，直到成为 inf 或 NaN：雨里出现黑斑，边上是白色的泛光。Metal 规定只 resolve 的存储
+    之后采样的内容未定义，但这台设备上的 Unity 依赖它们被保留。这个用例在同一个 4x 目标（带 4x Depth32Float_Stencil8）
+    上跑 4 帧。pass A 清成这一帧自己的颜色，在左半边按整像素画一个矩形，然后 resolve；pass B 读回它，用 One/One 混合在
+    整个目标上加 (0, 0.125, 0)，再 resolve。每帧 resolve 出来的每个像素都精确比较：最后一帧左边必须是 (1, 0.125, 0)，
+    右边必须是 (0.25, 0.625, 0.75)。第二种做法让 pass B 什么都不画，这时它 resolve 出来的必须就是 pass A 的画面。读错
+    的像素会说明它装的是什么：更早一帧的颜色或 0，加上每个叠过绿色的 pass B 各一份绿色（pass A 从没写过的采样），或者
+    是 pass A 的颜色却少了绿色。从不在那里写采样的驱动从第一帧起就 FAIL。移植版的候选修复是驱动的开关
+    `metal_tile_unresolve=1`：在这种读回之前把 resolve 的结果复制回每个采样。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

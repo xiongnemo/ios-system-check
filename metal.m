@@ -13588,6 +13588,385 @@ test_metal_gputime(MetalTest *t)
 	[t pass:@"ordered, none overlapping, each the size of its work: %@ (%u rounds a thread in a big one)", times, n];
 }
 
+#pragma mark build 57: Yamanote Rush's rain -- a 4x pass resolved in the tiles, loaded by the next pass
+
+/*
+ * metal.msaa.reload (1.8 (57)): Yamanote Rush's rain -- a 4x pass resolved in the tiles, loaded by the next pass. A
+ * frame of the game at 673x1458, from its draw list: pass 4 clears a 4x RG11B10Float colour M, makes about 200 opaque
+ * draws and stores M MultisampleResolve into a one-sample RG11B10Float R, with a 4x Depth32Float_Stencil8 stored;
+ * pass 6 loads M, draws the sky (depth-tested) and resolves into R again; pass 10, in rain only, loads M, adds a
+ * reflection over the whole target (One/One), alpha-blends the rain and resolves into R again. The K40 port's driver
+ * resolves a 4x pass whose colour is stored MultisampleResolve, and not loaded, inside the GPU's tile memory, and that
+ * road writes only R, never M's samples: passes 6 and 10 load the samples the frame before left, its added reflection
+ * in them, and every frame adds another, up to inf and NaN -- black blots with white bloom edges in the rain. Metal
+ * leaves the samples undefined after a store that only resolves (MultisampleResolve, not StoreAndMultisampleResolve),
+ * but Unity on this device relies on them being kept, as an immediate-mode GPU keeps them and as the port's driver's
+ * own rule has it (colour attachments are always stored); so here a pass that loads M must find what the pass before
+ * drew into it.
+ *
+ * MR_FRAMES frames on one set of targets at the game's size (M and the depth 4x, R one sample), each one command
+ * buffer committed and waited for:
+ *   pass A: M cleared to the frame's C; a quad over the left half on whole pixels (x < MR_EDGE) in the frame's Q,
+ *           depth Less and written; M stored MultisampleResolve into R, the depth and stencil stored;
+ *   pass B: M, the depth and stencil loaded; in the game's way one triangle over the whole target adds (0, 0.125, 0)
+ *           (One/One, its depth test Always: only the colour decides), in the other way no draw at all; M stored
+ *           MultisampleResolve into R again;
+ *   R copied out by a blit, every pixel against Q + (0, 0.125, 0) on the left and C + (0, 0.125, 0) on the right
+ *   (without the green where pass B draws nothing), exactly: every value is exact in RG11B10Float and the samples of a
+ *   pixel alike, so that a resolve copied back into the samples is exact too.
+ * Every frame has a C and a Q of its own; the last C (0.25, 0.5, 0.75) and Q (1, 0, 0) want (1, 0.125, 0) on the left
+ * and (0.25, 0.625, 0.75) on the right. A wrong pixel is named (mr_whose): pass A's colour without the green (pass B's
+ * draw or its resolve lost); an older frame's C or Q, or zero, plus the green as many times as pass B added it
+ * (samples pass A did not write, the green piling up a frame at a time as the game's reflection does); none of them
+ * (memory from before the case). On the port, metal_tile_unresolve=1 -- the candidate fix -- copies the resolve back
+ * into every sample before a pass loads them.
+ */
+static NSString *const kMsaaReloadSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.msaa.reload: vertices given in clip space, one colour ---- */\n"
+"vertex float4 mr_v(uint v [[vertex_id]], constant float4 *p [[buffer(0)]])\n"
+"{\n"
+"    return p[v];\n"
+"}\n"
+"fragment float4 mr_f(constant float4 &c [[buffer(0)]])\n"
+"{\n"
+"    return c;\n"
+"}\n";
+
+/* the frames; the quad's right edge in pixels (the left half: x < MR_EDGE); the most times mr_whose takes a wrong
+   pixel's green for pass B's, added up */
+enum { MR_FRAMES = 4, MR_EDGE = PERF_W / 2, MR_PILE = 64 };
+#define MR_GREEN        0.125f  /* what pass B adds to green */
+
+/* each frame's clear (C) and quad (Q): every value, and every value plus MR_GREEN up to MR_PILE times, exact in
+   RG11B10Float; no two of them (nor zero) alike in red and blue, so that a wrong pixel's red and blue say whose colour
+   it holds and its green how many times the green was added to it */
+static const float kMrClear[MR_FRAMES][3] = {
+	{ 0.0625f, 0.25f, 0.5f }, { 0.375f, 0, 1 }, { 0.125f, 0.5f, 0.375f }, { 0.25f, 0.5f, 0.75f },
+};
+static const float kMrQuad[MR_FRAMES][3] = {
+	{ 0.5f, 0.75f, 0.0625f }, { 0.75f, 0.25f, 0.25f }, { 1.5f, 0, 1.25f }, { 1, 0, 0 },
+};
+
+/* an RG11B10Float word's red, green and blue */
+static void
+mr_rgb(uint32_t word, float rgb[3])
+{
+	rgb[0] = small_float(word & 0x7ff, 6);
+	rgb[1] = small_float((word >> 11) & 0x7ff, 6);
+	rgb[2] = small_float(word >> 22, 5);
+}
+
+/*
+ * What a wrong colour of frame f (from 0), in half `side` (0 the quad's, 1 the clear's), holds: a colour of this frame
+ * or an older one, or zero, plus MR_GREEN n times -- red and blue tell the colour, green the n -- or none of them.
+ */
+static NSString *
+mr_whose(const float got[3], unsigned f, unsigned side)
+{
+	static const float zero[3] = { 0, 0, 0 };
+
+	if (!isfinite(got[0]) || !isfinite(got[1]) || !isfinite(got[2])) {
+		return @"inf or NaN";
+	}
+	/* this frame's colours first, then the older frames', then zero */
+	for (int j = (int)f; j >= -1; j--) {
+		for (unsigned s = 0; s < (j >= 0 ? 2u : 1u); s++) {
+			const float *c = j < 0 ? zero : s == 0 ? kMrQuad[j] : kMrClear[j];
+			const float steps = (got[1] - c[1]) / MR_GREEN;
+			NSString *times;
+			unsigned n;
+
+			if (got[0] != c[0] || got[2] != c[2] || !(steps >= 0 && steps <= (float)MR_PILE) || steps != floorf(steps)) {
+				continue;
+			}
+			n = (unsigned)steps;
+			times = n == 0 ? @"" : n == 1 ? @" plus the green once" :
+			    [NSString stringWithFormat:@" plus the green %u times", n];
+			if (j < 0) {
+				return n == 0 ? @"zero, as new memory is" : [NSString stringWithFormat:@"zero%@: samples pass A never "
+				    "wrote%s", times, n > 1 ? ", the green piling up a frame at a time" : ""];
+			}
+			if (j == (int)f && s == side) {
+				return n == 0 ? @"pass A's colour without pass B's green" :
+				    [NSString stringWithFormat:@"pass A's colour%@", times];
+			}
+			if (j == (int)f) {
+				return [NSString stringWithFormat:@"this frame's %s%@: the other half's colour", s == 0 ? "quad" :
+				    "clear", times];
+			}
+			return [NSString stringWithFormat:@"frame %d's %s%@: samples an older frame left", j + 1, s == 0 ? "quad" :
+			    "clear", times];
+		}
+	}
+	return @"none of this case's colours";
+}
+
+/*
+ * Frame f's R (PERF_W x PERF_H words, rows from the top) against Q left of MR_EDGE and C from it on, each plus the
+ * green where pass B draws, exactly: nil when every pixel is right; else how many are wrong in each half and the
+ * first wrong pixel's colour -- with `detail` also what it should be and what it holds, and the other half's first
+ * where that holds something else.
+ */
+static NSString *
+mr_check(const uint32_t *px, unsigned f, BOOL draw, BOOL detail)
+{
+	const float green = draw ? MR_GREEN : 0;
+	const float want[2][3] = {
+		{ kMrQuad[f][0], kMrQuad[f][1] + green, kMrQuad[f][2] },
+		{ kMrClear[f][0], kMrClear[f][1] + green, kMrClear[f][2] },
+	};
+	const unsigned all[2] = { MR_EDGE * PERF_H, (PERF_W - MR_EDGE) * PERF_H };
+	unsigned wrong[2] = { 0, 0 }, first[2] = { 0, 0 }, h, o;
+	uint32_t right[2] = { 0, 0 };
+	BOOL known[2] = { NO, NO };
+	float got[2][3];
+	NSMutableString *text;
+
+	for (unsigned y = 0; y < PERF_H; y++) {
+		for (unsigned x = 0; x < PERF_W; x++) {
+			const unsigned s = x < MR_EDGE ? 0 : 1, at = y * PERF_W + x;
+			float rgb[3];
+
+			/* (a word found right once is right again, not decoded) */
+			if (known[s] && px[at] == right[s]) {
+				continue;
+			}
+			mr_rgb(px[at], rgb);
+			if (rgb[0] == want[s][0] && rgb[1] == want[s][1] && rgb[2] == want[s][2]) {
+				right[s] = px[at];
+				known[s] = YES;
+				continue;
+			}
+			if (wrong[s]++ == 0) {
+				first[s] = at;
+			}
+		}
+	}
+	if (wrong[0] + wrong[1] == 0) {
+		return nil;
+	}
+	/* h: the half of the first wrong pixel (rows from the top, each from the left); o: the other */
+	h = wrong[0] != 0 && (wrong[1] == 0 || first[0] < first[1]) ? 0 : 1;
+	o = 1 - h;
+	for (unsigned s = 0; s < 2; s++) {
+		if (wrong[s] != 0) {
+			mr_rgb(px[first[s]], got[s]);
+		}
+	}
+	text = [NSMutableString stringWithFormat:@"frame %u: %u of %u pixels wrong on the left (the quad), %u of %u on the "
+	    "right (the clear); the first (%u,%u) R G B %.6g %.6g %.6g", f + 1, wrong[0], all[0], wrong[1], all[1],
+	    first[h] % PERF_W, first[h] / PERF_W, got[h][0], got[h][1], got[h][2]];
+	if (detail) {
+		NSString *whose = mr_whose(got[h], f, h), *other = wrong[o] != 0 ? mr_whose(got[o], f, o) : nil;
+
+		[text appendFormat:@", not %.6g %.6g %.6g -- %@", want[h][0], want[h][1], want[h][2], whose];
+		if (other != nil && ![other isEqualToString:whose]) {
+			[text appendFormat:@"; the %s half's first (%u,%u) R G B %.6g %.6g %.6g, not %.6g %.6g %.6g -- %@",
+			    o == 0 ? "left" : "right", first[o] % PERF_W, first[o] / PERF_W, got[o][0], got[o][1], got[o][2],
+			    want[o][0], want[o][1], want[o][2], other];
+		}
+	}
+	return text;
+}
+
+/*
+ * One way of metal.msaa.reload: M, R and the depth made, then MR_FRAMES frames on them, each one command buffer -- pass
+ * A, pass B (with its draw, or none), R copied out by a blit -- committed and waited for, and checked (mr_check; in
+ * detail the first wrong frame and the last). nil when every frame was right; else each wrong frame's text. All it
+ * made is let go before it returns.
+ */
+static NSString *
+mr_way(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> opaque, id<MTLRenderPipelineState> additive,
+    id<MTLDepthStencilState> written, id<MTLDepthStencilState> always, BOOL draw)
+{
+	@autoreleasepool {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+		    width:PERF_W height:PERF_H mipmapped:NO];
+		id<MTLBuffer> back = [g_device newBufferWithLength:PERF_W * PERF_H * 4 options:MTLResourceStorageModeShared];
+		NSMutableArray<NSString *> *frames = [NSMutableArray array];
+		id<MTLTexture> samples, resolve, depth;
+		/* pass A's quad: the left half, from pixel 0 to MR_EDGE (whole pixels: the samples of a pixel all in or all
+		   out), a strip at depth 0.5; pass B's triangle: the whole target, with no edge inside it to cover twice */
+		const float edge = (float)(2.0 * (double)MR_EDGE / PERF_W - 1);
+		const float quad[4][4] = {
+			{ -1, -1, 0.5f, 1 }, { edge, -1, 0.5f, 1 }, { -1, 1, 0.5f, 1 }, { edge, 1, 0.5f, 1 },
+		};
+		const float full[3][4] = { { -1, -1, 0, 1 }, { 3, -1, 0, 1 }, { -1, 3, 0, 1 } };
+		const float add[4] = { 0, MR_GREEN, 0, 0 };
+
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		resolve = [g_device newTextureWithDescriptor:d];
+		d.textureType = MTLTextureType2DMultisample;
+		d.sampleCount = 4;
+		d.usage = MTLTextureUsageRenderTarget;
+		samples = [g_device newTextureWithDescriptor:d];
+		d.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		depth = [g_device newTextureWithDescriptor:d];
+		if (samples == nil || resolve == nil || depth == nil || back == nil) {
+			return [NSString stringWithFormat:@"the %ux%u targets or the buffer were not made", PERF_W, PERF_H];
+		}
+		for (unsigned f = 0; f < MR_FRAMES; f++) {
+			MTLRenderPassDescriptor *passA = [MTLRenderPassDescriptor renderPassDescriptor];
+			MTLRenderPassDescriptor *passB = [MTLRenderPassDescriptor renderPassDescriptor];
+			const float q[4] = { kMrQuad[f][0], kMrQuad[f][1], kMrQuad[f][2], 1 };
+			id<MTLCommandBuffer> b = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e;
+			id<MTLBlitCommandEncoder> blit;
+			NSString *problem = nil, *wrong;
+
+			/* pass A, the game's pass 4: cleared, drawn, resolved (in the tiles, on the port), depth and stencil
+			   stored */
+			passA.colorAttachments[0].texture = samples;
+			passA.colorAttachments[0].resolveTexture = resolve;
+			passA.colorAttachments[0].loadAction = MTLLoadActionClear;
+			passA.colorAttachments[0].clearColor = MTLClearColorMake(kMrClear[f][0], kMrClear[f][1], kMrClear[f][2], 1);
+			passA.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+			passA.depthAttachment.texture = depth;
+			passA.depthAttachment.loadAction = MTLLoadActionClear;
+			passA.depthAttachment.clearDepth = 1.0;
+			passA.depthAttachment.storeAction = MTLStoreActionStore;
+			passA.stencilAttachment.texture = depth;
+			passA.stencilAttachment.loadAction = MTLLoadActionClear;
+			passA.stencilAttachment.clearStencil = 0;
+			passA.stencilAttachment.storeAction = MTLStoreActionStore;
+			/* pass B, the game's pass 6 or 10: all of it loaded, resolved again */
+			passB.colorAttachments[0].texture = samples;
+			passB.colorAttachments[0].resolveTexture = resolve;
+			passB.colorAttachments[0].loadAction = MTLLoadActionLoad;
+			passB.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+			passB.depthAttachment.texture = depth;
+			passB.depthAttachment.loadAction = MTLLoadActionLoad;
+			passB.depthAttachment.storeAction = MTLStoreActionStore;
+			passB.stencilAttachment.texture = depth;
+			passB.stencilAttachment.loadAction = MTLLoadActionLoad;
+			passB.stencilAttachment.storeAction = MTLStoreActionStore;
+			b.label = @"metal.msaa.reload";
+			e = [b renderCommandEncoderWithDescriptor:passA];
+			e.label = @"pass A: cleared, the quad, MultisampleResolve";
+			[e setRenderPipelineState:opaque];
+			[e setDepthStencilState:written];
+			[e setVertexBytes:quad length:sizeof(quad) atIndex:0];
+			[e setFragmentBytes:q length:sizeof(q) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[e endEncoding];
+			e = [b renderCommandEncoderWithDescriptor:passB];
+			e.label = draw ? @"pass B: loaded, the green added, MultisampleResolve" :
+			    @"pass B: loaded, no draw, MultisampleResolve";
+			if (draw) {
+				[e setRenderPipelineState:additive];
+				[e setDepthStencilState:always];
+				[e setVertexBytes:full length:sizeof(full) atIndex:0];
+				[e setFragmentBytes:add length:sizeof(add) atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			}
+			[e endEncoding];
+			blit = [b blitCommandEncoder];
+			[blit copyFromTexture:resolve sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			    sourceSize:MTLSizeMake(PERF_W, PERF_H, 1) toBuffer:back destinationOffset:0
+			    destinationBytesPerRow:PERF_W * 4 destinationBytesPerImage:PERF_W * PERF_H * 4];
+			[blit endEncoding];
+			if (!finish(b, &problem)) {
+				[frames addObject:[NSString stringWithFormat:@"frame %u: %@", f + 1, problem]];
+				break;
+			}
+			if ((wrong = mr_check(back.contents, f, draw, frames.count == 0 || f + 1 == MR_FRAMES)) != nil) {
+				[frames addObject:wrong];
+			}
+		}
+		return frames.count != 0 ? [frames componentsJoinedByString:@"; "] : nil;
+	}
+}
+
+static void
+test_metal_msaa_reload(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	static const struct { const char *name; BOOL draw; } ways[] = {
+		{ "the game's way (pass B adds (0, 0.125, 0), One/One)", YES },
+		{ "pass B with no draw (loaded, then resolved)", NO },
+	};
+	id<MTLLibrary> lib = gate_library(t, kMsaaReloadSource, &cache);
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	id<MTLRenderPipelineState> opaque, additive;
+	id<MTLDepthStencilState> written, always;
+	id<MTLCommandQueue> queue;
+	NSError *error = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t skip:@"the device does not offer 4 samples"];
+		return;
+	}
+	p.label = @"mr_f";
+	p.vertexFunction = [lib newFunctionWithName:@"mr_v"];
+	p.fragmentFunction = [lib newFunctionWithName:@"mr_f"];
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	p.rasterSampleCount = 4;
+	if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+		[t fail:@"no function %s", p.vertexFunction == nil ? "mr_v" : "mr_f"];
+		return;
+	}
+	opaque = [g_device newRenderPipelineStateWithDescriptor:p error:&error];
+	/* pass B's: added (One/One), as the game's reflection is */
+	p.label = @"mr_f One/One";
+	p.colorAttachments[0].blendingEnabled = YES;
+	p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+	p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+	p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+	p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+	additive = opaque != nil ? [g_device newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+	if (additive == nil) {
+		[t fail:@"the 4x RG11B10Float pipeline%s was refused: %@", opaque != nil ? " with One/One" : "",
+		    error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	dd.depthCompareFunction = MTLCompareFunctionLess;
+	dd.depthWriteEnabled = YES;
+	written = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.depthWriteEnabled = NO;
+	always = [g_device newDepthStencilStateWithDescriptor:dd];
+	if (written == nil || always == nil) {
+		[t fail:@"a depth and stencil state was not made"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]); w++) {
+		NSString *wrong = mr_way(queue, opaque, additive, written, always, ways[w].draw);
+
+		if (wrong == nil) {
+			[good addObject:@(ways[w].name)];
+		} else {
+			[bad addObject:[NSString stringWithFormat:@"%s: %@", ways[w].name, wrong]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@ (Yamanote Rush's rain on the K40 port: its driver resolves a 4x pass that clears and stores "
+		    "MultisampleResolve inside the GPU's tiles, writing the resolve and never the 4x samples, which the next "
+		    "pass then loads; Metal leaves those samples undefined, but Unity on this device relies on them being "
+		    "kept; metal_tile_unresolve=1, the candidate fix, copies the resolve back into every sample before such a "
+		    "load)",
+		    [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@"; "]] : @""];
+		return;
+	}
+	[t pass:@"Yamanote Rush's rain, a 4x pass resolved in the tiles and loaded by the next: %u frames of a %ux%u 4x "
+	    "RG11B10Float pass (with a 4x Depth32Float_Stencil8) cleared, drawn and stored MultisampleResolve, then loaded "
+	    "and resolved again; the next pass found what the one before drew, every pixel of every frame right, both "
+	    "ways: %@ (the game's last frame (1, 0.125, 0) on the left, (0.25, 0.625, 0.75) on the right)",
+	    (unsigned)MR_FRAMES, PERF_W, PERF_H, [good componentsJoinedByString:@"; "]];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -13711,6 +14090,8 @@ static const struct {
 	{ "metal.sample.edge", test_metal_sample_edge },
 	{ "metal.texture3d", test_metal_texture3d },
 	{ "metal.packed16", test_metal_packed16 },
+	/* (build 57: Yamanote Rush's rain -- a 4x pass resolved in the tiles, loaded by the next pass) */
+	{ "metal.msaa.reload", test_metal_msaa_reload },
 	{ "metal.gputime", test_metal_gputime },
 	{ "metal.stress", test_metal_stress },
 };
