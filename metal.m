@@ -461,7 +461,8 @@ static uint32_t g_hangs_at_run = UINT32_MAX;
 static void
 test_gpu_supply(MetalTest *t)
 {
-	uint32_t supply, hangs;
+	uint32_t supply, hangs, dropped;
+	NSMutableArray<NSString *> *counts = [NSMutableArray array];
 
 	if (!hakios_number("kern.hakios.gpu_supply", &supply)) {
 		[t skip:@"the kernel says nothing of the GPU's speeds and supply levels (kern.hakios.gpu_supply: the K40 "
@@ -469,7 +470,16 @@ test_gpu_supply(MetalTest *t)
 		return;
 	}
 	if (hakios_number("kern.hakios.gpu_hangs", &hangs)) {
-		[t note:@"GPU hangs since the phone started: %u (kern.hakios.gpu_hangs; gpu.hangs, last, judges them)", hangs];
+		[counts addObject:[NSString stringWithFormat:@"GPU hangs since the phone started: %u (kern.hakios.gpu_hangs; "
+		    "gpu.hangs, last, judges them)", hangs]];
+	}
+	/* (build 59) and the submissions the kernel dropped, where it counts them */
+	if (hakios_number("kern.hakios.gpu_dropped", &dropped)) {
+		[counts addObject:[NSString stringWithFormat:@"GPU submissions the kernel never gave to the GPU: %u "
+		    "(kern.hakios.gpu_dropped; gpu.dropped, last, judges them)", dropped]];
+	}
+	if (counts.count != 0) {
+		[t note:@"%@", [counts componentsJoinedByString:@"; "]];
 	}
 	switch (supply) {
 	case 1:
@@ -490,11 +500,11 @@ test_gpu_supply(MetalTest *t)
 }
 
 /*
- * gpu.hangs (1.8 (50), 2026-12-23; the last of the run): the GPU hangs since the phone started, as the K40 port's
- * kernel counts them (kern.hakios.gpu_hangs: each time its watch found the GPU stuck, reset it and brought it back,
- * the work of the app whose work hung it thrown away and its later work refused). Any FAILs it, with how many came
- * during this run: a hang is a graphics operation that failed, even an app's earlier (a game's frozen picture, then
- * its end) -- what the cases above did not catch is still said here.
+ * gpu.hangs (1.8 (50), 2026-12-23; the last of the run, with gpu.dropped after it since build 59): the GPU hangs since
+ * the phone started, as the K40 port's kernel counts them (kern.hakios.gpu_hangs: each time its watch found the GPU
+ * stuck, reset it and brought it back, the work of the app whose work hung it thrown away and its later work
+ * refused). Any FAILs it, with how many came during this run: a hang is a graphics operation that failed, even an
+ * app's earlier (a game's frozen picture, then its end) -- what the cases above did not catch is still said here.
  */
 static void
 test_gpu_hangs(MetalTest *t)
@@ -515,6 +525,31 @@ test_gpu_hangs(MetalTest *t)
 	    "time the kernel reset it and threw away the work of the app that hung it (the phone's own supply table: %@)",
 	    hangs, hangs == 1 ? "" : "s", during, !hakios_number("kern.hakios.gpu_supply", &supply) ? @"not said" :
 	    supply == 1 ? @"yes" : supply == 0 ? @"no, the old one" : @"another phone's"];
+}
+
+/*
+ * gpu.dropped (1.8 (59), 2026-12-23; last of the run, right after gpu.hangs): the GPU submissions the K40 port's kernel
+ * never gave to the GPU since the phone started (kern.hakios.gpu_dropped: its clients' submissions it dropped instead
+ * of handing them on -- their work was never drawn). Any FAILs it: a dropped submission is a picture, or a computation,
+ * that did not happen, even an app's earlier -- what the cases above did not catch is still said here. SKIP where the
+ * kernel has no such count.
+ */
+static void
+test_gpu_dropped(MetalTest *t)
+{
+	uint32_t dropped;
+
+	if (!hakios_number("kern.hakios.gpu_dropped", &dropped)) {
+		[t skip:@"the kernel does not count dropped GPU submissions (kern.hakios.gpu_dropped: the K40 port's kernel, "
+		    "2026-12-23 on)"];
+		return;
+	}
+	if (dropped == 0) {
+		[t pass:@"the kernel gave every GPU submission to the GPU since the phone started (kern.hakios.gpu_dropped 0)"];
+		return;
+	}
+	[t fail:@"%u GPU submission%s the kernel never gave to the GPU since the phone started: their work was not drawn "
+	    "(kern.hakios.gpu_dropped)", dropped, dropped == 1 ? "" : "s"];
 }
 
 /*
@@ -19171,8 +19206,10 @@ static const struct {
 	{ "metal.stress", test_metal_stress },
 	/* (build 47: only from systemcheck://metal/skinning -- the game's frame built up until the GPU hangs) */
 	{ "metal.compute.skinning.frame", test_metal_compute_skinning_frame },
-	/* (build 50: the very last -- every GPU hang since the phone started, the run's own and an app's before it) */
+	/* (build 50: the very last -- every GPU hang since the phone started, the run's own and an app's before it; build
+	 * 59: with it, every GPU submission the kernel dropped since then, its work never drawn) */
 	{ "gpu.hangs", test_gpu_hangs },
+	{ "gpu.dropped", test_gpu_dropped },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
 
@@ -19342,11 +19379,12 @@ uncaught(NSException *exception)
 }
 
 /* Stress: metal.register (for the device), then metal.stress -- whatever the marks of earlier launches say; (build 50)
-   between gpu.supply and gpu.hangs, the GPU's supply table and its hangs since the phone started */
+   between gpu.supply and gpu.hangs, the GPU's supply table and its hangs since the phone started; (build 59) then
+   gpu.dropped, the submissions the kernel never gave to the GPU */
 - (void)stressButton
 {
 	g_stress = YES;
-	[self runOnly:@[ @"metal.register", @"gpu.supply", @"metal.stress", @"gpu.hangs" ]];
+	[self runOnly:@[ @"metal.register", @"gpu.supply", @"metal.stress", @"gpu.hangs", @"gpu.dropped" ]];
 	g_stress = NO;
 	g_stress_seconds = STRESS_SECONDS;
 }

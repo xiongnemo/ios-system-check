@@ -52,9 +52,13 @@
   条指令，远超 GPU 指令缓存的容量，而且是夹在短着色器中间画的。build 54 和 55 能不能复现这次卡死，还没在手机上试过。
 - `gpu.supply` 和 `gpu.hangs`（build 50）读 K40 移植内核的计数，读不到时判 SKIP。`gpu.supply`
   （`kern.hakios.gpu_supply`）说明 GPU 用的是哪套频率和供电表：手机自己的（开机参数 `gpu_opp=1`）还是移植原来的那套，
-  只作说明。`gpu.hangs`（`kern.hakios.gpu_hangs`）总是一次运行的最后一项：开机以来 GPU 卡死过就判 FAIL，并写明其中
-  几次发生在这次运行期间。每次卡死，内核都会重置 GPU，并丢掉让它卡死的那个应用的工作。所以运行之前玩游戏时出的卡死，
-  也会在这里显示出来。
+  只作说明。`gpu.hangs`（`kern.hakios.gpu_hangs`）总是一次运行的最后一项（之后只有 `gpu.dropped`）：开机以来 GPU
+  卡死过就判 FAIL，并写明其中几次发生在这次运行期间。每次卡死，内核都会重置 GPU，并丢掉让它卡死的那个应用的工作。所以
+  运行之前玩游戏时出的卡死，也会在这里显示出来。
+- `gpu.dropped`（build 59）紧跟在 `gpu.hangs` 后面跑，Run 和 Stress 按钮的运行里都有。它读
+  `kern.hakios.gpu_dropped`（K40 移植的内核，2026-12-23 起才有）：开机以来内核收下、却始终没有交给 GPU 的提交数，
+  这些提交的内容从来没有画出来。只要有一个就判 FAIL，并写明有几个；为 0 时通过；内核不统计这个数时判 SKIP。
+  `gpu.supply` 的说明里也会在卡死次数旁边写出这个数。
 - 从 1.8（build 41）起，Metal 页的 Run 还为 Scene 页的已知答案在 K40 移植版上查出的每一类驱动 bug 各设了一个用例。
   答案都由应用自己算出、精确比较；失败时写明读到了什么、应该是什么：
   - `metal.sampler.index`：2D 纹理通过绑定在别的索引上的 sampler state 采样：索引 1 且 0 上没绑（这个 bug：读出全

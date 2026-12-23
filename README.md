@@ -63,9 +63,14 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
 - `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
   `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
   (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
-  the last case of a run and FAILs when the GPU has hung since the phone started, saying how many of those hangs came
-  during the run: each time, the kernel reset the GPU and dropped the work of the app that hung it. So a hang in a
-  game played before the run shows here.
+  the last case of a run but `gpu.dropped` and FAILs when the GPU has hung since the phone started, saying how many of
+  those hangs came during the run: each time, the kernel reset the GPU and dropped the work of the app that hung it.
+  So a hang in a game played before the run shows here.
+- `gpu.dropped` (build 59) runs right after `gpu.hangs`, in a Run and in the Stress button's run. It reads
+  `kern.hakios.gpu_dropped` (the K40 port's kernel, 2026-12-23 on): the GPU submissions of its clients that the kernel
+  never gave to the GPU since the phone started, so their work was never drawn. It FAILs when there is any, saying how
+  many, passes at 0, and says SKIP where the kernel does not count them. `gpu.supply` notes the count beside the hang
+  count.
 - Since 1.8 (build 41) the Metal tab's Run also has a case for each class of driver bug the Scene tab's known answers
   found on the K40 port. Each checks exact answers worked out in the app, and each failure says what it read and what
   it expected:
