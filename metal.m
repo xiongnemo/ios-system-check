@@ -10889,6 +10889,12 @@ test_metal_samplepos(MetalTest *t)
 #define STRESS_SECONDS_MAX      1800.0  /* ... at most, asked for */
 #define STRESS_SLOW_S           2.0     /* ... a command buffer longer than this from commit to completion fails it */
 #define STRESS_IN_FLIGHT        3u      /* ... command buffers committed and not yet completed, at most */
+#define MESH_COLS               400u    /* (build 52) metal.stress's dense mesh: 400 x 500 cells over the whole target */
+#define MESH_ROWS               500u
+#define MESH_DRAWS              6u      /* ... drawn 6 times a frame, back to front: 2.4 M triangles (the game: ~2.7 M) */
+#define MESH_BAND_ROWS          125u    /* (build 54) ... in bands of 125 rows (126 x 401 vertices < 65536), 16-bit indices */
+#define MESH_BANDS              (MESH_ROWS / MESH_BAND_ROWS)
+#define MESH_HORIZON            2u      /* (build 54) ... and twice more squeezed into an 80-pixel band at y 800-880 */
 
 static BOOL g_stress;                   /* the Stress button's run (systemcheck://metal/stress): metal.stress runs */
 static double g_stress_seconds = STRESS_SECONDS;        /* ... this long (build 50: the URL's seconds=, for a hang) */
@@ -10914,6 +10920,18 @@ static NSString *const kPerfSource = @
 "    float2 u = float2(float(vid & 1u), float((vid >> 1) & 1u));\n"
 "    PerfV o;\n"
 "    o.pos = float4(select(r[0].xy, r[0].zw, u > 0.5), r[1].x, 1.0);\n"
+"    o.uv = u;\n"
+"    o.px = u * r[1].yz;\n"
+"    return o;\n"
+"}\n"
+"struct PerfPre { float4 a; float4 b; uint4 flags; };\n"
+"vertex PerfV perf_vp(uint vid [[vertex_id]], constant float4 *r [[buffer(0)]], constant PerfPre &p [[buffer(1)]]) {\n"
+"    float2 u = float2(float(vid & 1u), float((vid >> 1) & 1u));\n"
+"    float inv = 1.0 / (p.b.y - p.b.x);\n"
+"    float s = p.a.y * p.a.w * p.b.z;\n"
+"    float on = (p.flags.y & 0x40000000u) == 0u ? 1.0 : 0.5;\n"
+"    PerfV o;\n"
+"    o.pos = float4(select(r[0].xy, r[0].zw, u > 0.5), r[1].x * on * (s * inv), 1.0);\n"
 "    o.uv = u;\n"
 "    o.px = u * r[1].yz;\n"
 "    return o;\n"
@@ -10996,6 +11014,172 @@ static NSString *const kPerfSource = @
 "    float3 colour = base * (0.5 + 0.5 * lit) * nz * aa * rampv + tint.rgb;\n"
 "    return half4(half3(colour), half(1.0));\n"
 "}\n";
+
+/*
+ * (Build 52) metal.stress's dense mesh, a library of its own (a compile failure here leaves the other perf cases be):
+ * a (MESH_COLS + 1) x (MESH_ROWS + 1) grid of vertices over the whole target, each with what a Unity mesh's vertex
+ * has -- position float3, normal float3, tangent float4, two UV sets float2, a colour of four normalized bytes --
+ * fetched by the vertex descriptor (the K40 port's hang maps of Yamanote Rush both have the vertex fetch stalled
+ * handing such attributes to the shader processors; the tile draws' perf_v reads none). mesh_v puts it at depth m.z
+ * (+-0.01 of a wave of phase m.w) and hands on 7 float4 varyings, as many as the game's scene shaders read; mesh_f
+ * reads every one of them (interpolated) and 4 texture samples. Its triangles are ~2.5 pixels each.
+ * (Build 54) y is scaled by m.x and moved by m.y: 1 and 0 for the whole target; the horizon layers squeeze the whole
+ * mesh into 80 pixels (sub-pixel triangles, most covering no sample -- distant geometry, where the game hangs).
+ */
+typedef struct {
+	float pos[3], nrm[3], tan[4], uv0[2], uv1[2];
+	uint8_t col[4];
+} MeshVertex;                           /* 60 bytes */
+
+static NSString *const kMeshSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct MeshIn {\n"
+"    float3 pos [[attribute(0)]];\n"
+"    float3 nrm [[attribute(1)]];\n"
+"    float4 tan [[attribute(2)]];\n"
+"    float2 uv0 [[attribute(3)]];\n"
+"    float2 uv1 [[attribute(4)]];\n"
+"    float4 col [[attribute(5)]];\n"
+"};\n"
+"struct MeshV {\n"
+"    float4 pos [[position]];\n"
+"    float4 v0; float4 v1; float4 v2; float4 v3; float4 v4; float4 v5; float4 v6;\n"
+"};\n"
+"vertex MeshV mesh_v(MeshIn v [[stage_in]], constant float4 &m [[buffer(1)]]) {\n"
+"    float2 uv = v.uv0;\n"
+"    float w = sin(uv.x * 37.0 + m.w) * cos(uv.y * 23.0 - m.w);\n"
+"    MeshV o;\n"
+"    o.pos = float4(v.pos.x, v.pos.y * m.x + m.y, m.z + 0.01 * w + v.pos.z, 1.0);\n"
+"    o.v0 = float4(uv, v.uv1);\n"
+"    o.v1 = float4(v.nrm, w);\n"
+"    o.v2 = v.tan;\n"
+"    o.v3 = v.col;\n"
+"    o.v4 = float4(fract(uv * 11.0), fract(v.uv1 * 13.0));\n"
+"    o.v5 = float4(uv.x * uv.y, uv.x - uv.y, w * w, 0.75);\n"
+"    o.v6 = float4(m.z, m.w * 0.01, uv.x + uv.y, 1.0 - uv.x);\n"
+"    return o;\n"
+"}\n"
+"fragment half4 mesh_f(MeshV in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],\n"
+"    sampler s [[sampler(0)]]) {\n"
+"    float4 a = in.v0 * in.v1 + in.v2 * in.v3 - in.v4 * in.v5 + in.v6;\n"
+"    a += t0.sample(s, in.v0.xy + in.v4.zw * 0.01) * in.v2;\n"
+"    a += t1.sample(s, in.v3.xy) * in.v5;\n"
+"    a += t0.sample(s, in.v6.zw) * in.v1;\n"
+"    a += t1.sample(s, in.v2.xy * 0.5 + 0.5);\n"
+"    return half4(half3(saturate(a.rgb * 0.125)), half(1.0));\n"
+"}\n";
+
+/*
+ * (Build 53) The dense mesh's HEAVY fragment shaders, mesh_h<N>: N float4 values made from the 7 varyings, every one
+ * needed again after their common maximum is known -- so all N stay in registers at once, with the varyings, until
+ * then: a register footprint of roughly N + 9 vec4. Why: in the K40 port's capture of Yamanote Rush's hang, the scene
+ * shader ran 128 threads wide with a 32-vec4 footprint -- 2 x 32 = the Adreno 650's whole register file (64) -- while
+ * one vertex wave, waiting for room in the VPC, held part of it; the VPC waited for fragment waves to take their
+ * varyings, and no fragment wave could start (12-23). All four components of every value reach the colour (r.w is
+ * folded into it), so none is dropped. N = 18, 20, 22, 24 -> ~27..33: around the edge where a 128-wide
+ * wave no longer leaves room for a vertex wave of the mesh's (8 vec4: position + 7 varyings). Generated text, so each
+ * N is written once here.
+ */
+#define MESH_HEAVY_FIRST        18u
+#define MESH_HEAVY_STEP         2u
+#define MESH_HEAVY_KINDS        4u
+
+static NSString *
+mesh_heavy_source(void)
+{
+	NSMutableString *s = [NSMutableString string];
+
+	for (unsigned k = 0; k < MESH_HEAVY_KINDS; k++) {
+		const unsigned n = MESH_HEAVY_FIRST + MESH_HEAVY_STEP * k;
+
+		[s appendFormat:@"fragment half4 mesh_h%u(MeshV in [[stage_in]]) {\n", n];
+		for (unsigned i = 0; i < n; i++) {
+			[s appendFormat:@"    float4 a%u = fract(in.v%u * %.3f + in.v%u.wzyx * %.3f);\n", i, i % 7, 1.0 + 0.37 * i,
+			    (i + 3) % 7, 0.5 + 0.11 * i];
+		}
+		[s appendString:@"    float4 m = a0;\n"];
+		for (unsigned i = 1; i < n; i++) {
+			[s appendFormat:@"    m = max(m, a%u);\n", i];
+		}
+		[s appendString:@"    float4 r = float4(0.0);\n"];
+		for (unsigned i = 0; i < n; i++) {
+			[s appendFormat:@"    r += max(a%u - m * 0.5, float4(0.0)) * %.3f;\n", i, 0.25 + 0.03 * i];
+		}
+		/* (r.w folded in: every component of every value stays needed) */
+		[s appendFormat:@"    return half4(half3(saturate((r.rgb + r.www) * %.4f)), half(1.0));\n}\n", 0.5 / n];
+	}
+	return s;
+}
+
+/*
+ * (Build 55) mesh_big: a fragment shader as LONG as the game's scene shader. In the K40 port's capture of Yamanote Rush's
+ * hang, YR/Toon is SP_FS_INSTRLEN 0x1cb (459 units of 16: ~7,300 instructions, a branch stack of 3) -- far more than the
+ * Adreno 650's instruction cache holds (Mesa: 127 units) -- drawn among pipelines whose fragment shaders are 12-81 units;
+ * at every hang one wave sits "executable" with no ALU working and nothing it waits on, as a wave whose next instruction
+ * never arrives would. Mesa works around such a fetch for compute (the fetch bounds-checked against the other register
+ * context's SP_FS_INSTRLEN); nothing does for draws. Every shader here was short until now. mesh_big: MESH_BIG_BLOCKS
+ * if/else blocks over MESH_BIG_ACC float4 values, MESH_BIG_STEPS steps a side (the condition differs pixel to pixel, so
+ * the branches are real and their targets far apart), a nested if in each, a texture sample every 4 blocks: ~7,000
+ * instructions in the binary. Drawn in turn with a short one, draw by draw (MESH_TURN_SPLIT draws a band: the two
+ * register contexts hold a long and a short fragment shader, as the game's do). Generated text.
+ */
+#define MESH_BIG_BLOCKS         28u
+#define MESH_BIG_STEPS          8u
+#define MESH_BIG_ACC            16u
+#define MESH_TURN_SPLIT         16u     /* a band of a layer with mesh_big: 16 draws of 18,750 indices, long and short in turn */
+
+static NSString *
+mesh_big_source(void)
+{
+	NSMutableString *s = [NSMutableString string];
+	unsigned step = 0;
+
+	[s appendString:@"fragment half4 mesh_big(MeshV in [[stage_in]], texture2d<float> t0 [[texture(0)]],\n"
+	    "    texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]]) {\n"];
+	for (unsigned i = 0; i < MESH_BIG_ACC; i++) {
+		[s appendFormat:@"    float4 a%u = in.v%u * %.3f + in.v%u.wzyx * %.3f;\n", i, i % 7, 1.0 + 0.13 * i, (i + 2) % 7,
+		    0.3 + 0.07 * i];
+	}
+	for (unsigned b = 0; b < MESH_BIG_BLOCKS; b++) {
+		const unsigned c = (b * 5) % MESH_BIG_ACC;
+
+		[s appendFormat:@"    if (fract(a%u.%c * 3.7) > 0.5) {\n", c, "xyzw"[b % 4]];
+		for (unsigned side = 0; side < 2; side++) {
+			for (unsigned k = 0; k < MESH_BIG_STEPS; k++, step++) {
+				const unsigned d = (c + 1 + k + side * 3) % MESH_BIG_ACC, e = (d + 7) % MESH_BIG_ACC;
+
+				[s appendFormat:@"        a%u = fract(a%u * %.4f + a%u.yzwx * %.4f);\n", d, d, 1.1 + 0.0137 * step, e,
+				    0.7 + 0.0091 * step];
+				if (side == 0 && k == MESH_BIG_STEPS / 2) {
+					/* (a nested branch: a stack of 2, its own far target) */
+					const unsigned f = (d + 3) % MESH_BIG_ACC;
+
+					[s appendFormat:@"        if (a%u.%c < 0.3) {\n", f, "wzyx"[b % 4]];
+					[s appendFormat:@"            a%u = fract(a%u * %.4f + a%u.zwxy * %.4f);\n", f, f, 1.3 + 0.011 * step,
+					    e, 0.6 + 0.007 * step];
+					[s appendFormat:@"            a%u = fract(a%u * %.4f + a%u.wxyz * %.4f);\n", e, e, 1.7 + 0.013 * step,
+					    f, 0.4 + 0.005 * step];
+					[s appendString:@"        }\n"];
+				}
+			}
+			if (side == 0) {
+				[s appendString:@"    } else {\n"];
+			}
+		}
+		[s appendString:@"    }\n"];
+		if (b % 4 == 3) {
+			[s appendFormat:@"    a%u += t%u.sample(s, a%u.xy) * 0.25;\n", (c + 2) % MESH_BIG_ACC, (b / 4) % 2,
+			    (c + 3) % MESH_BIG_ACC];
+		}
+	}
+	[s appendString:@"    float4 r = a0"];
+	for (unsigned i = 1; i < MESH_BIG_ACC; i++) {
+		[s appendFormat:@" + a%u", i];
+	}
+	[s appendFormat:@";\n    return half4(half3(saturate((r.rgb + r.www) * %.4f)), half(1.0));\n}\n", 0.5 / MESH_BIG_ACC];
+	return s;
+}
 
 /* a pass's times, in ms: the GPU's median, smallest and largest over the timed frames, and the wall's median (from the
    commit to the wait's end) */
@@ -11081,14 +11265,14 @@ perf_library(MetalTest *t)
 /* perf_v and a fragment function of kPerfSource over the game's formats, 4x or not (labelled with the function's name:
    the port's driver names the pipelines of a command buffer the GPU did not finish) */
 static id<MTLRenderPipelineState>
-perf_pipeline(id<MTLLibrary> lib, NSString *fragment, BOOL msaa, NSString **problem)
+perf_pipeline_with(id<MTLLibrary> lib, NSString *vertex, NSString *fragment, BOOL msaa, NSString **problem)
 {
 	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
 	id<MTLRenderPipelineState> pipe;
 	NSError *error = nil;
 
 	p.label = fragment;
-	p.vertexFunction = [lib newFunctionWithName:@"perf_v"];
+	p.vertexFunction = [lib newFunctionWithName:vertex];
 	p.fragmentFunction = [lib newFunctionWithName:fragment];
 	p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
 	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -11099,6 +11283,12 @@ perf_pipeline(id<MTLLibrary> lib, NSString *fragment, BOOL msaa, NSString **prob
 		    error.localizedDescription ?: @"nil, no error"];
 	}
 	return pipe;
+}
+
+static id<MTLRenderPipelineState>
+perf_pipeline(id<MTLLibrary> lib, NSString *fragment, BOOL msaa, NSString **problem)
+{
+	return perf_pipeline_with(lib, @"perf_v", fragment, msaa, problem);
 }
 
 /* a game's scene state: the depth test Less with writes, the stencil written with each draw's reference */
@@ -12330,6 +12520,34 @@ test_metal_local_arrays(MetalTest *t)
  * or if one never comes back. (Build 50) systemcheck://metal/stress?seconds=N goes on N s (at most STRESS_SECONDS_MAX):
  * a game's load for as long as Yamanote Rush took to hang the GPU (4-11 minutes at 670 MHz, 12-23); and the K40
  * port's count of GPU hangs (kern.hakios.gpu_hangs) read before and after -- one more FAILs it.
+ * (Build 51) The draws' vertex shader is perf_vp: perf_v plus what the game's vertex shaders compute once a draw from
+ * their uniforms -- a reciprocal of a difference, a chain of multiplies, a keyword bit tested -- which Mesa's compiler
+ * for the Adreno 650 runs as an EARLY PREAMBLE (a thread of its own before the draw's waves). Build 50's perf_v had
+ * nothing of the kind, and 600 s of it did not hang the GPU that the game hung within minutes.
+ * (Build 52) Build 51's premise fell: the game hangs the GPU with early preambles off, and with no preambles at all
+ * (the K40 port, 12-23). What the port's hang map read in the game's hang instead: the VPC's memory for vertex
+ * results full, the vertex fetch waiting for room in it, the rasteriser waiting for barycentric-plane room, and no
+ * fragment wave started -- in a scene pass of ~2.7 M triangles a frame (Unity's static batches of 185k-294k indices)
+ * with 7 varyings, where the same frame runs that way at ~30 % of the clock and hangs once in thousands of frames. So
+ * each frame now begins with that kind of geometry: a dense mesh (MESH_COLS x MESH_ROWS cells, ~2.5-pixel triangles,
+ * a Unity mesh's six vertex attributes through a vertex descriptor, 7 float4 varyings all read) drawn MESH_DRAWS times
+ * back to front over the whole target, 2.4 M triangles, then the 100 tile draws as before. (Both hang maps -- 670 and
+ * 370 MHz -- have the vertex fetch stalled handing attributes to the shader processors; the tile draws read none.)
+ * (Build 53) A third hang map (12-23, the port at 670 MHz with more supply: the supply is not it) read the VPC's memory
+ * full WAITING FOR INTERPOLATION END, the HLSQ unable to start fragment waves, the shader processor holding one wave
+ * that never ran; and the game's capture had its scene shader 128 threads wide with a 32-vec4 register footprint, the
+ * whole register file. Layers 1..4 of the mesh now draw with heavy fragment shaders (mesh_h18..mesh_h24: ~27..33 vec4,
+ * around that edge); layers 0 and 5 with mesh_f.
+ * (Build 54) Build 53 ran 900 s without a hang on the port where the game hangs within minutes; and making the game's
+ * shader leave room in the register file did not stop the game's hang -- the register theory fell too. What the
+ * game's hung capture has and this did not: 16-bit index draws of up to ~300k indices, back faces culled, and the hang
+ * always in the bin rows of the distant city and trees (y 720-880 of 1458): sub-pixel triangles, most covering no
+ * sample. So each layer is now MESH_BANDS draws of 16-bit indices with back faces culled (every other run of 8 columns
+ * wound the other way: half the triangles go), and MESH_HORIZON more layers squeeze the whole mesh into rows 800-880.
+ * (Build 55) Every shader here was short; the game's scene shader is ~7,300 instructions with branches, far past the
+ * instruction cache, drawn among short ones -- and at each of its hangs one wave sits executable with nothing to wait on
+ * (mesh_big_source says more). Layers 2 and 4 and the second horizon layer now draw mesh_big and a short shader in turn,
+ * 16 draws a band.
  */
 @interface MetalStressTally : NSObject
 @property (nonatomic) unsigned completed, failed, slow, wrong;
@@ -12361,9 +12579,134 @@ test_metal_stress(MetalTest *t)
 	if (lib == nil) {
 		return;
 	}
-	id<MTLRenderPipelineState> arrays = perf_pipeline(lib, @"perf_arrays", YES, &problem);
-	id<MTLRenderPipelineState> toon = arrays != nil ? perf_pipeline(lib, @"perf_toon", YES, &problem) : nil;
+	/* (build 51) through perf_vp: its uniform part, once a draw, is what an Adreno 650 runs as an early preamble */
+	id<MTLRenderPipelineState> arrays = perf_pipeline_with(lib, @"perf_vp", @"perf_arrays", YES, &problem);
+	id<MTLRenderPipelineState> toon = arrays != nil ? perf_pipeline_with(lib, @"perf_vp", @"perf_toon", YES, &problem) :
+	    nil;
 	id<MTLComputePipelineState> kernel = toon != nil ? la_pipeline(&problem) : nil;
+	/* (build 52) the dense mesh: its own library and pipeline (with a vertex descriptor), one vertex and one index
+	   buffer for all its draws */
+	id<MTLRenderPipelineState> mesh = nil;
+	NSMutableArray<id<MTLRenderPipelineState>> *heavy = [NSMutableArray array];     /* (build 53) mesh_h<N> */
+	id<MTLRenderPipelineState> big = nil;                                           /* (build 55) mesh_big */
+	id<MTLBuffer> mesh_vb = nil, mesh_ib = nil;
+	const NSUInteger mesh_vertices = (NSUInteger)(MESH_COLS + 1) * (MESH_ROWS + 1);
+	/* (build 54) one band's 16-bit indices, the same for every band: the vertex buffer's offset picks the band (the
+	   game's draws are 16-bit, 185k-294k indices each) */
+	const NSUInteger mesh_indices = (NSUInteger)MESH_COLS * MESH_BAND_ROWS * 6;
+	const NSUInteger mesh_band_bytes = (NSUInteger)MESH_BAND_ROWS * (MESH_COLS + 1) * sizeof(MeshVertex);
+
+	if (kernel != nil) {
+		NSError *error = nil;
+		id<MTLLibrary> ml = [g_device newLibraryWithSource:[[kMeshSource stringByAppendingString:mesh_heavy_source()]
+		    stringByAppendingString:mesh_big_source()] options:nil error:&error];
+
+		if (ml == nil) {
+			problem = [NSString stringWithFormat:@"the dense mesh's shaders did not compile: %@",
+			    error.localizedDescription ?: @"nil, no error"];
+		} else {
+			MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+			MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+			const struct { MTLVertexFormat format; NSUInteger offset; } attr[6] = {
+				{ MTLVertexFormatFloat3, offsetof(MeshVertex, pos) }, { MTLVertexFormatFloat3, offsetof(MeshVertex, nrm) },
+				{ MTLVertexFormatFloat4, offsetof(MeshVertex, tan) }, { MTLVertexFormatFloat2, offsetof(MeshVertex, uv0) },
+				{ MTLVertexFormatFloat2, offsetof(MeshVertex, uv1) },
+				{ MTLVertexFormatUChar4Normalized, offsetof(MeshVertex, col) },
+			};
+
+			for (NSUInteger a = 0; a < 6; a++) {
+				vd.attributes[a].format = attr[a].format;
+				vd.attributes[a].offset = attr[a].offset;
+				vd.attributes[a].bufferIndex = 0;
+			}
+			vd.layouts[0].stride = sizeof(MeshVertex);
+			vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+			p.label = @"mesh_f";
+			p.vertexFunction = [ml newFunctionWithName:@"mesh_v"];
+			p.fragmentFunction = [ml newFunctionWithName:@"mesh_f"];
+			p.vertexDescriptor = vd;
+			p.colorAttachments[0].pixelFormat = MTLPixelFormatRG11B10Float;
+			p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+			p.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+			p.rasterSampleCount = 4;
+			if ((mesh = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+				problem = [NSString stringWithFormat:@"the dense mesh's pipeline (4x) was refused: %@",
+				    error.localizedDescription ?: @"nil, no error"];
+			}
+			/* (build 53) the same with each heavy fragment shader */
+			for (unsigned k = 0; k < MESH_HEAVY_KINDS && mesh != nil; k++) {
+				NSString *name = [NSString stringWithFormat:@"mesh_h%u", MESH_HEAVY_FIRST + MESH_HEAVY_STEP * k];
+				id<MTLRenderPipelineState> h;
+
+				p.label = name;
+				p.fragmentFunction = [ml newFunctionWithName:name];
+				if (p.fragmentFunction == nil ||
+				    (h = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+					problem = [NSString stringWithFormat:@"the dense mesh's pipeline with %@ (4x) was refused: %@", name,
+					    error.localizedDescription ?: @"no such function"];
+					mesh = nil;
+				} else {
+					[heavy addObject:h];
+				}
+			}
+			/* (build 55) and with mesh_big, the long one */
+			if (mesh != nil) {
+				p.label = @"mesh_big";
+				p.fragmentFunction = [ml newFunctionWithName:@"mesh_big"];
+				if (p.fragmentFunction == nil || (big = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+					problem = [NSString stringWithFormat:@"the dense mesh's pipeline with mesh_big (4x) was refused: %@",
+					    error.localizedDescription ?: @"no such function"];
+					mesh = nil;
+				}
+			}
+		}
+		if (mesh != nil) {
+			mesh_vb = [g_device newBufferWithLength:mesh_vertices * sizeof(MeshVertex) options:MTLResourceStorageModeShared];
+			mesh_ib = [g_device newBufferWithLength:mesh_indices * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+			if (mesh_vb == nil || mesh_ib == nil) {
+				problem = [NSString stringWithFormat:@"no vertex buffer of %lu bytes or index buffer of %lu bytes for the "
+				    "dense mesh", (unsigned long)(mesh_vertices * sizeof(MeshVertex)),
+				    (unsigned long)(mesh_indices * sizeof(uint16_t))];
+				mesh = nil;
+			} else {
+				MeshVertex *vx = mesh_vb.contents;
+				uint16_t *ix = mesh_ib.contents;
+
+				for (uint32_t y = 0; y <= MESH_ROWS; y++) {
+					for (uint32_t x = 0; x <= MESH_COLS; x++) {
+						const float u = (float)x / MESH_COLS, v = (float)y / MESH_ROWS;
+						const MeshVertex one = {
+							{ u * 2 - 1, 1 - v * 2, 0 }, { 0.6f * u, 0.8f * v, 0.5f }, { 1, u, v, 1 }, { u, v },
+							{ u * 2, v * 2 }, { (uint8_t)x, (uint8_t)y, (uint8_t)(x + y), 255 },
+						};
+
+						*vx++ = one;
+					}
+				}
+				/* (build 54) one band; every other run of 8 columns wound the other way, so that with back faces
+				   culled (as the game's scene draws are) half the triangles go, whichever way is the front */
+				for (uint32_t y = 0; y < MESH_BAND_ROWS; y++) {
+					for (uint32_t x = 0; x < MESH_COLS; x++) {
+						const uint16_t i = (uint16_t)(y * (MESH_COLS + 1) + x);
+
+						if ((x / 8) % 2 == 0) {
+							*ix++ = i, *ix++ = i + 1, *ix++ = i + MESH_COLS + 1;
+							*ix++ = i + 1, *ix++ = i + MESH_COLS + 2, *ix++ = i + MESH_COLS + 1;
+						} else {
+							*ix++ = i, *ix++ = i + MESH_COLS + 1, *ix++ = i + 1;
+							*ix++ = i + 1, *ix++ = i + MESH_COLS + 1, *ix++ = i + MESH_COLS + 2;
+						}
+					}
+				}
+			}
+		}
+		if (mesh == nil) {
+			kernel = nil;
+		}
+	}
+	/* a (0, 1, 0, 1), b (0, 2, 2, 0), flags 0: 1 / (2 - 0) * (1 * 1 * 2) = 1 and the keyword bit clear -- the depth as
+	   perf_v's, the picture the same */
+	const struct { float a[4], b[4]; uint32_t flags[4]; } pre = { { 0, 1, 0, 1 }, { 0, 2, 2, 0 }, { 0, 0, 0, 0 } };
 	id<MTLCommandQueue> queue = [g_device newCommandQueue];
 	NSArray<id<MTLTexture>> *inputs = kernel != nil ? toon_inputs(queue, &problem) : nil;
 	MTLRenderPassDescriptor *pass = perf_pass(YES, &readable);
@@ -12435,12 +12778,54 @@ test_metal_stress(MetalTest *t)
 				id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
 
 				b.label = [NSString stringWithFormat:@"metal.stress %u", committed + 1];
+				[e setVertexBytes:&pre length:sizeof(pre) atIndex:1];
 				for (NSUInteger i = 0; i < inputs.count; i++) {
 					[e setFragmentTexture:inputs[i] atIndex:i];
 				}
 				[e setFragmentSamplerState:sampler atIndex:0];
 				[e setFragmentBytes:kd.bytes length:kd.length atIndex:0];
 				[e setFragmentBuffer:tb offset:0 atIndex:2];
+				/* (build 52) the dense mesh first, back to front (each layer nearer: every one passes the depth test);
+				   (build 53) layers 1..4 with the heavy fragment shaders, 0 and 5 with mesh_f; (build 54) each layer
+				   in MESH_BANDS draws of 16-bit indices, back faces culled, then MESH_HORIZON layers squeezed into
+				   y 800-880 (in front of the rest: their few covered samples pass) */
+				[e setDepthStencilState:ds];
+				[e setCullMode:MTLCullModeBack];
+				for (unsigned g = 0; g < MESH_DRAWS + MESH_HORIZON; g++) {
+					const BOOL horizon = g >= MESH_DRAWS;
+					/* y scale and offset (the horizon: 80 of the target's 1458 rows, centred on row 840), depth, phase */
+					const float m[4] = { horizon ? 0.0549f : 1.0f, horizon ? -0.1523f : 0.0f,
+					    horizon ? 0.02f - 0.01f * (float)(g - MESH_DRAWS) : 0.95f - 0.05f * (float)g,
+					    (float)(g + committed % 16) };
+
+					id<MTLRenderPipelineState> lp = !horizon && g >= 1 && g - 1 < heavy.count ? heavy[g - 1] :
+					    horizon && g == MESH_DRAWS && heavy.count != 0 ? heavy[heavy.count - 1] : mesh;
+					/* (build 55) layers 2 and 4 and the second horizon layer: each band in MESH_TURN_SPLIT draws,
+					   mesh_big and the layer's own short shader in turn, draw by draw (96 long draws a frame among as
+					   many short ones; the game: ~280 YR/Toon draws among ~30 short ones) */
+					const BOOL turns = big != nil && (g == 2 || g == 4 || g == MESH_DRAWS + 1);
+					const NSUInteger piece = mesh_indices / MESH_TURN_SPLIT;
+
+					[e setRenderPipelineState:lp];
+					[e setVertexBytes:m length:sizeof(m) atIndex:1];
+					[e setStencilReferenceValue:200 + g];
+					for (unsigned band = 0; band < MESH_BANDS; band++) {
+						[e setVertexBuffer:mesh_vb offset:band * mesh_band_bytes atIndex:0];
+						if (!turns) {
+							[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:mesh_indices
+							    indexType:MTLIndexTypeUInt16 indexBuffer:mesh_ib indexBufferOffset:0];
+							continue;
+						}
+						for (unsigned i = 0; i < MESH_TURN_SPLIT; i++) {
+							[e setRenderPipelineState:i % 2 == 0 ? big : lp];
+							[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:piece
+							    indexType:MTLIndexTypeUInt16 indexBuffer:mesh_ib indexBufferOffset:i * piece * sizeof(uint16_t)];
+						}
+					}
+				}
+				[e setCullMode:MTLCullModeNone];
+				/* (the tile draws' perf_vp reads buffer 1 again: its uniform part) */
+				[e setVertexBytes:&pre length:sizeof(pre) atIndex:1];
 				perf_draws(e, nil, ds, ^(id<MTLRenderCommandEncoder> e2, unsigned d) {
 					[e2 setRenderPipelineState:d & 1 ? arrays : toon];
 					if (d & 1) {
@@ -12515,9 +12900,15 @@ test_metal_stress(MetalTest *t)
 		}
 	}
 	NSString *numbers = [NSString stringWithFormat:@"%u command buffers committed, %u completed in %.1f s (%.1f a "
-	    "second, %u in flight at most), each 100 draws at 4x (perf_toon and perf_arrays in turn) and a %u-thread "
+	    "second, %u in flight at most), each %u layers of a dense mesh (%u triangles, 7 varyings, each layer %u draws of "
+	    "16-bit indices, back faces culled; %lu layers with the heavy fragment shaders mesh_h%u..%u; %s; the last %u "
+	    "layers squeezed into rows 800-880) and 100 tile draws at 4x (perf_toon and perf_arrays in turn) and a %u-thread "
 	    "local_arrays dispatch; the longest %.3f s from commit to completion (gate %.0f s), GPU %.1f ms median, %.1f ms "
-	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, (unsigned)N, tally.worst,
+	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, MESH_DRAWS + MESH_HORIZON,
+	    MESH_COLS * MESH_ROWS * 2, MESH_BANDS, (unsigned long)heavy.count + (heavy.count != 0), MESH_HEAVY_FIRST,
+	    MESH_HEAVY_FIRST + MESH_HEAVY_STEP * (MESH_HEAVY_KINDS - 1),
+	    big != nil ? "3 layers in 16 draws a band, the long fragment shader mesh_big (~8,000 instructions, branches) and a "
+	    "short one in turn" : "no mesh_big", MESH_HORIZON, (unsigned)N, tally.worst,
 	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
 	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time */
 	const unsigned hung = counted && hakios_number("kern.hakios.gpu_hangs", &hangs_after) && hangs_after > hangs_before ?

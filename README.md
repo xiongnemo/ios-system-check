@@ -44,6 +44,22 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   to hang the GPU -- and the Stress button runs `gpu.supply` and `gpu.hangs` around it. A GPU hang during the run
   fails it too (the hang count below, read before and after). On the K40 port a 600 s run passed (30551 command
   buffers, no hang) where Yamanote Rush hangs the GPU in 4-6 minutes, so this load alone does not reproduce that hang.
+  Since build 51 its draws' vertex shader also computes, once a draw, what the game's vertex shaders compute from their
+  uniforms (Mesa runs that part on the Adreno 650 as an early preamble). That was a guess at the hang's cause, and
+  it was wrong: the game hangs the GPU with early preambles turned off as well. Since build 52 each frame starts with
+  the kind of geometry the game hangs in -- a dense mesh of ~2.5-pixel triangles whose vertices carry what a Unity
+  mesh's do (position, normal, tangent, two UV sets, a colour, read through a vertex descriptor) and 7 varyings,
+  drawn 6 times back to front over the whole target (2.4 million triangles a frame; the game's scene pass has about
+  2.7 million) -- and then the 100 tile draws. Since build 53, four of the 6 layers are drawn with heavy fragment
+  shaders, each holding 18-24 vec4 values in registers at once. The reason: when the game hung the GPU, its scene
+  shader ran 128 threads wide with a register footprint that filled the Adreno 650's whole register file. On the K40
+  port, build 53 ran 900 s without a GPU hang, where the game hangs the GPU within minutes, so it does not reproduce
+  that hang. Since build 54 the mesh is drawn as the game's scene is: in draws of 16-bit indices, with back faces
+  culled (half of its triangles face away). Two more layers squeeze the whole mesh into rows 800-880, where the game
+  hangs: there the triangles are smaller than a pixel, as distant geometry is. Since build 55 three layers also draw
+  a very long fragment shader (about 7,000 instructions, with branches), in turn with a short one, draw by draw: the
+  game's scene shader is about 7,300 instructions, far more than the GPU's instruction cache holds, and it is drawn
+  among short ones. Whether builds 54 and 55 reproduce the hang has not been tried on the phone yet.
 - `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
   `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
   (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
