@@ -19057,6 +19057,879 @@ test_metal_consts_many(MetalTest *t)
 	    (unsigned)CM_LITERALS, (unsigned)CM_STEPS, CM_THREADS, cm_f4(want[1]), CM_SIZE, CM_SIZE, cm_f4(want[0])];
 }
 
+#pragma mark build 60: Maps' satellite view -- its 4x pass at the screen's size, one scene drawn eight ways
+
+/*
+ * metal.maps.satellite (1.8 (60); hakios-alioth #11): on the K40 port Apple Maps' satellite view draws its roads as a
+ * faint blue-grey veil, with thin straight lines running out from the junctions like the edges of triangle fans, not
+ * as solid bands, and has blocky squares that never sharpen; with the port's driver holding every texture to one
+ * sample (boot-args metal_max_samples=1 metal_samples_clamp=1) the same view is right. Every 4x and stencil case
+ * above passes there -- metal.msaa.stencil, metal.stencil.edges (written for this), metal.msaa.depth.screen,
+ * metal.msaa.bins, and metal.features' framebuffer read (at one sample, 64x64) -- so here is Maps' main pass as the
+ * driver's log has it:
+ *   - a 4x BGRA8Unorm colour at the screen's size (UIScreen's nativeBounds: 1125x2436 on the phone), Private (not
+ *     memoryless), loaded DontCare, stored MultisampleResolve into a one-sample BGRA8Unorm; a 4x Depth32Float_Stencil8
+ *     of that size, Private, its depth and stencil loaded and stored DontCare; a visibility result buffer. The 4x
+ *     textures are made anew about every frame (the driver gives them memory at their first use);
+ *   - triangles only; the pass cleared by its first draw, one triangle over the whole target (depth Always and
+ *     written; stencil Always, all three operations Replace, read and write masks 0xff, reference 128);
+ *   - then stencil states (compare / fail, depth fail, pass / read mask / write mask / references): greater-or-equal /
+ *     keep, keep, replace / 0x7f / 0xff / 1, 3, 7, 20; equal / keep, keep, invert / 0xff / 0x03 / 1, 2; equal / keep
+ *     / 0x7f / 0 / 6; equal / keep / 0x7f / 0x7f / 1, 2; not-equal / keep / 0xff / 0 / 17; always with masks 0 or
+ *     0x7f; front and back faces alike. Some draws sample small RGBA8 textures, nearest and linear;
+ *   - blending none, One / OneMinusSourceAlpha, and SourceAlpha / OneMinusSourceAlpha into RGB alone; writes into
+ *     alpha alone (no blending) and into nothing;
+ *   - 3 of its ~30 pipelines read the colour attachment in that 4x pass ([[color(0)]], iOS's programmable blending).
+ *     The alpha-only writes look like a mask written into the colour's alpha for them to read.
+ *
+ * One scene in those states, its picture worked out here:
+ *   1. the clear: the triangle over the whole target, opaque black, Maps' first state, reference 128;
+ *   2. the satellite: an MS_TW x MS_TH RGBA8 picture of flat blocks sampled nearest over the whole target, greater-or-
+ *      equal / replace / 0x7f / 0xff, reference 1 (every sample's stencil becomes 1), the visibility result Boolean at
+ *      offset 0 for this draw;
+ *   3. its alpha made 0: the whole target, alpha alone, stencil always with masks 0;
+ *   4. the road mask: three concave polygons, each a triangle fan from one of its vertices made a list of triangles,
+ *      so that the fan's triangles overlap and wind both ways, as a fan of a concave shape does (and cover some ground
+ *      outside the polygon); no culling, no colour written, equal / keep, keep, invert / 0xff / 0x03, reference 1: a
+ *      sample's first triangle turns its 1 into 2, every later one fails on the 2 -- every sample any of them covers
+ *      ends at 2, once. The roads run the target's height, across many of its bins, in long thin parts;
+ *   5. the alpha mask: the same triangles, equal / keep / 0x7f / 0, reference 2, alpha alone, 1 written;
+ *   6. the road cover: the whole target, the same test, grey 0.6 at alpha 0.5, SourceAlpha / OneMinusSourceAlpha into
+ *      RGB alone;
+ *   7. the framebuffer read: the whole target, a fragment function that reads [[color(0)]] and tints it by kMsTint
+ *      where its alpha is over 0.5 -- the roads -- and returns the rest as it was; stencil always with masks 0.
+ * Want: where a road triangle covers the pixel, the cover over the satellite, tinted, alpha 1; elsewhere the
+ * satellite, alpha 0 (each step's result stored as a byte before the next reads it). The resolve (or the one-sample
+ * colour) is copied into a shared buffer by a blit and every pixel more than MS_MARGIN pixels from the roads' outline
+ * (the edge of what the triangles cover) and from a block's edge is counted, within MS_TOL a channel. The pixels by
+ * the fans' inner edges are counted: Maps' lines run along them.
+ * Eight ways, each A with one thing changed, each with textures of its own (let go before the next) and its own
+ * command buffer, waited for 10 s at most:
+ *   A  Maps' pass: the screen's size; 4x Private colour and Depth32Float_Stencil8, DontCare, resolved; the visibility
+ *      buffer; step 7;
+ *   B  64x64: one bin;
+ *   C  the 4x textures memoryless;
+ *   D  loads that clear (black, depth 1, stencil 128), the clear draw kept;
+ *   E  no visibility buffer;
+ *   F  no step 7 (want the cover untinted);
+ *   G  one sample: a one-sample colour stored as it is, a one-sample Private Depth32Float_Stencil8 -- the control;
+ *   H  Stencil8 and no depth attachment (the same depth states).
+ * A wrong way says how many of its counted pixels are wrong, on the roads and off them; the first, what it should be
+ * and what it matches (the road untinted, the satellite with no road, ...); the rows, as ranges; and what all the
+ * wrong ones hold.
+ */
+static NSString *const kMapsSatSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"/* ---- metal.maps.satellite: every draw's vertices from buffer 0, in clip space (the first three a triangle over\n"
+"   the whole target); uv (0, 0) at the top left, (1, 1) at the bottom right ---- */\n"
+"struct MsOut { float4 pos [[position]]; float2 uv; };\n"
+"vertex MsOut ms_v(uint v [[vertex_id]], constant float2 *p [[buffer(0)]])\n"
+"{\n"
+"    MsOut o;\n"
+"    o.pos = float4(p[v], 0.5, 1.0);\n"
+"    o.uv = float2(p[v].x * 0.5 + 0.5, 0.5 - p[v].y * 0.5);\n"
+"    return o;\n"
+"}\n"
+"fragment float4 ms_flat(constant float4 &c [[buffer(0)]])\n"
+"{\n"
+"    return c;\n"
+"}\n"
+"fragment float4 ms_satellite(MsOut in [[stage_in]], texture2d<float> t [[texture(0)]])\n"
+"{\n"
+"    constexpr sampler s(filter::nearest, address::clamp_to_edge);\n"
+"    return t.sample(s, in.uv);\n"
+"}\n"
+"/* programmable blending: the colour attachment read, tinted where its alpha is set (kMsTint) */\n"
+"fragment float4 ms_tint(float4 dst [[color(0)]])\n"
+"{\n"
+"    return float4(dst.a > 0.5 ? dst.rgb * float3(1.0, 0.85, 0.7) : dst.rgb, dst.a);\n"
+"}\n";
+
+/* the satellite's blocks across and down; way B's size; the pixels left alone either side of an outline or a block's
+   edge; how far a channel may be off */
+enum { MS_TW = 3, MS_TH = 5, MS_BLOCKS = MS_TW * MS_TH, MS_SMALL = 64, MS_MARGIN = 2, MS_TOL = 3 };
+enum { MS_SKIP, MS_OUT, MS_IN };        /* a pixel: left alone, off the roads, on them */
+#define MS_UNWRITTEN    0x5a5a5a5a5a5a5a5aull   /* the visibility buffer before the pass */
+
+/* the satellite, rows from the top: R G B (alpha 255); no channel within 15 of 153 (0.6), where the road's cover would
+   leave it as it was */
+static const unsigned char kMsBlocks[MS_BLOCKS][3] = {
+	{ 52, 84, 40 }, { 118, 104, 78 }, { 34, 62, 96 },
+	{ 96, 120, 56 }, { 200, 190, 170 }, { 70, 58, 44 },
+	{ 24, 40, 30 }, { 180, 120, 90 }, { 110, 116, 120 },
+	{ 60, 100, 70 }, { 226, 214, 190 }, { 88, 72, 110 },
+	{ 40, 76, 112 }, { 130, 98, 60 }, { 16, 24, 20 },
+};
+static const float kMsGrey[4] = { 0.6f, 0.6f, 0.6f, 0.5f };     /* the road cover, blended at its alpha */
+static const double kMsTint[3] = { 1.0, 0.85, 0.7 };            /* ms_tint's, on the roads */
+
+/* the roads, in parts of the target's width and height (row 0 the top), three concave polygons each fanned from its
+   first vertex: an avenue with a bend, top to bottom; a street across it with a dip; a diagonal road with a side
+   street, fanned from a corner of their junction */
+static const float kMsRoads[][2] = {
+	{ 0.14f, 0.03f }, { 0.14f, 0.33f }, { 0.26f, 0.55f }, { 0.26f, 0.97f }, { 0.40f, 0.97f }, { 0.40f, 0.52f },
+	{ 0.28f, 0.30f }, { 0.28f, 0.03f },
+	{ 0.03f, 0.16f }, { 0.45f, 0.16f }, { 0.62f, 0.24f }, { 0.97f, 0.24f }, { 0.97f, 0.30f }, { 0.60f, 0.30f },
+	{ 0.43f, 0.22f }, { 0.03f, 0.22f },
+	{ 0.62f, 0.62f }, { 0.62f, 0.40f }, { 0.76f, 0.40f }, { 0.76f, 0.555f }, { 0.97f, 0.46f }, { 0.97f, 0.53f },
+	{ 0.30f, 0.87f }, { 0.30f, 0.97f }, { 0.12f, 0.97f }, { 0.12f, 0.90f }, { 0.30f, 0.80f },
+};
+static const unsigned kMsRoadSizes[] = { 8, 8, 11 };
+enum { MS_ROADS = 3, MS_TRIS = (8 - 2) + (8 - 2) + (11 - 2), MS_EDGES = 3 * MS_TRIS };
+
+/* the ways: each A with one thing changed */
+static const struct {
+	char key;
+	const char *name;
+	unsigned samples;
+	BOOL small, memoryless, loads, visibility, fetch, stencil8;
+} kMsWays[] = {
+	{ 'A', "Maps' pass", 4, NO, NO, NO, YES, YES, NO },
+	{ 'B', "one bin", 4, YES, NO, NO, YES, YES, NO },
+	{ 'C', "memoryless", 4, NO, YES, NO, YES, YES, NO },
+	{ 'D', "loads that clear", 4, NO, NO, YES, YES, YES, NO },
+	{ 'E', "no visibility buffer", 4, NO, NO, NO, NO, YES, NO },
+	{ 'F', "no framebuffer read", 4, NO, NO, NO, YES, NO, NO },
+	{ 'G', "one sample, the control", 1, NO, NO, NO, YES, YES, NO },
+	{ 'H', "Stencil8, no depth", 4, NO, NO, NO, YES, YES, YES },
+};
+#define MS_WAYS         (sizeof(kMsWays) / sizeof(kMsWays[0]))
+
+/* what a pixel of a block may hold (B G R A from ms_held), the wanted ones among them: what a wrong one holds */
+enum { MS_HELD_TINTED, MS_HELD_ROAD, MS_HELD_GREY0, MS_HELD_BARE, MS_HELD_BARE1, MS_HELD_BARETINT, MS_HELD_BLACK,
+	MS_HELD };
+static const char *const kMsHeld[MS_HELD] = {
+	[MS_HELD_TINTED] = "the road tinted",
+	[MS_HELD_ROAD] = "the road untinted",
+	[MS_HELD_GREY0] = "the road's cover with alpha 0 (the alpha mask lost)",
+	[MS_HELD_BARE] = "the satellite with alpha 0 (no road)",
+	[MS_HELD_BARE1] = "the satellite with alpha 1 (the alpha mask drawn, the cover and the tint not)",
+	[MS_HELD_BARETINT] = "the satellite tinted (the cover lost)",
+	[MS_HELD_BLACK] = "the clear's black",
+};
+
+/* metal.maps.satellite's pipelines (MS_P_*, for each of the MS_CONFIGS: 4x over Depth32Float_Stencil8, one sample over
+   it, 4x over Stencil8), its depth and stencil states, the satellite and the vertices: the triangle over the whole
+   target, then the roads' triangles, in clip space */
+enum { MS_P_CLEAR, MS_P_SATELLITE, MS_P_ALPHA, MS_P_MASK, MS_P_COVER, MS_P_TINT, MS_PIPES };
+enum { MS_4X, MS_1X, MS_4X_S8, MS_CONFIGS };
+
+@interface MapsSatKit : NSObject {
+@public
+	id<MTLRenderPipelineState> pipe[MS_CONFIGS][MS_PIPES];
+	id<MTLDepthStencilState> dsClear, dsSatellite, dsAny, dsInvert, dsEqual;
+	id<MTLTexture> picture;
+	id<MTLBuffer> vertices;
+}
+@end
+
+@implementation MapsSatKit
+@end
+
+/* a value 0..1 as the byte a unorm target stores */
+static unsigned
+ms_byte(double v)
+{
+	return (unsigned)lround(fmin(fmax(v, 0), 1) * 255);
+}
+
+/* what a pixel of block b holds in case k (MS_HELD_*): B G R A, each step's result a byte before the next reads it */
+static void
+ms_held(unsigned b, unsigned k, unsigned char bgra[4])
+{
+	unsigned char rgb[3];
+
+	for (unsigned c = 0; c < 3; c++) {
+		const unsigned s = kMsBlocks[b][c];
+		const unsigned cover = ms_byte(kMsGrey[c] * kMsGrey[3] + s / 255.0 * (1 - kMsGrey[3]));
+
+		switch (k) {
+		case MS_HELD_TINTED:
+			rgb[c] = (unsigned char)ms_byte(cover / 255.0 * kMsTint[c]);
+			break;
+		case MS_HELD_ROAD:
+		case MS_HELD_GREY0:
+			rgb[c] = (unsigned char)cover;
+			break;
+		case MS_HELD_BARE:
+		case MS_HELD_BARE1:
+			rgb[c] = (unsigned char)s;
+			break;
+		case MS_HELD_BARETINT:
+			rgb[c] = (unsigned char)ms_byte(s / 255.0 * kMsTint[c]);
+			break;
+		default:
+			rgb[c] = 0;
+			break;
+		}
+	}
+	bgra[0] = rgb[2];
+	bgra[1] = rgb[1];
+	bgra[2] = rgb[0];
+	bgra[3] = k == MS_HELD_GREY0 || k == MS_HELD_BARE ? 0 : 255;
+}
+
+/* road triangle i's vertices in pixels of a w x h target (row 0 the top) */
+static void
+ms_triangles(unsigned w, unsigned h, double tri[MS_TRIS][3][2])
+{
+	unsigned first = 0, n = 0;
+
+	for (unsigned r = 0; r < MS_ROADS; r++) {
+		for (unsigned i = 1; i + 1 < kMsRoadSizes[r]; i++, n++) {
+			const unsigned at[3] = { first, first + i, first + i + 1 };
+
+			for (unsigned k = 0; k < 3; k++) {
+				tri[n][k][0] = kMsRoads[at[k]][0] * (double)w;
+				tri[n][k][1] = kMsRoads[at[k]][1] * (double)h;
+			}
+		}
+		first += kMsRoadSizes[r];
+	}
+}
+
+/* the x a triangle covers on the line y, ends included: NO when none */
+static BOOL
+ms_span(double t[3][2], double y, double *lo, double *hi)
+{
+	const double area = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+	const double s = area > 0 ? 1 : -1;
+
+	*lo = -HUGE_VAL;
+	*hi = HUGE_VAL;
+	if (area == 0) {
+		return NO;
+	}
+	for (unsigned k = 0; k < 3; k++) {
+		const double *p = t[k], *q = t[(k + 1) % 3];
+		/* on the inner side of edge p q: s * cross(q - p, (x, y) - p) >= 0, that is a x + b >= 0 */
+		const double a = -s * (q[1] - p[1]), b = s * ((q[0] - p[0]) * (y - p[1]) + (q[1] - p[1]) * p[0]);
+
+		if (a == 0) {
+			if (b < 0) {
+				return NO;
+			}
+		} else if (a > 0) {
+			*lo = fmax(*lo, -b / a);
+		} else {
+			*hi = fmin(*hi, -b / a);
+		}
+	}
+	return *lo <= *hi;
+}
+
+/* is (x, y) in a road triangle? */
+static BOOL
+ms_covered(double tri[MS_TRIS][3][2], double x, double y)
+{
+	double lo, hi;
+
+	for (unsigned i = 0; i < MS_TRIS; i++) {
+		if (ms_span(tri[i], y, &lo, &hi) && x >= lo && x <= hi) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+static int
+ms_order(const void *a, const void *b)
+{
+	const double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * The roads' outline: the pieces of the triangles' edges, each edge cut wherever another crosses it, with a road on
+ * one side of the piece and none on the other (a hundredth of a pixel either side of its middle). Into out (room for
+ * MS_EDGES^2 pieces: x0 y0 x1 y1); how many.
+ */
+static unsigned
+ms_outline(double tri[MS_TRIS][3][2], double (*out)[4])
+{
+	unsigned n = 0;
+
+	for (unsigned i = 0; i < MS_EDGES; i++) {
+		const double *p = tri[i / 3][i % 3], *q = tri[i / 3][(i % 3 + 1) % 3];
+		const double dx = q[0] - p[0], dy = q[1] - p[1], len = hypot(dx, dy);
+		double cut[MS_EDGES + 1];
+		unsigned cuts = 0;
+
+		if (len == 0) {
+			continue;
+		}
+		cut[cuts++] = 0;
+		cut[cuts++] = 1;
+		for (unsigned j = 0; j < MS_EDGES; j++) {
+			const double *r = tri[j / 3][j % 3], *s = tri[j / 3][(j % 3 + 1) % 3];
+			const double ex = s[0] - r[0], ey = s[1] - r[1], den = dx * ey - dy * ex;
+			const double wx = r[0] - p[0], wy = r[1] - p[1];
+			double a, b;
+
+			/* (parallel edges, the edge itself among them, cut nothing) */
+			if (j == i || fabs(den) < 1e-12 * len * hypot(ex, ey)) {
+				continue;
+			}
+			a = (wx * ey - wy * ex) / den;          /* where they cross: along p q, */
+			b = (wx * dy - wy * dx) / den;          /* along r s */
+			if (a > 1e-9 && a < 1 - 1e-9 && b >= -1e-9 && b <= 1 + 1e-9) {
+				cut[cuts++] = a;
+			}
+		}
+		qsort(cut, cuts, sizeof(cut[0]), ms_order);
+		for (unsigned c = 0; c + 1 < cuts; c++) {
+			const double m = (cut[c] + cut[c + 1]) / 2, mx = p[0] + dx * m, my = p[1] + dy * m;
+			const double nx = -dy / len * 0.01, ny = dx / len * 0.01;
+
+			if (cut[c + 1] - cut[c] < 1e-12 || ms_covered(tri, mx + nx, my + ny) == ms_covered(tri, mx - nx, my - ny)) {
+				continue;
+			}
+			out[n][0] = p[0] + dx * cut[c];
+			out[n][1] = p[1] + dy * cut[c];
+			out[n][2] = p[0] + dx * cut[c + 1];
+			out[n][3] = p[1] + dy * cut[c + 1];
+			n++;
+		}
+	}
+	return n;
+}
+
+/* the x at most r from piece o (x0 y0 x1 y1) on the line y: the discs about its ends and the band along it; NO when
+   none */
+static BOOL
+ms_near_span(const double o[4], double y, double r, double *lo, double *hi)
+{
+	const double dx = o[2] - o[0], dy = o[3] - o[1], len = hypot(dx, dy);
+
+	*lo = HUGE_VAL;
+	*hi = -HUGE_VAL;
+	for (unsigned k = 0; k < 2; k++) {
+		const double cx = o[2 * k], cy = o[2 * k + 1], h = r * r - (y - cy) * (y - cy);
+
+		if (h >= 0) {
+			*lo = fmin(*lo, cx - sqrt(h));
+			*hi = fmax(*hi, cx + sqrt(h));
+		}
+	}
+	if (len > 0) {
+		/* the band: -r <= ((x, y) - o0) . n <= r and 0 <= ((x, y) - o0) . u <= len, u along the piece, n across it */
+		const double ux = dx / len, uy = dy / len;
+		const double rule[2][4] = { { -uy, ux, -r, r }, { ux, uy, 0, len } };
+		double l = -HUGE_VAL, u = HUGE_VAL;
+		BOOL some = YES;
+
+		for (unsigned k = 0; k < 2 && some; k++) {
+			const double cx = rule[k][0], c = (y - o[1]) * rule[k][1];
+
+			if (fabs(cx) < 1e-15) {
+				some = c >= rule[k][2] && c <= rule[k][3];
+			} else {
+				const double x1 = o[0] + (rule[k][2] - c) / cx, x2 = o[0] + (rule[k][3] - c) / cx;
+
+				l = fmax(l, fmin(x1, x2));
+				u = fmin(u, fmax(x1, x2));
+			}
+		}
+		if (some && l <= u) {
+			*lo = fmin(*lo, l);
+			*hi = fmax(*hi, u);
+		}
+	}
+	return *lo <= *hi;
+}
+
+/* the pixels of a row of w whose centres lie in lo..hi marked */
+static void
+ms_mark(unsigned char *row, unsigned w, double lo, double hi)
+{
+	const double a = fmax(ceil(lo - 0.5), 0), b = fmin(floor(hi - 0.5), (double)w - 1);
+
+	for (long x = (long)a; a <= b && x <= (long)b; x++) {
+		row[x] = 1;
+	}
+}
+
+/*
+ * Each pixel of a w x h target, by its centre: MS_IN in a road triangle, MS_OUT not; MS_SKIP within MS_MARGIN pixels
+ * of the roads' outline or of a block's edge. counted: the pixels off the roads and on them that are not skipped.
+ */
+static NSMutableData *
+ms_classes(unsigned w, unsigned h, unsigned counted[2])
+{
+	NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)w * h];
+	NSMutableData *pieces = [NSMutableData dataWithLength:sizeof(double[4]) * MS_EDGES * MS_EDGES];
+	NSMutableData *rowData = [NSMutableData dataWithLength:2 * (NSUInteger)w];
+	unsigned char *cls = data.mutableBytes, *on = rowData.mutableBytes, *margin = on + w;
+	double (*outline)[4] = pieces.mutableBytes;
+	double tri[MS_TRIS][3][2], lo, hi;
+	unsigned n;
+
+	ms_triangles(w, h, tri);
+	n = ms_outline(tri, outline);
+	counted[0] = counted[1] = 0;
+	for (unsigned y = 0; y < h; y++) {
+		const double yc = y + 0.5;
+		BOOL edge = NO;
+
+		memset(on, 0, 2 * (size_t)w);
+		for (unsigned i = 0; i < MS_TRIS; i++) {
+			if (ms_span(tri[i], yc, &lo, &hi)) {
+				ms_mark(on, w, lo, hi);
+			}
+		}
+		for (unsigned i = 0; i < n; i++) {
+			if (ms_near_span(outline[i], yc, MS_MARGIN, &lo, &hi)) {
+				ms_mark(margin, w, lo, hi);
+			}
+		}
+		for (unsigned k = 1; k < MS_TH; k++) {
+			edge = edge || fabs(yc - (double)k * h / MS_TH) <= MS_MARGIN;
+		}
+		for (unsigned x = 0; x < w; x++) {
+			BOOL skip = edge || margin[x];
+
+			for (unsigned k = 1; k < MS_TW && !skip; k++) {
+				skip = fabs(x + 0.5 - (double)k * w / MS_TW) <= MS_MARGIN;
+			}
+			cls[(size_t)y * w + x] = skip ? MS_SKIP : on[x] ? MS_IN : MS_OUT;
+			if (!skip) {
+				counted[on[x] ? 1 : 0]++;
+			}
+		}
+	}
+	return data;
+}
+
+/* the pipelines, the states, the satellite and the vertices (nil with SKIP or FAIL said) */
+static MapsSatKit *
+ms_kit(MetalTest *t)
+{
+	static const struct { const char *label, *fs; MTLColorWriteMask mask; BOOL blend; } kinds[MS_PIPES] = {
+		[MS_P_CLEAR] = { "the clear", "ms_flat", MTLColorWriteMaskAll, NO },
+		[MS_P_SATELLITE] = { "the satellite", "ms_satellite", MTLColorWriteMaskAll, NO },
+		[MS_P_ALPHA] = { "alpha alone", "ms_flat", MTLColorWriteMaskAlpha, NO },
+		[MS_P_MASK] = { "the road mask", "ms_flat", MTLColorWriteMaskNone, NO },
+		[MS_P_COVER] = { "the road cover", "ms_flat", MTLColorWriteMaskRed | MTLColorWriteMaskGreen |
+		    MTLColorWriteMaskBlue, YES },
+		[MS_P_TINT] = { "the framebuffer read", "ms_tint", MTLColorWriteMaskAll, NO },
+	};
+	static const char *const configs[MS_CONFIGS] = {
+		[MS_4X] = "4x, Depth32Float_Stencil8", [MS_1X] = "one sample, Depth32Float_Stencil8",
+		[MS_4X_S8] = "4x, Stencil8",
+	};
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kMapsSatSource, &cache);
+	MapsSatKit *k = [MapsSatKit new];
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+	MTLTextureDescriptor *td;
+	unsigned char texels[MS_BLOCKS][4];
+	float vertices[3 + 3 * MS_TRIS][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+	unsigned n = 3, first = 0;
+	NSError *error = nil;
+
+	if (lib == nil) {
+		return nil;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t skip:@"the device does not offer 4 samples"];
+		return nil;
+	}
+	for (unsigned c = 0; c < MS_CONFIGS; c++) {
+		for (unsigned i = 0; i < MS_PIPES; i++) {
+			MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+
+			p.label = [NSString stringWithFormat:@"metal.maps.satellite %s (%s)", kinds[i].label, configs[c]];
+			p.vertexFunction = [lib newFunctionWithName:@"ms_v"];
+			p.fragmentFunction = [lib newFunctionWithName:@(kinds[i].fs)];
+			p.rasterSampleCount = c == MS_1X ? 1 : 4;
+			p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+			p.colorAttachments[0].writeMask = kinds[i].mask;
+			if (kinds[i].blend) {
+				p.colorAttachments[0].blendingEnabled = YES;
+				p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+				p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+				p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+				p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+			}
+			p.depthAttachmentPixelFormat = c == MS_4X_S8 ? MTLPixelFormatInvalid : MTLPixelFormatDepth32Float_Stencil8;
+			p.stencilAttachmentPixelFormat = c == MS_4X_S8 ? MTLPixelFormatStencil8 :
+			    MTLPixelFormatDepth32Float_Stencil8;
+			if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+				[t fail:@"no function %s", p.vertexFunction == nil ? "ms_v" : kinds[i].fs];
+				return nil;
+			}
+			if ((k->pipe[c][i] = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+				[t fail:@"the pipeline of %s (%s) was refused: %@", kinds[i].label, configs[c],
+				    error.localizedDescription ?: @"nil, no error"];
+				return nil;
+			}
+		}
+	}
+	/* Maps' states: the clear's; the satellite's (greater-or-equal, replace); any (always, masks 0); the road mask's
+	   (equal, invert into the low two bits); the tests at 2 (equal, read 0x7f, nothing written); the depth Always,
+	   written by the clear alone */
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.depthWriteEnabled = YES;
+	s.stencilCompareFunction = MTLCompareFunctionAlways;
+	s.stencilFailureOperation = MTLStencilOperationReplace;
+	s.depthFailureOperation = MTLStencilOperationReplace;
+	s.depthStencilPassOperation = MTLStencilOperationReplace;
+	s.readMask = 0xff;
+	s.writeMask = 0xff;
+	dd.frontFaceStencil = s;
+	dd.backFaceStencil = s;
+	k->dsClear = [g_device newDepthStencilStateWithDescriptor:dd];
+	dd.depthWriteEnabled = NO;
+	s.stencilCompareFunction = MTLCompareFunctionGreaterEqual;
+	s.stencilFailureOperation = MTLStencilOperationKeep;
+	s.depthFailureOperation = MTLStencilOperationKeep;
+	s.readMask = 0x7f;
+	dd.frontFaceStencil = s;
+	dd.backFaceStencil = s;
+	k->dsSatellite = [g_device newDepthStencilStateWithDescriptor:dd];
+	s.stencilCompareFunction = MTLCompareFunctionEqual;
+	s.depthStencilPassOperation = MTLStencilOperationInvert;
+	s.readMask = 0xff;
+	s.writeMask = 0x03;
+	dd.frontFaceStencil = s;
+	dd.backFaceStencil = s;
+	k->dsInvert = [g_device newDepthStencilStateWithDescriptor:dd];
+	s.depthStencilPassOperation = MTLStencilOperationKeep;
+	s.readMask = 0x7f;
+	s.writeMask = 0;
+	dd.frontFaceStencil = s;
+	dd.backFaceStencil = s;
+	k->dsEqual = [g_device newDepthStencilStateWithDescriptor:dd];
+	s.stencilCompareFunction = MTLCompareFunctionAlways;
+	s.readMask = 0;
+	dd.frontFaceStencil = s;
+	dd.backFaceStencil = s;
+	k->dsAny = [g_device newDepthStencilStateWithDescriptor:dd];
+	/* the satellite's picture; the vertices (the roads' fans as lists of triangles) */
+	for (unsigned b = 0; b < MS_BLOCKS; b++) {
+		texels[b][0] = kMsBlocks[b][0];
+		texels[b][1] = kMsBlocks[b][1];
+		texels[b][2] = kMsBlocks[b][2];
+		texels[b][3] = 255;
+	}
+	td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:MS_TW height:MS_TH
+	    mipmapped:NO];
+	td.usage = MTLTextureUsageShaderRead;
+	k->picture = [g_device newTextureWithDescriptor:td];
+	[k->picture replaceRegion:MTLRegionMake2D(0, 0, MS_TW, MS_TH) mipmapLevel:0 withBytes:texels bytesPerRow:MS_TW * 4];
+	for (unsigned r = 0; r < MS_ROADS; r++) {
+		for (unsigned i = 1; i + 1 < kMsRoadSizes[r]; i++) {
+			const unsigned at[3] = { first, first + i, first + i + 1 };
+
+			for (unsigned j = 0; j < 3; j++, n++) {
+				vertices[n][0] = kMsRoads[at[j]][0] * 2 - 1;
+				vertices[n][1] = 1 - kMsRoads[at[j]][1] * 2;
+			}
+		}
+		first += kMsRoadSizes[r];
+	}
+	k->vertices = [g_device newBufferWithBytes:vertices length:sizeof(vertices) options:MTLResourceStorageModeShared];
+	if (k->dsClear == nil || k->dsSatellite == nil || k->dsInvert == nil || k->dsEqual == nil || k->dsAny == nil ||
+	    k->picture == nil || k->vertices == nil) {
+		[t fail:@"a depth and stencil state, the satellite's texture or the vertex buffer was not made"];
+		return nil;
+	}
+	return k;
+}
+
+/* way i as the note before it says it */
+static NSString *
+ms_describe(unsigned i, unsigned w, unsigned h)
+{
+	return [NSString stringWithFormat:@"%c, %s: %ux%u, %s BGRA8Unorm and %s, %s, %s, %s, %s", kMsWays[i].key,
+	    kMsWays[i].name, w, h, kMsWays[i].samples == 1 ? "one-sample Private" : kMsWays[i].memoryless ?
+	    "4x memoryless" : "4x Private", kMsWays[i].stencil8 ? "Stencil8" : "Depth32Float_Stencil8",
+	    kMsWays[i].loads ? "loads that clear" : "DontCare loads", kMsWays[i].samples == 1 ? "stored" : "resolved",
+	    kMsWays[i].visibility ? "a visibility buffer" : "no visibility buffer",
+	    kMsWays[i].fetch ? "the framebuffer read" : "no framebuffer read"];
+}
+
+/*
+ * A way's picture (w x h BGRA, rows from the top) against the scene's, at the pixels cls counts (counted: off the roads
+ * and on them): nil when all are right; else how many are wrong, the first, the rows, and what the wrong ones hold.
+ */
+static NSString *
+ms_check(const unsigned char *px, const unsigned char *cls, unsigned w, unsigned h, BOOL fetch,
+    const unsigned counted[2])
+{
+	NSMutableData *columnData = [NSMutableData dataWithLength:w], *rowData = [NSMutableData dataWithLength:h];
+	unsigned char *bx = columnData.mutableBytes, *rows = rowData.mutableBytes;
+	unsigned char held[MS_BLOCKS][MS_HELD][4];
+	unsigned wrong[2] = { 0, 0 }, tally[MS_HELD + 1] = { 0 }, lines = 0, first = 0, firstHeld = MS_HELD, firstWant = 0;
+	unsigned firstBlock = 0;
+	NSMutableArray<NSString *> *holds = [NSMutableArray array];
+	const unsigned char *q, *want;
+
+	for (unsigned b = 0; b < MS_BLOCKS; b++) {
+		for (unsigned k = 0; k < MS_HELD; k++) {
+			ms_held(b, k, held[b][k]);
+		}
+	}
+	/* (the block of a pixel's centre: nearest sampling at the centre, uv = centre / size) */
+	for (unsigned x = 0; x < w; x++) {
+		bx[x] = (unsigned char)MIN((unsigned)((x + 0.5) * MS_TW / w), MS_TW - 1u);
+	}
+	for (unsigned y = 0; y < h; y++) {
+		const unsigned by = MIN((unsigned)((y + 0.5) * MS_TH / h), MS_TH - 1u);
+
+		for (unsigned x = 0; x < w; x++) {
+			const size_t at = (size_t)y * w + x;
+			const unsigned c = cls[at], b = by * MS_TW + bx[x];
+			unsigned wanted, k = 0;
+
+			if (c == MS_SKIP) {
+				continue;
+			}
+			wanted = c == MS_IN ? (fetch ? MS_HELD_TINTED : MS_HELD_ROAD) : MS_HELD_BARE;
+			q = px + at * 4;
+			want = held[b][wanted];
+			if (px_near(q, want[0], want[1], want[2], want[3], MS_TOL)) {
+				continue;
+			}
+			while (k < MS_HELD && !px_near(q, held[b][k][0], held[b][k][1], held[b][k][2], held[b][k][3], MS_TOL)) {
+				k++;
+			}
+			if (wrong[0] + wrong[1] == 0) {
+				first = (unsigned)at;
+				firstBlock = b;
+				firstHeld = k;
+				firstWant = wanted;
+			}
+			wrong[c == MS_IN ? 1 : 0]++;
+			tally[k]++;
+			lines += !rows[y];
+			rows[y] = 1;
+		}
+	}
+	if (wrong[0] + wrong[1] == 0) {
+		return nil;
+	}
+	for (unsigned k = 0; k <= MS_HELD; k++) {
+		if (tally[k] != 0) {
+			[holds addObject:[NSString stringWithFormat:@"%u %s", tally[k], k < MS_HELD ? kMsHeld[k] :
+			    "none of these"]];
+		}
+	}
+	q = px + (size_t)first * 4;
+	want = held[firstBlock][firstWant];
+	return [NSString stringWithFormat:@"%u of %u counted pixels wrong (%u of %u on the roads, %u of %u off them); the "
+	    "first (%u,%u) BGRA %u %u %u %u, want %u %u %u %u (%s), it holds %s; rows %@ (%u rows); the wrong ones "
+	    "hold: %@", wrong[0] + wrong[1], counted[0] + counted[1], wrong[1], counted[1], wrong[0], counted[0],
+	    first % w, first / w, q[0], q[1], q[2], q[3], want[0], want[1], want[2], want[3], kMsHeld[firstWant],
+	    firstHeld < MS_HELD ? kMsHeld[firstHeld] : "none of these", mm_rows(rows, h), lines,
+	    [holds componentsJoinedByString:@", "]];
+}
+
+/*
+ * Way i at w x h: its textures made, the scene drawn in one pass, the resolve (or the one-sample colour) copied out by
+ * a blit, one command buffer waited for 10 s at most (*hung when not back), checked (ms_check). nil when right, else
+ * what is wrong; a visibility result of 0, or none written, noted. All it made is let go before it returns.
+ */
+static NSString *
+ms_way(MetalTest *t, MapsSatKit *k, id<MTLCommandQueue> queue, unsigned i, unsigned w, unsigned h,
+    const unsigned char *cls, const unsigned counted[2], BOOL *hung)
+{
+	@autoreleasepool {
+		static const float black[4] = { 0, 0, 0, 1 }, alpha0[4] = { 0, 0, 0, 0 }, alpha1[4] = { 0, 0, 0, 1 };
+		const BOOL msaa = kMsWays[i].samples > 1, visibility = kMsWays[i].visibility;
+		const unsigned c = !msaa ? MS_1X : kMsWays[i].stencil8 ? MS_4X_S8 : MS_4X;
+		const MTLLoadAction load = kMsWays[i].loads ? MTLLoadActionClear : MTLLoadActionDontCare;
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:w height:h mipmapped:NO];
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLBuffer> back = [g_device newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> vis = [g_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		id<MTLTexture> colour, resolve = nil, zs;
+		id<MTLCommandBuffer> b;
+		id<MTLRenderCommandEncoder> e;
+		id<MTLBlitCommandEncoder> blit;
+		NSString *problem = nil;
+		uint64_t visible;
+
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		if (msaa) {
+			resolve = [g_device newTextureWithDescriptor:d];
+			d.textureType = MTLTextureType2DMultisample;
+			d.sampleCount = kMsWays[i].samples;
+			d.storageMode = kMsWays[i].memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+			d.usage = MTLTextureUsageRenderTarget;
+		}
+		colour = [g_device newTextureWithDescriptor:d];
+		d.pixelFormat = kMsWays[i].stencil8 ? MTLPixelFormatStencil8 : MTLPixelFormatDepth32Float_Stencil8;
+		d.usage = MTLTextureUsageRenderTarget;
+		zs = [g_device newTextureWithDescriptor:d];
+		if (colour == nil || zs == nil || (msaa && resolve == nil) || back == nil || vis == nil) {
+			return [NSString stringWithFormat:@"the %ux%u textures or the buffers were not made", w, h];
+		}
+		memset(vis.contents, 0x5a, 64);
+		p.colorAttachments[0].texture = colour;
+		p.colorAttachments[0].loadAction = load;
+		p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+		if (msaa) {
+			p.colorAttachments[0].resolveTexture = resolve;
+			p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+		} else {
+			p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		}
+		if (!kMsWays[i].stencil8) {
+			p.depthAttachment.texture = zs;
+			p.depthAttachment.loadAction = load;
+			p.depthAttachment.clearDepth = 1.0;
+			p.depthAttachment.storeAction = MTLStoreActionDontCare;
+		}
+		p.stencilAttachment.texture = zs;
+		p.stencilAttachment.loadAction = load;
+		p.stencilAttachment.clearStencil = 128;
+		p.stencilAttachment.storeAction = MTLStoreActionDontCare;
+		if (visibility) {
+			p.visibilityResultBuffer = vis;
+		}
+		b = [queue commandBuffer];
+		b.label = [NSString stringWithFormat:@"metal.maps.satellite %c", kMsWays[i].key];
+		e = [b renderCommandEncoderWithDescriptor:p];
+		e.label = [NSString stringWithFormat:@"%c: %s", kMsWays[i].key, kMsWays[i].name];
+		[e setVertexBuffer:k->vertices offset:0 atIndex:0];
+		/* 1: the clear, Maps' first draw */
+		[e setRenderPipelineState:k->pipe[c][MS_P_CLEAR]];
+		[e setDepthStencilState:k->dsClear];
+		[e setStencilReferenceValue:128];
+		[e setFragmentBytes:black length:sizeof(black) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		/* 2: the satellite, every sample's stencil 1, the visibility result Boolean for this draw */
+		[e setRenderPipelineState:k->pipe[c][MS_P_SATELLITE]];
+		[e setDepthStencilState:k->dsSatellite];
+		[e setStencilReferenceValue:1];
+		[e setFragmentTexture:k->picture atIndex:0];
+		if (visibility) {
+			[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+		}
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		if (visibility) {
+			[e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+		}
+		/* 3: the alpha 0 everywhere */
+		[e setRenderPipelineState:k->pipe[c][MS_P_ALPHA]];
+		[e setDepthStencilState:k->dsAny];
+		[e setStencilReferenceValue:0];
+		[e setFragmentBytes:alpha0 length:sizeof(alpha0) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		/* 4: the road mask, each covered sample 1 -> 2 once */
+		[e setRenderPipelineState:k->pipe[c][MS_P_MASK]];
+		[e setDepthStencilState:k->dsInvert];
+		[e setStencilReferenceValue:1];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3 * MS_TRIS];
+		/* 5: the alpha mask where the stencil is 2 */
+		[e setRenderPipelineState:k->pipe[c][MS_P_ALPHA]];
+		[e setDepthStencilState:k->dsEqual];
+		[e setStencilReferenceValue:2];
+		[e setFragmentBytes:alpha1 length:sizeof(alpha1) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3 * MS_TRIS];
+		/* 6: the road cover there, blended into RGB */
+		[e setRenderPipelineState:k->pipe[c][MS_P_COVER]];
+		[e setFragmentBytes:kMsGrey length:sizeof(kMsGrey) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		/* 7: the framebuffer read, the roads tinted by their alpha */
+		if (kMsWays[i].fetch) {
+			[e setRenderPipelineState:k->pipe[c][MS_P_TINT]];
+			[e setDepthStencilState:k->dsAny];
+			[e setStencilReferenceValue:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		blit = [b blitCommandEncoder];
+		[blit copyFromTexture:msaa ? resolve : colour sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(w, h, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:w * 4
+		    destinationBytesPerImage:(NSUInteger)w * h * 4];
+		[blit endEncoding];
+		if (!finish_within(@[ b ], 10, hung, &problem)) {
+			return problem;
+		}
+		memcpy(&visible, vis.contents, sizeof(visible));
+		if (visibility && (visible == 0 || visible == MS_UNWRITTEN)) {
+			[t note:@"way %c: the visibility result %s, for a draw that passes at every sample", kMsWays[i].key,
+			    visible == 0 ? "is 0" : "was not written"];
+		}
+		return ms_check(back.contents, cls, w, h, kMsWays[i].fetch, counted);
+	}
+}
+
+static void
+test_metal_maps_satellite(MetalTest *t)
+{
+	const CGSize screen = UIScreen.mainScreen.nativeBounds.size;
+	const unsigned sw = (unsigned)screen.width, sh = (unsigned)screen.height;
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	NSMutableArray<NSString *> *badKeys = [NSMutableArray array], *goodKeys = [NSMutableArray array];
+	NSString *control = nil;
+	NSMutableData *classes[2];
+	unsigned counted[2][2];
+	id<MTLCommandQueue> queue;
+	MapsSatKit *k;
+	BOOL hung = NO;
+
+	if ((k = ms_kit(t)) == nil) {
+		return;
+	}
+	if (sw < MS_SMALL || sh < MS_SMALL) {
+		[t fail:@"the screen's size (nativeBounds %gx%g) is under %ux%u", screen.width, screen.height,
+		    (unsigned)MS_SMALL, (unsigned)MS_SMALL];
+		return;
+	}
+	classes[0] = ms_classes(sw, sh, counted[0]);
+	classes[1] = ms_classes(MS_SMALL, MS_SMALL, counted[1]);
+	queue = [g_device newCommandQueue];
+	for (unsigned i = 0; i < MS_WAYS; i++) {
+		const unsigned s = kMsWays[i].small ? 1 : 0, w = s ? MS_SMALL : sw, h = s ? MS_SMALL : sh;
+		NSString *what = ms_describe(i, w, h), *wrong;
+
+		if (hung) {
+			[bad addObject:[NSString stringWithFormat:@"%c: not run (the GPU hung before it)", kMsWays[i].key]];
+			[badKeys addObject:[NSString stringWithFormat:@"%c", kMsWays[i].key]];
+			continue;
+		}
+		/* (each way said before it runs: one that takes the application down is the last note) */
+		[t note:@"way %@", what];
+		wrong = ms_way(t, k, queue, i, w, h, classes[s].bytes, counted[s], &hung);
+		if (wrong == nil) {
+			[good addObject:[NSString stringWithFormat:@"%c (%s, %ux%u) all %u (%u on the roads)", kMsWays[i].key,
+			    kMsWays[i].name, w, h, counted[s][0] + counted[s][1], counted[s][1]]];
+			[goodKeys addObject:[NSString stringWithFormat:@"%c", kMsWays[i].key]];
+		} else if (kMsWays[i].samples == 1) {
+			control = [NSString stringWithFormat:@"%@: %@", what, wrong];
+			[badKeys addObject:[NSString stringWithFormat:@"%c", kMsWays[i].key]];
+		} else {
+			[bad addObject:[NSString stringWithFormat:@"%@: %@", what, wrong]];
+			[badKeys addObject:[NSString stringWithFormat:@"%c", kMsWays[i].key]];
+		}
+	}
+	if (badKeys.count != 0) {
+		NSString *right = goodKeys.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
+		    [goodKeys componentsJoinedByString:@", "]] : @"";
+		NSString *first = control == nil ? @"" : [NSString stringWithFormat:@"%@%@", control, bad.count != 0 ? @"; " :
+		    @""];
+
+		[t fail:@"%@ways wrong: %@%@ -- %@%@ (one scene in Maps' states: the clear draw, the satellite, its alpha 0, "
+		    "the road fans into the stencil (equal 1, invert, write 0x03), alpha 1 where it is 2, a grey cover there, "
+		    "the framebuffer read tinting where alpha is 1; each way is A, Maps' pass, with one thing changed)",
+		    control != nil ? @"the control G (one sample) is wrong, so it is not 4x alone; " : @"",
+		    [badKeys componentsJoinedByString:@", "], right, first, [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"Maps' satellite pass (hakios-alioth #11), one scene drawn eight ways -- the clear draw, the satellite, "
+	    "the road fans into the stencil (equal 1, invert, write 0x03), alpha 1 and a grey cover where it is 2, the "
+	    "framebuffer read tinting the roads: every counted pixel right in %@", [good componentsJoinedByString:@"; "]];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -19132,6 +20005,8 @@ static const struct {
 	{ "metal.stencil.ref", test_metal_stencil_ref },
 	{ "metal.fresh.contents", test_metal_fresh_contents },
 	{ "metal.stencil.edges", test_metal_stencil_edges },
+	/* (build 60: Maps' satellite pass -- its 4x pass at the screen's size, one scene drawn eight ways) */
+	{ "metal.maps.satellite", test_metal_maps_satellite },
 	{ "metal.restart", test_metal_restart },
 	{ "metal.enqueue", test_metal_enqueue },
 	{ "metal.status", test_metal_status },

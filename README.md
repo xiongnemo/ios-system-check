@@ -188,6 +188,24 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     exact sum, and a wrong one names the way, how many are wrong and what the first holds. A driver whose block is too
     small crashes the app here; the next launch marks the case CRASHED and goes on, and the case comes late in a Run
     (only `metal.compute.skinning` and the GPU counters after it), so that a crash hides few other cases. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
+- Since 1.8 (build 60):
+  - `metal.maps.satellite` (right after `metal.stencil.edges`) draws Apple Maps' satellite pass as the K40 port's
+    driver logged it ([hakios-alioth #11](https://github.com/xiongnemo/hakios-alioth/issues/11): there the roads come
+    out as a faint translucent veil with thin straight lines running out from their junctions, and they are right when
+    the driver is held to one sample; every other 4x and stencil case passes there). One scene, its picture worked out
+    in the app: a 4x BGRA8Unorm colour and a 4x Depth32Float_Stencil8 at the screen's size (1125x2436 on the phone),
+    Private, loaded DontCare and resolved into one sample, with a visibility result buffer; cleared by a draw (stencil
+    128); a satellite picture of flat colour blocks sampled nearest (stencil 1 everywhere); three concave road shapes,
+    each drawn as a triangle fan made a list of triangles (they overlap and wind both ways), into the stencil alone
+    (equal to 1, invert, write mask 0x03: every covered sample ends at 2, once); the same triangles writing 1 into
+    alpha alone where the stencil is 2; a grey cover blended there into RGB alone; and a pipeline that reads the colour
+    attachment (`[[color(0)]]`, programmable blending) and tints where the alpha is set. Every pixel more than 2 pixels
+    from the roads' outline and from a block's edge is checked, those along the fans' inner edges included. To find the
+    cause it runs eight ways, each its own textures and command buffer: A, Maps' pass; B, the same at 64x64 (one bin);
+    C, the 4x textures memoryless; D, loads that clear instead of DontCare; E, no visibility buffer; F, no framebuffer
+    read; G, one sample (the control); H, Stencil8 with no depth. A wrong way gives how many of its pixels are wrong
+    (on the roads and off them), the first with what it should be and what it holds (the road untinted, the satellite
+    with no road, ...), and the rows. New in build 60; not run on the phone yet.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
