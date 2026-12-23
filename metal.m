@@ -13967,6 +13967,313 @@ test_metal_msaa_reload(MetalTest *t)
 	    (unsigned)MR_FRAMES, PERF_W, PERF_H, [good componentsJoinedByString:@"; "]];
 }
 
+#pragma mark build 58: a shader with many float literals -- the driver's fixed-size program state
+
+/*
+ * metal.consts.many (1.8 (58)): a fragment shader and a compute kernel with CM_LITERALS (1,400) distinct float literals
+ * each. The K40 port's Metal driver (Mesa 25.0.7's freedreno a6xx underneath) writes a program's state -- the vertex
+ * and the fragment shader's registers and every float immediate the shader compiler, ir3, put in the constant file --
+ * into a ring of a fixed 4 KB (1,024 dwords), made at the program's first draw; a compute kernel's state likewise, at
+ * its first dispatch. ir3 puts there every literal an instruction cannot hold (a mad holds none), once however often it
+ * is used, four to a vec4. The ring cannot grow: past its end the driver took it for a ring that can and died on the
+ * address 0x1 (SIGSEGV). System Check 55's stress shader (mesh_big: ~9,000 instructions, ~1,000 distinct literals,
+ * ir3's "constlen 260") took the application down at its first draw that way. The port's candidate fix sizes those
+ * rings for the shader's immediates.
+ *
+ * Why 1,400: 350 vec4 of immediates, 1,400 dwords -- past the ring with nothing else in it -- while the fragment shader
+ * stays well under ir3's 512 vec4 for the vertex and fragment shader together, past which it would switch to the
+ * variant of constlen 100 that it compiles beside any shader over 100 (that one keeps most literals out of the constant
+ * file). On the port its ir3 lines (metal_ir3_stats=1) should name cm_f at about constlen 356 (350 vec4 of literals and
+ * a few of its own) and again at 100 (that variant, compiled and not used). A compute kernel's constant file is 256
+ * vec4 on this GPU, so cm_k fills it (constlen 256: ~1,000 literals there; ir3 moves the other ~400 into registers, an
+ * instruction each) -- ~1,000 dwords of literals and ~35 others in its ring of 1,024, past it if ir3 puts no more than
+ * 8 vec4 of its own before the literals (a short kernel's constlen on the port is 4).
+ *
+ * The shaders (cm_source), generated here: a = 0 -- a pixel's x, or a thread's index, times u.y, read at run time and
+ * 0, so that the chain is not one ir3 hoists into its once-a-draw preamble -- then CM_STEPS steps of
+ *     a = fma(a, s, float4(L, L, L, L));
+ * s read at run time (1), so that nothing folds; four literals a step, no two alike: literal j of a way is an odd
+ * numerator over 2^22, 4097..10239 (cm_numerator) -- not a value an instruction could hold inline, nor one exact in
+ * half precision -- written out exactly. With s = 1 each component ends as the sum of its 350 literals, exact in
+ * float32 whatever the order of the additions, fused or not (every partial sum a multiple of 2^-22 below 1): a literal
+ * wrong anywhere shows. cm_f is drawn over 64x64 RGBA32Float (cleared to -1: a pixel never drawn says so), every pixel
+ * against the exact sums; cm_k writes CM_THREADS float4 (the buffer filled with -1 first), each checked the same. A
+ * driver whose ring is too small takes the application down at the dispatch or the draw: CRASHED, which the next launch
+ * marks (the case is the last of a Run, so it hides no other). cm_k runs first, its overflow being the less certain,
+ * and the note before each way says which was running.
+ */
+enum { CM_STEPS = 350, CM_LITERALS = 4 * CM_STEPS, CM_SIZE = 64, CM_THREADS = 256 };
+#define CM_DENOMINATOR  4194304.0       /* 2^22: a literal is its numerator over this */
+
+/* literal j (0 .. CM_LITERALS - 1) of way w (0 cm_f's, 1 cm_k's) as its numerator over 2^22: odd, 4097..10239, no two
+   of a way alike (j * 1001 % 3072 does not repeat for j below 3072: 1001 and 3072 share no factor) */
+static unsigned
+cm_numerator(unsigned w, unsigned j)
+{
+	return 4097u + 2u * ((j * 1001u + w * 1536u) % 3072u);
+}
+
+/* way w's steps: CM_STEPS lines "    a = fma(a, s, float4(L, L, L, L));", literal 4i + c in component c of line i, each
+   written out exactly (a numerator over 2^22 has 22 decimals) */
+static void
+cm_chain(NSMutableString *text, unsigned w)
+{
+	for (unsigned i = 0; i < CM_STEPS; i++) {
+		[text appendFormat:@"    a = fma(a, s, float4(%.22ff, %.22ff, %.22ff, %.22ff));\n",
+		    cm_numerator(w, 4 * i) / CM_DENOMINATOR, cm_numerator(w, 4 * i + 1) / CM_DENOMINATOR,
+		    cm_numerator(w, 4 * i + 2) / CM_DENOMINATOR, cm_numerator(w, 4 * i + 3) / CM_DENOMINATOR];
+	}
+}
+
+/* the source: cm_v, cm_f (way 0) and cm_k (way 1) */
+static NSString *
+cm_source(void)
+{
+	NSMutableString *text = [NSMutableString stringWithString:@
+	    "#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "\n"
+	    "/* ---- metal.consts.many: 1,400 distinct float literals in a fragment shader and in a kernel ---- */\n"
+	    "struct CmV {\n"
+	    "    float4 pos [[position]];\n"
+	    "};\n"
+	    "\n"
+	    "/* a triangle over the viewport */\n"
+	    "vertex CmV cm_v(uint vid [[vertex_id]])\n"
+	    "{\n"
+	    "    CmV o;\n"
+	    "    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u)) * 2.0 - 1.0;\n"
+	    "    o.pos = float4(p, 0.0, 1.0);\n"
+	    "    return o;\n"
+	    "}\n"
+	    "\n"
+	    "/* u.x = 1 (s), u.y = 0: from the pixel's x times 0, the literals added one by one */\n"
+	    "fragment float4 cm_f(CmV in [[stage_in]], constant float4 &u [[buffer(0)]])\n"
+	    "{\n"
+	    "    float4 s = float4(u.x);\n"
+	    "    float4 a = float4(in.pos.x * u.y);\n"];
+
+	cm_chain(text, 0);
+	[text appendString:@
+	    "    return a;\n"
+	    "}\n"
+	    "\n"
+	    "/* u[0].x = 1 (s), u[0].y = 0: from the thread's index times 0, the literals added one by one */\n"
+	    "kernel void cm_k(device float4 *out [[buffer(0)]], const device float4 *u [[buffer(1)]],\n"
+	    "    uint id [[thread_position_in_grid]])\n"
+	    "{\n"
+	    "    float4 s = float4(u[0].x);\n"
+	    "    float4 a = float4(float(id) * u[0].y);\n"];
+	cm_chain(text, 1);
+	[text appendString:@
+	    "    out[id] = a;\n"
+	    "}\n"];
+	return text;
+}
+
+/* what every value of way w must hold: each component the sum of its literals, exact (below 2^22 over 2^22) */
+static void
+cm_want(unsigned w, float want[4])
+{
+	for (unsigned c = 0; c < 4; c++) {
+		unsigned sum = 0;
+
+		for (unsigned i = 0; i < CM_STEPS; i++) {
+			sum += cm_numerator(w, 4 * i + c);
+		}
+		want[c] = (float)(sum / CM_DENOMINATOR);
+	}
+}
+
+static NSString *
+cm_f4(const float *v)
+{
+	return [NSString stringWithFormat:@"%.9g %.9g %.9g %.9g", v[0], v[1], v[2], v[3]];
+}
+
+/*
+ * n float4 (rows of `width` from the top; 0: a list) against want, exactly: nil when every one is right; else how many
+ * are wrong and the first -- where, what it holds, and what that looks like: the -1 put there before (never written),
+ * inf or NaN, or how far off it is in steps of 2^-22 (a literal is 4097..10239 of them).
+ */
+static NSString *
+cm_check(const float *got, unsigned n, unsigned width, const float want[4], const char *what)
+{
+	unsigned wrong = 0, first = 0;
+	const float *g;
+	NSString *where, *looks;
+
+	for (unsigned i = 0; i < n; i++) {
+		g = got + 4 * i;
+		if (g[0] != want[0] || g[1] != want[1] || g[2] != want[2] || g[3] != want[3]) {
+			if (wrong++ == 0) {
+				first = i;
+			}
+		}
+	}
+	if (wrong == 0) {
+		return nil;
+	}
+	g = got + 4 * first;
+	where = width != 0 ? [NSString stringWithFormat:@"(%u,%u)", first % width, first / width] :
+	    [NSString stringWithFormat:@"[%u]", first];
+	if (g[0] == -1 && g[1] == -1 && g[2] == -1 && g[3] == -1) {
+		looks = @"the -1 put there before: never written";
+	} else if (!isfinite(g[0]) || !isfinite(g[1]) || !isfinite(g[2]) || !isfinite(g[3])) {
+		looks = @"inf or NaN";
+	} else {
+		looks = [NSString stringWithFormat:@"off by %+.6g %+.6g %+.6g %+.6g steps of 2^-22 (a literal is 4097..10239 "
+		    "of them)", ((double)g[0] - want[0]) * CM_DENOMINATOR, ((double)g[1] - want[1]) * CM_DENOMINATOR,
+		    ((double)g[2] - want[2]) * CM_DENOMINATOR, ((double)g[3] - want[3]) * CM_DENOMINATOR];
+	}
+	return [NSString stringWithFormat:@"%u of %u %s wrong; the first %@ R G B A %@, not %@ -- %@", wrong, n, what,
+	    where, cm_f4(g), cm_f4(want), looks];
+}
+
+/* the fragment way: cm_f drawn over CM_SIZE x CM_SIZE RGBA32Float cleared to -1, read back; nil when every pixel is
+   right */
+static NSString *
+cm_fragment(id<MTLLibrary> lib, id<MTLCommandQueue> queue)
+{
+	@autoreleasepool {
+		const float u[4] = { 1, 0, 0, 0 };
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		NSMutableData *px = [NSMutableData dataWithLength:CM_SIZE * CM_SIZE * 16];
+		NSString *problem = nil;
+		id<MTLRenderPipelineState> pipe = gate_pipe(lib, @"cm_v", @"cm_f", MTLPixelFormatRGBA32Float, &problem);
+		id<MTLTexture> target;
+		id<MTLCommandBuffer> b;
+		id<MTLRenderCommandEncoder> e;
+		float want[4];
+
+		if (pipe == nil) {
+			return problem;
+		}
+		target = gate_texture(MTLPixelFormatRGBA32Float, CM_SIZE, CM_SIZE, MTLTextureUsageRenderTarget |
+		    MTLTextureUsageShaderRead);
+		if (target == nil) {
+			return [NSString stringWithFormat:@"no %ux%u RGBA32Float target", CM_SIZE, CM_SIZE];
+		}
+		pass.colorAttachments[0].texture = target;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(-1, -1, -1, -1);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		b = [queue commandBuffer];
+		b.label = @"metal.consts.many cm_f";
+		e = [b renderCommandEncoderWithDescriptor:pass];
+		[e setRenderPipelineState:pipe];
+		[e setFragmentBytes:u length:sizeof(u) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			return problem;
+		}
+		[target getBytes:px.mutableBytes bytesPerRow:CM_SIZE * 16 fromRegion:MTLRegionMake2D(0, 0, CM_SIZE, CM_SIZE)
+		    mipmapLevel:0];
+		cm_want(0, want);
+		return cm_check(px.bytes, CM_SIZE * CM_SIZE, CM_SIZE, want, "pixels");
+	}
+}
+
+/* the compute way: cm_k over CM_THREADS threads into a buffer filled with -1; nil when every value is right */
+static NSString *
+cm_compute(id<MTLLibrary> lib, id<MTLCommandQueue> queue)
+{
+	@autoreleasepool {
+		const float u[4] = { 1, 0, 0, 0 };
+		NSString *problem = nil;
+		id<MTLComputePipelineState> k = gate_kernel(lib, @"cm_k", &problem);
+		id<MTLBuffer> out, args;
+		id<MTLCommandBuffer> b;
+		id<MTLComputeCommandEncoder> e;
+		NSUInteger group = 64;
+		float want[4], *o;
+
+		if (k == nil) {
+			return problem;
+		}
+		out = [g_device newBufferWithLength:CM_THREADS * 16 options:MTLResourceStorageModeShared];
+		args = [g_device newBufferWithBytes:u length:sizeof(u) options:MTLResourceStorageModeShared];
+		if (out == nil || args == nil) {
+			return @"the buffers were not made";
+		}
+		o = out.contents;
+		for (unsigned i = 0; i < CM_THREADS * 4; i++) {
+			o[i] = -1;
+		}
+		while (group > 1 && group > k.maxTotalThreadsPerThreadgroup) {
+			group /= 2;
+		}
+		b = [queue commandBuffer];
+		b.label = @"metal.consts.many cm_k";
+		e = [b computeCommandEncoder];
+		[e setComputePipelineState:k];
+		[e setBuffer:out offset:0 atIndex:0];
+		[e setBuffer:args offset:0 atIndex:1];
+		[e dispatchThreadgroups:MTLSizeMake(CM_THREADS / group, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			return problem;
+		}
+		cm_want(1, want);
+		return cm_check(out.contents, CM_THREADS, 0, want, "values");
+	}
+}
+
+static void
+test_metal_consts_many(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	static NSString *source;
+	NSMutableArray<NSString *> *good = [NSMutableArray array], *bad = [NSMutableArray array];
+	id<MTLLibrary> lib;
+	id<MTLCommandQueue> queue;
+	NSString *wrong;
+	float want[2][4];
+
+	if (source == nil) {
+		source = cm_source();
+	}
+	if ((lib = gate_library(t, source, &cache)) == nil) {
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	cm_want(0, want[0]);
+	cm_want(1, want[1]);
+	/* (each way said before it runs: where the driver's ring is too small, the last note names the way that took the
+	   application down. The kernel first: its ~1,000 dwords of literals overflow such a ring only if ir3 puts no more
+	   than 8 vec4 of its own before them, the fragment shader's 1,400 overflow it whatever else is there -- so a crash
+	   in the kernel says its ring was too small as well, and one in the fragment shader that the kernel's held) */
+	[t note:@"compute way: cm_k, %u distinct float literals, %u threads", (unsigned)CM_LITERALS, CM_THREADS];
+	if ((wrong = cm_compute(lib, queue)) == nil) {
+		[good addObject:@"the kernel cm_k"];
+	} else {
+		[bad addObject:[NSString stringWithFormat:@"the kernel cm_k (%u threads): %@", CM_THREADS, wrong]];
+	}
+	[t note:@"fragment way: cm_f, %u distinct float literals, drawn over %ux%u RGBA32Float", (unsigned)CM_LITERALS,
+	    CM_SIZE, CM_SIZE];
+	if ((wrong = cm_fragment(lib, queue)) == nil) {
+		[good addObject:@"the fragment shader cm_f"];
+	} else {
+		[bad addObject:[NSString stringWithFormat:@"the fragment shader cm_f (%ux%u RGBA32Float): %@", CM_SIZE, CM_SIZE,
+		    wrong]];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@%@ (%u distinct float literals a shader, each component the exact sum of its %u, want cm_k %@, "
+		    "cm_f %@; on the K40 port a kernel's state, and a program's, holds every float immediate ir3 put in the "
+		    "constant file, and the fixed 4 KB it had took the application down at the first dispatch or draw, as "
+		    "System Check 55's mesh_big did; a wrong value here means the literals reached the shader wrong)",
+		    [bad componentsJoinedByString:@"; "], good.count != 0 ? [NSString stringWithFormat:@" (right: %@)",
+		    [good componentsJoinedByString:@"; "]] : @"", (unsigned)CM_LITERALS, (unsigned)CM_STEPS, cm_f4(want[1]),
+		    cm_f4(want[0])];
+		return;
+	}
+	[t pass:@"%u distinct float literals in a kernel and in a fragment shader, each component the exact sum of its %u: "
+	    "all %u values of cm_k %@, every pixel of cm_f over %ux%u RGBA32Float %@ (on the K40 port: the compute and "
+	    "program state that hold such a shader's immediates, a fixed 4 KB before the fix, are big enough)",
+	    (unsigned)CM_LITERALS, (unsigned)CM_STEPS, CM_THREADS, cm_f4(want[1]), CM_SIZE, CM_SIZE, cm_f4(want[0])];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -14093,6 +14400,9 @@ static const struct {
 	/* (build 57: Yamanote Rush's rain -- a 4x pass resolved in the tiles, loaded by the next pass) */
 	{ "metal.msaa.reload", test_metal_msaa_reload },
 	{ "metal.gputime", test_metal_gputime },
+	/* (build 58: 1,400 distinct float literals a shader -- on a driver whose program state is a fixed 4 KB it takes the
+	 * application down, so it is the last of a Run, where a crash hides no other case) */
+	{ "metal.consts.many", test_metal_consts_many },
 	{ "metal.stress", test_metal_stress },
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
