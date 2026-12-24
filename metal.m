@@ -20206,7 +20206,7 @@ test_metal_prog_overlap(MetalTest *t)
 
 	if (!port) {
 		[t skip:@"not the K40 port (no kern.hakios.gpu_hangs): other GPUs may run such draws together (%u of %u tries "
-		    "overlapped with another program, %u with the same): %@", otherOverlaps, OVERLAP_TRIES, sameOverlaps,
+		    "overlapped with another program, %u of %u with the same): %@", otherOverlaps, OVERLAP_TRIES, sameOverlaps,
 		    OVERLAP_TRIES, numbers];
 		return;
 	}
