@@ -85,8 +85,12 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   arrives meanwhile starts that count again. Build 61's `metal.stress` above read the count about 4 s before the
   kernel logged its hang, and `gpu.hangs` said 0. Since build 62, `metal.stress` waits up to 10 s for the kernel's count
   after a failed, slow or stuck command buffer. `gpu.hangs` waits the same way when an earlier case of the run FAILED
-  and no hang has been counted yet. (No run of builds 62 or 63 has failed on the phone since, so the wait itself is
-  not tested there yet.)
+  and no hang has been counted yet. Tested on the phone (2026-12-25, build 63) with a hang the port's kernel makes on
+  purpose (boot-arg `gpu_test_hang=240`: the GPU given a wait that never ends, here 120 s into a 300-s stress): the
+  kernel brought the GPU back within 2 s, and `metal.stress` FAILED ("the GPU hung 1 time during the frames",
+  `kern.hakios.gpu_hangs` 0 -> 1), as did `gpu.hangs` ("1 of them during this run") and `gpu.dropped` (one submission
+  dropped while the GPU stood still). In that run the count was there long before the stress ended, so the wait itself
+  is not exercised on the phone yet.
 - `gpu.dropped` (build 59) runs right after `gpu.hangs`, in a Run and in the Stress button's run. It reads
   `kern.hakios.gpu_dropped` (the K40 port's kernel, 2026-12-23 on): the GPU submissions of its clients that the kernel
   never gave to the GPU since the phone started, so their work was never drawn. It FAILs when there is any, saying how

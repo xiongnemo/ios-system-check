@@ -68,8 +68,11 @@
   运行之前玩游戏时出的卡死，也会在这里显示出来。这个计数可能晚几秒才到：命令缓冲区交给 GPU 2 秒后就判失败，而内核要等
   GPU 停住满 2 秒才算卡死，这期间有新的工作进来还会重新计时。上面 build 61 的 `metal.stress` 读计数时，内核还要约 4 秒
   才记下那次卡死，于是 `gpu.hangs` 读到 0。从 build 62 起，有命令缓冲区失败、太慢或者回不来时，`metal.stress` 最多等
-  10 秒，等内核的计数；这次运行里前面已有用例 FAIL、却还没记到卡死时，`gpu.hangs` 也这样等。（此后 build 62 和 63 在
-  手机上没有再失败过，所以这段等待本身在手机上还没测到。）
+  10 秒，等内核的计数；这次运行里前面已有用例 FAIL、却还没记到卡死时，`gpu.hangs` 也这样等。在手机上用移植内核故意
+  造的一次卡死测过（2026-12-25，build 63；开机参数 `gpu_test_hang=240`：给 GPU 一个永远等不完的等待，这里落在 300 秒
+  压力测试的第 120 秒左右）：内核 2 秒内把 GPU 恢复过来，`metal.stress` 判 FAIL（“the GPU hung 1 time during the
+  frames”，`kern.hakios.gpu_hangs` 从 0 变成 1），`gpu.hangs` 也判 FAIL（“1 of them during this run”），`gpu.dropped`
+  同样 FAIL（GPU 停住期间丢了一个提交）。那一轮里计数早在压力测试结束前就到了，所以这段等待本身在手机上还没测到。
 - `gpu.dropped`（build 59）紧跟在 `gpu.hangs` 后面跑，Run 和 Stress 按钮的运行里都有。它读
   `kern.hakios.gpu_dropped`（K40 移植的内核，2026-12-23 起才有）：开机以来内核收下、却始终没有交给 GPU 的提交数，
   这些提交的内容从来没有画出来。只要有一个就判 FAIL，并写明有几个；为 0 时通过；内核不统计这个数时判 SKIP。
