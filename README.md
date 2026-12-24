@@ -63,13 +63,30 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   of that shader (the driver's fixed-size program state: `metal.consts.many`). With that fixed, a 900-s run stopped
   274 s in with four command buffers failed and no GPU hang: the kernel had dropped another app's submission while
   half a second of the stress's work was queued (`gpu.dropped`, build 59). With that fixed too, the whole 900 s
-  passed with no GPU hang: like build 53, build 55 does not reproduce the game's hang.
+  passed with no GPU hang: like build 53, build 55 does not reproduce the game's hang. On the K40 port the game's hang
+  then stopped (2026-12-24) once the driver waited for the GPU to go idle before every draw whose program changes
+  (boot-arg `metal_fd_sync_prog`, on by default since then): the hang needs two draws of different programs in flight.
+  Build 55's turns changed only the fragment program. Since build 61, the turns change the vertex program and the
+  varyings too: `mesh_big` in turn with another vertex program that hands on 2 varyings instead of 7. Since build 63
+  layers 2 and 4 and both horizon layers turn that way, in 32 draws a band: 512 changes of the vertex program a frame.
+  Tested on the phone with the fix turned off (`metal_fd_sync_prog=0`, 2026-12-24/25): build 61 hung the GPU 100 s in,
+  with the game's signature in the kernel's log, and `metal.stress` FAILED (4 command buffers did not finish within
+  2 s). Builds 62 and 63 then ran 900 s each with no hang. So the stress can hang the GPU as the game does, but
+  rarely: once in about 2,700 s, where the game hung it 3 to 5 times in 30 minutes of play before the fix. A pass does not
+  prove that the fix is there. With the fix on (the default), build 63 passed all 900 s (3,888 command buffers; the
+  longest took 1.58 s from commit to completion).
 - `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
   `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
   (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always
   the last case of a run but `gpu.dropped` and FAILs when the GPU has hung since the phone started, saying how many of
   those hangs came during the run: each time, the kernel reset the GPU and dropped the work of the app that hung it.
-  So a hang in a game played before the run shows here.
+  So a hang in a game played before the run shows here. The count can come seconds late: a command buffer fails 2 s
+  after it was given to the GPU, but the kernel calls the GPU hung only once it has stood still for 2 s, and work that
+  arrives meanwhile starts that count again. Build 61's `metal.stress` above read the count about 4 s before the
+  kernel logged its hang, and `gpu.hangs` said 0. Since build 62, `metal.stress` waits up to 10 s for the kernel's count
+  after a failed, slow or stuck command buffer. `gpu.hangs` waits the same way when an earlier case of the run FAILED
+  and no hang has been counted yet. (No run of builds 62 or 63 has failed on the phone since, so the wait itself is
+  not tested there yet.)
 - `gpu.dropped` (build 59) runs right after `gpu.hangs`, in a Run and in the Stress button's run. It reads
   `kern.hakios.gpu_dropped` (the K40 port's kernel, 2026-12-23 on): the GPU submissions of its clients that the kernel
   never gave to the GPU since the phone started, so their work was never drawn. It FAILs when there is any, saying how
