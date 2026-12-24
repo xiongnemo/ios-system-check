@@ -242,6 +242,15 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     and G (one sample) right -- the framebuffer read of a 4x attachment resolved in the tiles. With the fix (the port's
     alioth branch since 2026-12-24) every way is right, and with it turned off (boot-arg `metal_fbread_samples=0`) the
     same six are wrong again; Maps' satellite view came out right with it.
+- Since 1.9 (build 67):
+  - `metal.mem.room` (right after `metal.prog.overlap`) asks for what Apple Maps asked for -- shared buffers of 48 MB,
+    one at a time, until 32 (1.5 GB) are held, then Maps' 4x depth texture (1125x2436 Depth32Float_Stencil8, Private)
+    -- and FAILs at the first one refused, saying how many it made, because on the K40 port every Metal buffer and
+    texture used to be made in one kernel address range for big data buffers (about 2 GB, shared by every app,
+    IOSurfaces and the kernel's own data), which after a few Metal apps had no hole big enough, so Maps' requests were
+    refused and it drew no map (the port's fix, boot-arg `gpu_umem=1`, makes big buffers in the app's own memory
+    instead); each buffer is also checked as it is made: new memory reads as zeros, the GPU's copies get the words the
+    CPU wrote, and the CPU reads the GPU's 64 KB fill.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

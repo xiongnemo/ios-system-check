@@ -26,6 +26,7 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <os/proc.h>
 #include <signal.h>
 #include <simd/simd.h>
 #include <sys/sysctl.h>
@@ -20224,6 +20225,236 @@ test_metal_prog_overlap(MetalTest *t)
 	    "the same program overlapped, as they may): %@", sameOverlaps, OVERLAP_TRIES, numbers];
 }
 
+/*
+ * metal.mem.room (1.9 (67), 2026-12-25): room for what Apple Maps asks for. On the K40 port every MTLBuffer's and
+ * MTLTexture's memory used to be made in ONE kernel address range, the kernel's range for big data buffers (about
+ * 1.8-2.1 GB, shared by every app, IOSurfaces and the kernel's own data). After a few Metal apps it had no hole big
+ * enough: Maps' 48 MB buffers and its 1125x2436 4x Depth32Float_Stencil8 texture were refused, and Maps drew no map.
+ * The port's fix (boot-arg gpu_umem=1) makes big buffers in the app's own memory instead. This case asks for the same:
+ * shared buffers of 48 MB (50,331,648 bytes, Maps' size), one at a time, until 32 (1.5 GB) are held, then Maps' depth
+ * texture (4x, Private, render target); it stops at the first nil and FAILs with how far it got. Memory made the new
+ * way must be coherent, so each buffer is checked as it is made: its first and last 4 KB zero on the CPU; the CPU's
+ * words at 0, the middle and the end, and a word the CPU never touched (zero), copied by a blit into a small buffer;
+ * 64 KB past the middle filled by a blit and read on the CPU, the words around it still zero. The texture: one pass
+ * that clears depth to 0.5 and stencil to 0x5a, stored DontCare, must complete. All of it is let go before the case
+ * returns. The app's footprint and its room before the memory limit are noted before and with everything held.
+ */
+#define ROOM_BUFFERS    32u
+#define ROOM_MB         48u
+#define ROOM_BYTES      ((NSUInteger)ROOM_MB << 20)     /* 50,331,648 */
+#define ROOM_FILL       ((NSUInteger)64 << 10)          /* the GPU's fill, 64 KB past the middle */
+#define ROOM_UNSET      0xa5a5a5a5u                     /* the copies' words before the GPU writes them */
+/* what the CPU writes into buffer i (from 0) at place k (0, the middle, the end) */
+#define ROOM_WORD(i, k) (0x6d650000u + ((uint32_t)(i) << 8) + (uint32_t)(k) + 1u)
+
+/* the application's footprint (phys_footprint, what the memory limit counts) in MB; 0 when not known */
+static unsigned long long
+room_footprint_mb(void)
+{
+	task_vm_info_data_t info;
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+	return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS ?
+	    (unsigned long long)info.phys_footprint >> 20 : 0;
+}
+
+/*
+ * Buffer i (from 0), just made: its first and last 4 KB zero; then, while *gpu, one command buffer -- the CPU's words
+ * at 0, the middle and the end and a word a quarter in that the CPU never touched, copied by a blit into `words`, and
+ * 64 KB past the middle filled with 0x40 + i -- each read on the CPU once it completed. nil when all is right, else
+ * what is wrong (*gpu made NO when the command buffer did not complete: no more blits after it).
+ */
+static NSString *
+room_check(id<MTLCommandQueue> q, id<MTLBuffer> big, id<MTLBuffer> words, unsigned i, BOOL *gpu)
+{
+	const NSUInteger n = big.length, fill = n / 2 + ROOM_FILL, at[4] = { 0, n / 2, n - 4, n / 4 };
+	const uint8_t pattern = (uint8_t)(0x40 + i);
+	unsigned char *bytes = big.contents;
+	uint32_t *got = words.contents;
+	NSString *problem = nil;
+	size_t first = 0;
+	unsigned wrong;
+
+	if (bytes == NULL) {
+		return @"its contents (the CPU's address of a shared buffer) are NULL";
+	}
+	for (unsigned k = 0; k < 2; k++) {
+		const NSUInteger from = k == 0 ? 0 : n - 4096;
+
+		if ((wrong = nonzero_bytes(bytes + from, 4096, &first)) != 0) {
+			return [NSString stringWithFormat:@"new memory not zero at offset 0x%lx (0x%02x; %u of the %s 4 KB's "
+			    "bytes not zero)", (unsigned long)(from + first), bytes[from + first], wrong, k == 0 ? "first" :
+			    "last"];
+		}
+	}
+	if (!*gpu) {
+		return nil;
+	}
+	for (unsigned k = 0; k < 3; k++) {
+		*(uint32_t *)(bytes + at[k]) = ROOM_WORD(i, k);
+	}
+	for (unsigned k = 0; k < 4; k++) {
+		got[k] = ROOM_UNSET;
+	}
+	id<MTLCommandBuffer> b = [q commandBuffer];
+	id<MTLBlitCommandEncoder> e = [b blitCommandEncoder];
+
+	for (unsigned k = 0; k < 4; k++) {
+		[e copyFromBuffer:big sourceOffset:at[k] toBuffer:words destinationOffset:k * 4 size:4];
+	}
+	[e fillBuffer:big range:NSMakeRange(fill, ROOM_FILL) value:pattern];
+	[e endEncoding];
+	if (!finish(b, &problem)) {
+		*gpu = NO;
+		return [NSString stringWithFormat:@"its blits (four word copies and a 64 KB fill): %@", problem];
+	}
+	for (unsigned k = 0; k < 3; k++) {
+		if (got[k] != ROOM_WORD(i, k)) {
+			return [NSString stringWithFormat:@"the CPU's word at 0x%lx did not reach the GPU (its copy read 0x%08x%@, "
+			    "the CPU wrote 0x%08x)", (unsigned long)at[k], got[k], got[k] == ROOM_UNSET ? @": the copy wrote "
+			    "nothing" : @"", ROOM_WORD(i, k)];
+		}
+	}
+	if (got[3] != 0) {
+		return [NSString stringWithFormat:@"new memory not zero for the GPU: its copy of the word at 0x%lx, which the "
+		    "CPU never touched, read 0x%08x%@", (unsigned long)at[3], got[3], got[3] == ROOM_UNSET ?
+		    @" (the copy wrote nothing)" : @""];
+	}
+	wrong = 0;
+	for (NSUInteger k = 0; k < ROOM_FILL; k++) {
+		if (bytes[fill + k] != pattern && wrong++ == 0) {
+			first = k;
+		}
+	}
+	if (wrong != 0) {
+		const NSUInteger word = fill + (first & ~(size_t)3);
+
+		return [NSString stringWithFormat:@"the GPU's fill did not arrive (word at 0x%lx = 0x%08x, the fill 0x%08x; %u "
+		    "of its %lu bytes wrong)", (unsigned long)word, *(const uint32_t *)(bytes + word), pattern * 0x01010101u,
+		    wrong, (unsigned long)ROOM_FILL];
+	}
+	if (*(const uint32_t *)(bytes + fill - 4) != 0 || *(const uint32_t *)(bytes + fill + ROOM_FILL) != 0) {
+		return [NSString stringWithFormat:@"the GPU's fill at 0x%lx went past its 64 KB (the word before it 0x%08x, "
+		    "the word after it 0x%08x; both should be 0)", (unsigned long)fill, *(const uint32_t *)(bytes + fill - 4),
+		    *(const uint32_t *)(bytes + fill + ROOM_FILL)];
+	}
+	return nil;
+}
+
+static void
+test_metal_mem_room(MetalTest *t)
+{
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *firstWrong = nil, *texture = nil;
+	unsigned made = 0, wrongBuffers = 0;
+	BOOL gpu = YES, depthMade = NO;
+	double slowest = 0, elapsed = 0;
+	CFAbsoluteTime began;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	[t note:@"before: the app's footprint %llu MB, its room before the memory limit (os_proc_available_memory) %zu MB",
+	    room_footprint_mb(), os_proc_available_memory() >> 20];
+	began = CFAbsoluteTimeGetCurrent();
+	/* (everything made here, and the command buffers that hold on to it, let go at the pool's end) */
+	@autoreleasepool {
+		NSMutableArray<id<MTLBuffer>> *held = [NSMutableArray arrayWithCapacity:ROOM_BUFFERS];
+		id<MTLCommandQueue> q = [g_device newCommandQueue];
+		id<MTLBuffer> words = [g_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+
+		if (q == nil || words == nil) {
+			[t fail:@"no queue or no 16-byte buffer for the copies"];
+			return;
+		}
+		for (unsigned i = 0; i < ROOM_BUFFERS; i++) {
+			const CFAbsoluteTime asked = CFAbsoluteTimeGetCurrent();
+			id<MTLBuffer> big = [g_device newBufferWithLength:ROOM_BYTES options:MTLResourceStorageModeShared];
+			NSString *wrong;
+
+			slowest = MAX(slowest, CFAbsoluteTimeGetCurrent() - asked);
+			if (big == nil) {
+				break;
+			}
+			[held addObject:big];
+			made++;
+			if ((wrong = room_check(q, big, words, i, &gpu)) != nil && wrongBuffers++ == 0) {
+				firstWrong = [NSString stringWithFormat:@"buffer %u: %@", i + 1, wrong];
+			}
+		}
+		/* Maps' depth texture, once all the buffers are there */
+		if (made == ROOM_BUFFERS) {
+			MTLTextureDescriptor *d = [MTLTextureDescriptor
+			    texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:1125 height:2436
+			    mipmapped:NO];
+			MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+			NSString *problem = nil;
+
+			d.textureType = MTLTextureType2DMultisample;
+			d.sampleCount = 4;
+			d.storageMode = MTLStorageModePrivate;
+			d.usage = MTLTextureUsageRenderTarget;
+			id<MTLTexture> depth = [g_device newTextureWithDescriptor:d];
+
+			if (depth == nil) {
+				texture = @"-newTextureWithDescriptor: returned nil";
+			} else {
+				depthMade = YES;
+				p.depthAttachment.texture = depth;
+				p.depthAttachment.loadAction = MTLLoadActionClear;
+				p.depthAttachment.clearDepth = 0.5;
+				p.depthAttachment.storeAction = MTLStoreActionDontCare;
+				p.stencilAttachment.texture = depth;
+				p.stencilAttachment.loadAction = MTLLoadActionClear;
+				p.stencilAttachment.clearStencil = 0x5a;
+				p.stencilAttachment.storeAction = MTLStoreActionDontCare;
+				id<MTLCommandBuffer> b = [q commandBuffer];
+				id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:p];
+
+				if (e == nil) {
+					texture = @"made, but no render encoder for its pass";
+				} else {
+					[e endEncoding];
+					if (!finish(b, &problem)) {
+						texture = [NSString stringWithFormat:@"made, but its pass (depth cleared to 0.5, stencil "
+						    "to 0x5a) failed: %@", problem];
+					}
+				}
+			}
+		}
+		elapsed = CFAbsoluteTimeGetCurrent() - began;
+		[t note:@"with %u buffers of %u MB%@ held: the app's footprint %llu MB, its room before the memory limit "
+		    "%zu MB", made, ROOM_MB, depthMade ? @" and the 4x depth texture" : @"", room_footprint_mb(),
+		    os_proc_available_memory() >> 20];
+		[held removeAllObjects];
+	}
+	if (made < ROOM_BUFFERS) {
+		[bad addObject:[NSString stringWithFormat:@"made %u of %u buffers of %u MB (%u MB) before "
+		    "-newBufferWithLength: returned nil; the 4x depth texture: not tried", made, ROOM_BUFFERS, ROOM_MB,
+		    made * ROOM_MB]];
+	} else if (texture != nil) {
+		[bad addObject:[NSString stringWithFormat:@"made all %u buffers of %u MB (%u MB); the 4x depth texture "
+		    "(1125x2436 Depth32Float_Stencil8, Private, render target): %@", ROOM_BUFFERS, ROOM_MB,
+		    ROOM_BUFFERS * ROOM_MB, texture]];
+	}
+	if (firstWrong != nil) {
+		[bad addObject:[NSString stringWithFormat:@"%@ (%u of the %u buffers made wrong%@)", firstWrong, wrongBuffers,
+		    made, gpu ? @"" : @"; no blits after the command buffer that failed"]];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@, in %.2f s -- what Apple Maps asked for (on the K40 port's old kernel all Metal memory came from "
+		    "one kernel range shared by every app, and Maps drew no map; boot-arg gpu_umem=1 makes big buffers in the "
+		    "app's own memory)", [bad componentsJoinedByString:@"; "], elapsed];
+		return;
+	}
+	[t pass:@"made %u buffers of %u MB (%u MB) and Maps' 4x depth texture (1125x2436 Depth32Float_Stencil8) in %.2f s "
+	    "(the slowest buffer %.0f ms), every check right: new memory zero (each buffer's first and last 4 KB on the "
+	    "CPU, a word the CPU never touched in a GPU copy), the CPU's words at 0, the middle and the end copied by the "
+	    "GPU, the GPU's 64 KB fill read back by the CPU, and the texture's pass (depth cleared to 0.5, stencil to "
+	    "0x5a) completed", ROOM_BUFFERS, ROOM_MB, ROOM_BUFFERS * ROOM_MB, elapsed, slowest * 1000];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -20368,6 +20599,9 @@ static const struct {
 	{ "metal.msaa.reload", test_metal_msaa_reload },
 	/* (build 65: Yamanote Rush's GPU hang -- its precondition, two draws of different programs running at once) */
 	{ "metal.prog.overlap", test_metal_prog_overlap },
+	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
+	 * one, all let go before the next case) */
+	{ "metal.mem.room", test_metal_mem_room },
 	{ "metal.gputime", test_metal_gputime },
 	/* (build 58: 1,400 distinct float literals a shader -- on a driver whose program state is a fixed 4 KB it takes the
 	 * application down, so it comes late in a Run, where a crash hides few cases; before metal.compute.skinning, whose
