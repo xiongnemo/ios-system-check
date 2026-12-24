@@ -75,6 +75,18 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   rarely: once in about 2,700 s, where the game hung it 3 to 5 times in 30 minutes of play before the fix. A pass does not
   prove that the fix is there. With the fix on (the default), build 63 passed all 900 s (3,888 command buffers; the
   longest took 1.58 s from commit to completion).
+- `metal.prog.overlap` (build 65) checks the hang's precondition instead, with an exact answer: are two draws of
+  different programs ever on the GPU at once? It runs in a Run (after `metal.msaa.reload`) and in the Stress button's
+  run (before `metal.stress`). A 64x64 target, one tile: the left half is drawn by a fragment shader that loops
+  4,096 to 131,072 times and then adds one to a counter (2,048 fragments). Then the right half is drawn, and each of
+  its fragments writes down what the counter holds as it starts. A count below 2,048 means the second draw ran while
+  the first was still running. The control draws the right half with the same program as the left (a mode word picks
+  the probe): the fix does not separate those, so they should overlap, and if they never do the probe cannot see
+  anything and the case says SKIP. The case draws it with another program (another vertex function too). On the K40
+  port it FAILs when they overlap. On any other GPU running them together is fine: SKIP, with what it saw. Tested on
+  the phone (2026-12-25, 6 tries each): with the fix on, the same program overlapped every time (the least count 0)
+  and another program never did (2,048 every time): PASS. With `metal_fd_sync_prog=0`, another program overlapped
+  every time (0): FAIL.
 - `gpu.supply` and `gpu.hangs` (build 50) read the K40 port's kernel counters and say SKIP where they are missing.
   `gpu.supply` (`kern.hakios.gpu_supply`) says which speed and supply table the GPU runs on -- the phone's own
   (boot-arg `gpu_opp=1`) or the port's older one -- for information. `gpu.hangs` (`kern.hakios.gpu_hangs`) is always

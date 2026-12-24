@@ -20023,6 +20023,207 @@ test_metal_maps_satellite(MetalTest *t)
 	    "framebuffer read tinting the roads: every counted pixel right in %@", [good componentsJoinedByString:@"; "]];
 }
 
+/*
+ * metal.prog.overlap (1.8 (65), 2026-12-25): do two draws of DIFFERENT programs run on the GPU at the same time? On the
+ * K40 port's Adreno 650 that is what Yamanote Rush's GPU hang needs (2026-12-24): a vertex <-> fragment deadlock with
+ * two programs in flight. The port's fix makes its driver wait for the GPU to go idle before every draw whose program
+ * changes (boot-arg metal_fd_sync_prog, on by default; =0 turns it off). The hang itself comes rarely even where it is
+ * possible (metal.stress: once in ~3,600 s with the fix off), so this case looks for its precondition instead, with
+ * an exact answer. A 64x64 target (one tile): the left half drawn by a fragment shader that loops 4,096 to 131,072
+ * times (by column and try) and then adds one to a counter; then the right half by a fragment shader that, as it starts, writes down
+ * what the counter holds. A right-half fragment that saw less than the left half's whole count ran while the first
+ * draw was still running. Control: the second draw with the SAME program (a mode word picks the probe): the fix does
+ * not separate those, so they should overlap -- if they never do, the probe sees nothing and the case is a SKIP. Case:
+ * the second draw with another program (another vertex function too). On the port it FAILs when they overlap. On any
+ * other GPU running them together is fine: a SKIP that says what it saw.
+ */
+#define OVERLAP_TRIES   6u
+#define OVERLAP_SIDE    64u
+
+static NSString *const kOverlapSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct OV { float4 p [[position]]; };\n"
+"vertex OV ov_v(uint i [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
+"    float2 c[6] = { float2(r.x, r.y), float2(r.z, r.y), float2(r.x, r.w), float2(r.z, r.y), float2(r.z, r.w),\n"
+"                    float2(r.x, r.w) };\n"
+"    OV o; o.p = float4(c[i], 0.0, 1.0); return o;\n"
+"}\n"
+"vertex OV ov_v2(uint i [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
+"    float2 c[6] = { float2(r.z, r.w), float2(r.x, r.w), float2(r.z, r.y), float2(r.x, r.w), float2(r.x, r.y),\n"
+"                    float2(r.z, r.y) };\n"
+"    OV o; o.p = float4(c[i], 0.25, 1.0); return o;\n"
+"}\n"
+/* mode 0: the long work, then counted; mode 1: the probe (the same program) */
+"fragment half4 ov_long(OV in [[stage_in]], device atomic_uint *count [[buffer(0)]], constant uint2 &m [[buffer(1)]],\n"
+"    device uint *seen [[buffer(2)]]) {\n"
+"    uint2 q = uint2(in.p.xy);\n"
+"    if (m.y != 0u) {\n"
+"        seen[(q.y % 64u) * 32u + (q.x % 32u)] = atomic_fetch_add_explicit(count, 0u, memory_order_relaxed);\n"
+"        return half4(0.0h, 1.0h, 0.0h, 1.0h);\n"
+"    }\n"
+"    uint n = m.x * (1u + (q.x & 7u));\n"
+"    float x = in.p.x * 0.013 + in.p.y * 0.007;\n"
+"    for (uint i = 0u; i < n; i++) {\n"
+"        x = fract(x * 1.0013 + 0.37);\n"
+"    }\n"
+"    atomic_fetch_add_explicit(count, 1u, memory_order_relaxed);\n"
+"    return half4(half(x), 0.0h, 0.0h, 1.0h);\n"
+"}\n"
+/* another program: the probe alone */
+"fragment half4 ov_probe(OV in [[stage_in]], device atomic_uint *count [[buffer(0)]], device uint *seen [[buffer(2)]]) {\n"
+"    uint2 q = uint2(in.p.xy);\n"
+"    seen[(q.y % 64u) * 32u + (q.x % 32u)] = atomic_fetch_add_explicit(count, 0u, memory_order_relaxed);\n"
+"    return half4(0.0h, 0.0h, 1.0h, 1.0h);\n"
+"}\n";
+
+/* one try: the long draw over the left half, then `second` over the right half (mode word 1 for ov_long); the least
+   count a right-half fragment saw, the long draw's whole count, and how many right-half fragments wrote */
+static BOOL
+overlap_try(id<MTLCommandQueue> q, id<MTLTexture> target, id<MTLRenderPipelineState> first,
+    id<MTLRenderPipelineState> second, BOOL secondIsFirst, uint32_t loops, uint32_t *least, uint32_t *total,
+    uint32_t *wrote, NSString **problem)
+{
+	static const float left[4] = { -1, -1, 0, 1 }, right[4] = { 0, -1, 1, 1 };
+	const NSUInteger cells = OVERLAP_SIDE * OVERLAP_SIDE / 2;
+	id<MTLBuffer> count = [g_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> seen = [g_device newBufferWithLength:cells * 4 options:MTLResourceStorageModeShared];
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+
+	if (count == nil || seen == nil) {
+		*problem = @"no buffers";
+		return NO;
+	}
+	memset(count.contents, 0, 16);
+	memset(seen.contents, 0xff, cells * 4);
+	pass.colorAttachments[0].texture = target;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> b = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+	const uint32_t longMode[2] = { loops, 0 }, probeMode[2] = { loops, 1 };
+
+	[e setRenderPipelineState:first];
+	[e setFragmentBuffer:count offset:0 atIndex:0];
+	[e setFragmentBuffer:seen offset:0 atIndex:2];
+	[e setVertexBytes:left length:sizeof(left) atIndex:0];
+	[e setFragmentBytes:longMode length:sizeof(longMode) atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	if (!secondIsFirst) {
+		[e setRenderPipelineState:second];
+	}
+	[e setVertexBytes:right length:sizeof(right) atIndex:0];
+	[e setFragmentBytes:probeMode length:sizeof(probeMode) atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[e endEncoding];
+	if (!finish(b, problem)) {
+		return NO;
+	}
+	const uint32_t *s = seen.contents;
+
+	*total = *(const uint32_t *)count.contents;
+	*least = UINT32_MAX;
+	*wrote = 0;
+	for (NSUInteger i = 0; i < cells; i++) {
+		if (s[i] != UINT32_MAX) {
+			(*wrote)++;
+			*least = MIN(*least, s[i]);
+		}
+	}
+	return YES;
+}
+
+static void
+test_metal_prog_overlap(MetalTest *t)
+{
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:OVERLAP_SIDE height:OVERLAP_SIDE mipmapped:NO];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	const uint32_t cells = OVERLAP_SIDE * OVERLAP_SIDE / 2;
+	NSMutableArray<NSString *> *same = [NSMutableArray array], *other = [NSMutableArray array];
+	unsigned sameOverlaps = 0, otherOverlaps = 0;
+	NSError *error = nil;
+	NSString *problem = nil;
+	uint32_t hangs;
+	const BOOL port = hakios_number("kern.hakios.gpu_hangs", &hangs);
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kOverlapSource options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"the shaders did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	pd.vertexFunction = [lib newFunctionWithName:@"ov_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"ov_long"];
+	pd.label = @"ov_long";
+	id<MTLRenderPipelineState> first = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	pd.vertexFunction = [lib newFunctionWithName:@"ov_v2"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"ov_probe"];
+	pd.label = @"ov_probe";
+	id<MTLRenderPipelineState> second = first == nil ? nil : [g_device newRenderPipelineStateWithDescriptor:pd
+	    error:&error];
+	if (first == nil || second == nil) {
+		[t fail:@"a pipeline was refused: %@", error.localizedDescription ?: @"nil, no error"];
+		return;
+	}
+	d.usage = MTLTextureUsageRenderTarget;
+	d.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> target = [g_device newTextureWithDescriptor:d];
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	if (target == nil || q == nil) {
+		[t fail:@"no 64x64 target or no queue"];
+		return;
+	}
+	/* each try: the control (same program) and the case (another program) in turn, so the GPU's speed is shared */
+	for (unsigned i = 0; i < OVERLAP_TRIES; i++) {
+		for (unsigned k = 0; k < 2; k++) {
+			uint32_t least, total, wrote;
+			const uint32_t loops = 4096u << (i % 3);        /* 4,096..16,384 a column step, 8 steps: up to 131,072 */
+
+			if (!overlap_try(q, target, first, second, k == 0, loops, &least, &total, &wrote, &problem)) {
+				[t fail:@"try %u (%@): %@", i + 1, k == 0 ? @"the same program" : @"another program", problem];
+				return;
+			}
+			if (total != cells || wrote != cells) {
+				[t fail:@"try %u (%@): the first draw counted %u fragments and the second wrote %u (both should be %u)",
+				    i + 1, k == 0 ? @"the same program" : @"another program", total, wrote, cells];
+				return;
+			}
+			[(k == 0 ? same : other) addObject:[NSString stringWithFormat:@"%u", least]];
+			if (least < total) {
+				k == 0 ? sameOverlaps++ : otherOverlaps++;
+			}
+		}
+	}
+	NSString *numbers = [NSString stringWithFormat:@"the least count a second-draw fragment saw, of %u, try by try: "
+	    "same program %@; another program %@", cells, [same componentsJoinedByString:@" "],
+	    [other componentsJoinedByString:@" "]];
+
+	if (!port) {
+		[t skip:@"not the K40 port (no kern.hakios.gpu_hangs): other GPUs may run such draws together (%u of %u tries "
+		    "overlapped with another program, %u with the same): %@", otherOverlaps, OVERLAP_TRIES, sameOverlaps,
+		    OVERLAP_TRIES, numbers];
+		return;
+	}
+	if (otherOverlaps != 0) {
+		[t fail:@"two draws of different programs ran on the GPU at once in %u of %u tries -- the precondition of the "
+		    "Adreno 650 deadlock that hung Yamanote Rush (the port's driver waits for idle at each program change "
+		    "unless boot-arg metal_fd_sync_prog=0): %@", otherOverlaps, OVERLAP_TRIES, numbers];
+		return;
+	}
+	if (sameOverlaps == 0) {
+		[t skip:@"draws of the same program never overlapped either, so this probe cannot see two draws at once "
+		    "here: %@", numbers];
+		return;
+	}
+	[t pass:@"a draw whose program changed never started before the one before it had ended (%u of %u tries with "
+	    "the same program overlapped, as they may): %@", sameOverlaps, OVERLAP_TRIES, numbers];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -20165,6 +20366,8 @@ static const struct {
 	{ "metal.msaa.bins", test_metal_msaa_bins },
 	/* (build 57: Yamanote Rush's rain -- a 4x pass resolved in the tiles, loaded by the next pass) */
 	{ "metal.msaa.reload", test_metal_msaa_reload },
+	/* (build 65: Yamanote Rush's GPU hang -- its precondition, two draws of different programs running at once) */
+	{ "metal.prog.overlap", test_metal_prog_overlap },
 	{ "metal.gputime", test_metal_gputime },
 	/* (build 58: 1,400 distinct float literals a shader -- on a driver whose program state is a fixed 4 KB it takes the
 	 * application down, so it comes late in a Run, where a crash hides few cases; before metal.compute.skinning, whose
@@ -20349,11 +20552,13 @@ uncaught(NSException *exception)
 
 /* Stress: metal.register (for the device), then metal.stress -- whatever the marks of earlier launches say; (build 50)
    between gpu.supply and gpu.hangs, the GPU's supply table and its hangs since the phone started; (build 59) then
-   gpu.dropped, the submissions the kernel never gave to the GPU */
+   gpu.dropped, the submissions the kernel never gave to the GPU; (build 65) metal.prog.overlap before the stress, the
+   hang's precondition with an exact answer */
 - (void)stressButton
 {
 	g_stress = YES;
-	[self runOnly:@[ @"metal.register", @"gpu.supply", @"metal.stress", @"gpu.hangs", @"gpu.dropped" ]];
+	[self runOnly:@[ @"metal.register", @"gpu.supply", @"metal.prog.overlap", @"metal.stress", @"gpu.hangs",
+	    @"gpu.dropped" ]];
 	g_stress = NO;
 	g_stress_seconds = STRESS_SECONDS;
 }
