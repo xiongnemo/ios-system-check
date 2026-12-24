@@ -11474,7 +11474,8 @@ mesh_heavy_source(void)
 #define MESH_BIG_BLOCKS         28u
 #define MESH_BIG_STEPS          8u
 #define MESH_BIG_ACC            16u
-#define MESH_TURN_SPLIT         16u     /* a band of a layer with mesh_big: 16 draws of 18,750 indices, long and short in turn */
+#define MESH_TURN_SPLIT         32u     /* a band of a layer with mesh_big: 32 draws of 9,375 indices, long and short in turn
+                                           (16 of 18,750 until build 62) */
 
 static NSString *
 mesh_big_source(void)
@@ -12901,7 +12902,10 @@ test_metal_local_arrays(MetalTest *t)
  * and mesh_swap (mesh_v2 + mesh_f2: another vertex program, 2 varyings instead of 7), as the game's short draws do.
  * With metal_fd_sync_prog=0 build 61 FAILed ~100 s in: 4 buffers "did not finish the work within two seconds", the
  * kernel's GPU hang the game's (stalled on the VPC). (Build 62) after a failed, slow or stuck buffer it waits for the
- * kernel's word before it reads kern.hakios.gpu_hangs: build 61 read it ~4 s before the kernel called the hang.
+ * kernel's word before it reads kern.hakios.gpu_hangs: build 61 read it ~4 s before the kernel called the hang. Build
+ * 62 then ran the whole 900 s with the fix off and no hang: once in ~1,000 s, where the game hung 3-5 times in 30
+ * minutes. (Build 63) layers 2 and 4 and both horizon layers turn between mesh_big and mesh_swap in 32 draws a band:
+ * 512 changes of the vertex program a frame instead of 128.
  */
 @interface MetalStressTally : NSObject
 @property (nonatomic) unsigned completed, failed, slow, wrong;
@@ -13170,10 +13174,13 @@ test_metal_stress(MetalTest *t)
 					/* (build 55) layers 2 and 4 and the second horizon layer: each band in MESH_TURN_SPLIT draws,
 					   mesh_big and the layer's own short shader in turn, draw by draw (96 long draws a frame among as
 					   many short ones; the game: ~280 YR/Toon draws among ~30 short ones) */
-					const BOOL turns = big != nil && (g == 2 || g == 4 || g == MESH_DRAWS + 1);
 					/* (build 61) layer 4 and the second horizon layer turn between mesh_big and mesh_swap (the vertex
-					   program and the varyings change at each draw too, as in the game); layer 2 as build 55 */
-					id<MTLRenderPipelineState> other = swap != nil && g != 2 ? swap : lp;
+					   program and the varyings change at each draw too, as in the game); layer 2 as build 55.
+					   (build 63) layers 2 and 4 and both horizon layers turn between mesh_big and mesh_swap, in
+					   MESH_TURN_SPLIT = 32 draws a band: 512 changes of the vertex program a frame, not 128 -- build 61/62
+					   hung the GPU once in ~1,000 s with the port's fix off, the game 3-5 times in 30 minutes */
+					const BOOL turns = big != nil && (g == 2 || g == 4 || g >= MESH_DRAWS);
+					id<MTLRenderPipelineState> other = swap != nil ? swap : lp;
 					const NSUInteger piece = mesh_indices / MESH_TURN_SPLIT;
 
 					[e setRenderPipelineState:lp];
@@ -13277,8 +13284,9 @@ test_metal_stress(MetalTest *t)
 	    "the longest", committed, completed, seconds, completed / seconds, STRESS_IN_FLIGHT, MESH_DRAWS + MESH_HORIZON,
 	    MESH_COLS * MESH_ROWS * 2, MESH_BANDS, (unsigned long)heavy.count + (heavy.count != 0), MESH_HEAVY_FIRST,
 	    MESH_HEAVY_FIRST + MESH_HEAVY_STEP * (MESH_HEAVY_KINDS - 1),
-	    big != nil ? "3 layers in 16 draws a band, the long fragment shader mesh_big (~9,000 instructions, branches) and a "
-	    "short one in turn" : "no mesh_big", MESH_HORIZON, (unsigned)N, tally.worst,
+	    big == nil ? "no mesh_big" : swap != nil ? "4 layers in 32 draws a band, the long fragment shader mesh_big (~9,000 "
+	    "instructions, branches) and mesh_swap (another vertex program, 2 varyings) in turn" : "4 layers in 32 draws a "
+	    "band, the long fragment shader mesh_big (~9,000 instructions, branches) and a short one in turn", MESH_HORIZON, (unsigned)N, tally.worst,
 	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
 	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time;
 	 * (build 62) after a failed, slow or stuck buffer, the kernel's word first (hakios_hangs_settled(): up to 10 s) */
