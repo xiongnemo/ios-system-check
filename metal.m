@@ -11357,6 +11357,30 @@ static NSString *const kMeshSource = @
 "}\n";
 
 /*
+ * (Build 61) metal.stress's other program for the turn layers: another VERTEX program with fewer varyings -- mesh_v2
+ * hands on 2 float4 (the game's short draws have vertex shaders of 2-14 instrlen units and few varyings), mesh_f2 reads
+ * them. On the K40 port (2026-12-24) the game's GPU hang stopped with a wait for idle before every draw whose program
+ * changes: the deadlock needs two draws of different programs in flight. Build 55's turns changed only the fragment
+ * program (mesh_big and the layer's short shader share mesh_v and its 7 varyings); mesh_v2's change the vertex program
+ * and the varying layout too, as the game's do.
+ */
+static NSString *const kMeshSwapSource = @
+"struct MeshV2 {\n"
+"    float4 pos [[position]];\n"
+"    float4 c0; float4 c1;\n"
+"};\n"
+"vertex MeshV2 mesh_v2(MeshIn v [[stage_in]], constant float4 &m [[buffer(1)]]) {\n"
+"    MeshV2 o;\n"
+"    o.pos = float4(v.pos.x, v.pos.y * m.x + m.y, m.z + v.pos.z, 1.0);\n"
+"    o.c0 = v.col;\n"
+"    o.c1 = float4(v.uv0, v.uv1);\n"
+"    return o;\n"
+"}\n"
+"fragment half4 mesh_f2(MeshV2 in [[stage_in]]) {\n"
+"    return half4(half3(saturate(in.c0.rgb * 0.5 + in.c1.xyz * 0.25)), half(1.0));\n"
+"}\n";
+
+/*
  * (Build 53) The dense mesh's HEAVY fragment shaders, mesh_h<N>: N float4 values made from the 7 varyings, every one
  * needed again after their common maximum is known -- so all N stay in registers at once, with the varyings, until
  * then: a register footprint of roughly N + 9 vec4. Why: in the K40 port's capture of Yamanote Rush's hang, the scene
@@ -12835,6 +12859,10 @@ test_metal_local_arrays(MetalTest *t)
  * instruction cache, drawn among short ones -- and at each of its hangs one wave sits executable with nothing to wait on
  * (mesh_big_source says more). Layers 2 and 4 and the second horizon layer now draw mesh_big and a short shader in turn,
  * 16 draws a band.
+ * (Build 61) Build 55 ran 900 s without a hang too. On the port the game's hang then stopped with a wait for idle
+ * before every draw whose program changes (metal_fd_sync_prog, 2026-12-24): two draws of different programs in flight.
+ * Build 55's turns changed only the fragment program; layer 4 and the second horizon layer now turn between mesh_big
+ * and mesh_swap (mesh_v2 + mesh_f2: another vertex program, 2 varyings instead of 7), as the game's short draws do.
  */
 @interface MetalStressTally : NSObject
 @property (nonatomic) unsigned completed, failed, slow, wrong;
@@ -12876,6 +12904,7 @@ test_metal_stress(MetalTest *t)
 	id<MTLRenderPipelineState> mesh = nil;
 	NSMutableArray<id<MTLRenderPipelineState>> *heavy = [NSMutableArray array];     /* (build 53) mesh_h<N> */
 	id<MTLRenderPipelineState> big = nil;                                           /* (build 55) mesh_big */
+	id<MTLRenderPipelineState> swap = nil;                                          /* (build 61) mesh_v2 + mesh_f2 */
 	id<MTLBuffer> mesh_vb = nil, mesh_ib = nil;
 	const NSUInteger mesh_vertices = (NSUInteger)(MESH_COLS + 1) * (MESH_ROWS + 1);
 	/* (build 54) one band's 16-bit indices, the same for every band: the vertex buffer's offset picks the band (the
@@ -12885,8 +12914,8 @@ test_metal_stress(MetalTest *t)
 
 	if (kernel != nil) {
 		NSError *error = nil;
-		id<MTLLibrary> ml = [g_device newLibraryWithSource:[[kMeshSource stringByAppendingString:mesh_heavy_source()]
-		    stringByAppendingString:mesh_big_source()] options:nil error:&error];
+		id<MTLLibrary> ml = [g_device newLibraryWithSource:[[[kMeshSource stringByAppendingString:mesh_heavy_source()]
+		    stringByAppendingString:mesh_big_source()] stringByAppendingString:kMeshSwapSource] options:nil error:&error];
 
 		if (ml == nil) {
 			problem = [NSString stringWithFormat:@"the dense mesh's shaders did not compile: %@",
@@ -12943,6 +12972,18 @@ test_metal_stress(MetalTest *t)
 				if (p.fragmentFunction == nil || (big = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
 					problem = [NSString stringWithFormat:@"the dense mesh's pipeline with mesh_big (4x) was refused: %@",
 					    error.localizedDescription ?: @"no such function"];
+					mesh = nil;
+				}
+			}
+			/* (build 61) and mesh_v2 + mesh_f2: another vertex program, 2 varyings */
+			if (mesh != nil) {
+				p.label = @"mesh_swap";
+				p.vertexFunction = [ml newFunctionWithName:@"mesh_v2"];
+				p.fragmentFunction = [ml newFunctionWithName:@"mesh_f2"];
+				if (p.vertexFunction == nil || p.fragmentFunction == nil ||
+				    (swap = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+					problem = [NSString stringWithFormat:@"the dense mesh's pipeline with mesh_v2 + mesh_f2 (4x) was "
+					    "refused: %@", error.localizedDescription ?: @"no such function"];
 					mesh = nil;
 				}
 			}
@@ -13091,6 +13132,9 @@ test_metal_stress(MetalTest *t)
 					   mesh_big and the layer's own short shader in turn, draw by draw (96 long draws a frame among as
 					   many short ones; the game: ~280 YR/Toon draws among ~30 short ones) */
 					const BOOL turns = big != nil && (g == 2 || g == 4 || g == MESH_DRAWS + 1);
+					/* (build 61) layer 4 and the second horizon layer turn between mesh_big and mesh_swap (the vertex
+					   program and the varyings change at each draw too, as in the game); layer 2 as build 55 */
+					id<MTLRenderPipelineState> other = swap != nil && g != 2 ? swap : lp;
 					const NSUInteger piece = mesh_indices / MESH_TURN_SPLIT;
 
 					[e setRenderPipelineState:lp];
@@ -13104,7 +13148,7 @@ test_metal_stress(MetalTest *t)
 							continue;
 						}
 						for (unsigned i = 0; i < MESH_TURN_SPLIT; i++) {
-							[e setRenderPipelineState:i % 2 == 0 ? big : lp];
+							[e setRenderPipelineState:i % 2 == 0 ? big : other];
 							[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:piece
 							    indexType:MTLIndexTypeUInt16 indexBuffer:mesh_ib indexBufferOffset:i * piece * sizeof(uint16_t)];
 						}
