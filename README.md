@@ -8,7 +8,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
 | Tab | Was | What it does |
 |---|---|---|
 | GPU | GPU Check | Every graphics capability an iOS game may use, one test at a time: OpenGL ES 1/2/3, texture and compressed formats, extensions, presenting, GLKit, CADisplayLink, Core Image, Metal, SceneKit, SpriteKit. Each is PASS / FAIL / SKIP; one that crashes or hangs the app is marked CRASHED / HUNG and skipped from then on |
-| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Since 1.6 also what a frame costs (`metal.perf.*`, below): a game's scene pass at a Unity game's size and formats (673 x 1458, 4x MSAA RG11B10Float + Depth32Float_Stencil8, 100 draws) with 16 local arrays a pixel, written the way Unity's HLSLcc writes D3D's indexable temporaries, and with a heavy toon-like shader (32 texture samples with a 4x4 PCF shadow, 25 dfdx/dfdy pairs), each timed and checked pixel by pixel; stencil-only texture views (X32_Stencil8, Stencil8), 8- and 16-bit integer vertex formats read into floats (not normalised), local arrays on every road of the port's translator; and, only when asked, 30 seconds of such frames (`metal.stress`). Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone (all of 1.6's). Since 1.8 there is also a case for each class of driver bug the Scene tab found (`metal.sampler.index`, `metal.varying.matrix`, `metal.target.float`, `metal.sample.edge`, `metal.texture3d`, `metal.packed16`, `metal.gputime`; below), each with exact answers. MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
+| Metal | Metal Check | The Metal an app can find (the system, the GPU's kernel service, device discovery, the private parts the port's driver uses). If Metal has no device of its own, the app registers the port's driver, then runs about a hundred small tests: command queues, clears, triangles, compute, textures, blending, depth and stencil, 4x MSAA and its resolves, heaps, function constants, blits, SIMD-group and quad functions (shuffle-and-fill, rotate, ballots and votes checked for the width each thread reports), SIMD-group matrices (8x8 multiply, transposed loads and stores, half precision), sample positions at 4x, atomics, threadgroup memory, occlusion queries, MetalPerformanceShaders image kernels, SpriteKit, SceneKit and MTKView. Since 1.6 also what a frame costs (`metal.perf.*`, below): a game's scene pass at a Unity game's size and formats (673 x 1458, 4x MSAA RG11B10Float + Depth32Float_Stencil8, 100 draws) with 16 local arrays a pixel, written the way Unity's HLSLcc writes D3D's indexable temporaries, and with a heavy toon-like shader (32 texture samples with a 4x4 PCF shadow, 25 dfdx/dfdy pairs), each timed and checked pixel by pixel; stencil-only texture views (X32_Stencil8, Stencil8), 8- and 16-bit integer vertex formats read into floats (not normalised), local arrays on every road of the port's translator; and, only when asked, 30 seconds of such frames (`metal.stress`). Most shaders come from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools), some are compiled on the phone (all of 1.6's). Since 1.8 there is also a case for each class of driver bug the Scene tab found (`metal.sampler.index`, `metal.varying.matrix`, `metal.target.float`, `metal.sample.edge`, `metal.texture3d`, `metal.packed16`, `metal.gputime`; below), each with exact answers. Since 1.9 also cases from what Yamanote Rush and Apple Maps draw, the K40 port's GPU counters (`gpu.supply`, `gpu.hangs`, `gpu.dropped`) and the precondition of the GPU hang the game met (`metal.prog.overlap`; below). MapKit is not tested: its map data needs Apple's servers (see [Map](https://github.com/xiongnemo/ios-map)) |
 | Video | VideoCheck | A 6-second test video (ffmpeg's testsrc2) looped with AVPlayer and AVPlayerLayer, with the player's state |
 | Sensors | Sensor Check | Every sensor and hardware input, live: light, proximity, accelerometer, gyroscope, magnetometer, barometer, pedometer, compass, location, battery, microphone, cameras, Bluetooth, orientation, volume buttons, the display's frame rate, touch, haptics |
 | Motion | Motion Test | A 3D phone that turns with this one (Core Motion's attitude), with the accelerometer, gyroscope and device-motion values below it |
@@ -141,7 +141,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     `GPUStartTime`/`GPUEndTime` must be in order, must not overlap, must be above 0 for buffers that did work, and
     each buffer's time must match the size of its work. The K40 port's driver reports when buffers complete, not when
     they ran, so this case is expected to fail there; it reports what it read.
-- Since 1.8 (build 47) Run also tests Metal features against expected results, shaped after what a Unity game
+- Since 1.9 (build 47) Run also tests Metal features against expected results, shaped after what a Unity game
   (Yamanote Rush) draws and after Apple's own recorded answers:
   - `metal.msaa.memory`: the game's 4x scene passes at its size, 673x1458: RG11B10Float with Depth32Float_Stencil8,
     cleared and resolved, then loaded, drawn on and resolved twice, with a 4x BGRA8Unorm_sRGB pass on the loaded depth
@@ -163,7 +163,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     at a time: the kernel alone, the kernel with a draw, the whole frame (the dispatch, 300 heavy draws and the 4x
     passes above), and the frame after 30 frames without the kernel. It stops at the first step that hangs and reports
     how far it got.
-- Since 1.8 (build 48):
+- Since 1.9 (build 48):
   - `metal.msaa.memory` also runs on recycled memory, the way the game's textures are made. Before each of three
     more variants it draws six 4x textures of the same memory size but another layout (576x1808) with a palette and
     fills three buffers with 0x5a, lets them all go, and only then makes new targets, which then usually get that
@@ -179,7 +179,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     TEXCOORD2, and the fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2. A second pair declares them in another
     order: TEXCOORD0, 5, 1 in the vertex stage and TEXCOORD0, 1, 5 in the fragment stage. Every value is different,
     so a wrong read names the output it came from.
-- Since 1.8 (build 49):
+- Since 1.9 (build 49):
   - `metal.msaa.bins` draws Yamanote Rush's second scene pass the way the game does: a 4x RG11B10Float colour target
     and nothing else (no depth or stencil), cleared, one draw over the whole target, resolved (MultisampleResolve)
     into a one-sample RG11B10Float texture. It does this at 886x1918 and 779x1688, the sizes at which the game showed
@@ -192,7 +192,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     RG11B10Float writes through. A driver like that FAILs at the first two sizes: the last rows of every bin are wrong
     (368-383, 752-767, ... at 886x1918; about the last 11 of every 256 at 779x1688). The control passes there,
     because its bins (4x4 of 192x368) stop short of the cache.
-- Since 1.8 (build 57):
+- Since 1.9 (build 57):
   - `metal.msaa.reload` reproduces Yamanote Rush's rain: a 4x pass resolved in the tiles, loaded by the next pass. In
     the game's frame (673x1458) a 4x RG11B10Float colour is cleared, drawn and stored with MultisampleResolve into a
     one-sample texture; the next passes load the 4x colour, draw on it (the sky; in rain, a reflection added over the
@@ -209,7 +209,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     without the green. A driver that never writes the samples there FAILs from the first frame. The port's fix is
     its driver's `metal_tile_unresolve` (on by default since 2026-12-23; `metal_tile_unresolve=0` is the old road),
     which copies the resolve back into every sample before such a load.
-- Since 1.8 (build 58):
+- Since 1.9 (build 58):
   - `metal.consts.many`: a fragment shader and a compute kernel, generated by the app, each with 1,400 distinct float
     literals. The K40 port's driver keeps a program's state -- the vertex and fragment shaders' registers and every
     float immediate the shader compiler put in the constant file -- in a block of a fixed 4 KB, and a compute kernel's
@@ -221,7 +221,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     exact sum, and a wrong one names the way, how many are wrong and what the first holds. A driver whose block is too
     small crashes the app here; the next launch marks the case CRASHED and goes on, and the case comes late in a Run
     (only `metal.compute.skinning` and the GPU counters after it), so that a crash hides few other cases. The port's fix (in its alioth branch since 2026-12-23) sizes the block for the shader's immediates: on the phone this case passed with it and crashed without it.
-- Since 1.8 (build 60):
+- Since 1.9 (build 60):
   - `metal.maps.satellite` (right after `metal.stencil.edges`) draws Apple Maps' satellite pass as the K40 port's
     driver logged it ([hakios-alioth #11](https://github.com/xiongnemo/hakios-alioth/issues/11): there the roads came
     out as a faint translucent veil with thin straight lines running out from their junctions, and they were right when

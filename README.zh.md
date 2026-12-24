@@ -8,7 +8,7 @@
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
 | GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
-| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。从 1.8 起，Scene 页查出的每一类驱动 bug 也各有一个用例（`metal.sampler.index`、`metal.varying.matrix`、`metal.target.float`、`metal.sample.edge`、`metal.texture3d`、`metal.packed16`、`metal.gputime`，见下），答案都精确。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。从 1.8 起，Scene 页查出的每一类驱动 bug 也各有一个用例（`metal.sampler.index`、`metal.varying.matrix`、`metal.target.float`、`metal.sample.edge`、`metal.texture3d`、`metal.packed16`、`metal.gputime`，见下），答案都精确。从 1.9 起还有照 Yamanote Rush 和苹果地图画的东西设的用例、K40 移植版的 GPU 计数器（`gpu.supply`、`gpu.hangs`、`gpu.dropped`），以及那款游戏碰到的 GPU 卡死的前提条件（`metal.prog.overlap`，见下）。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
 | Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
 | Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
@@ -110,7 +110,7 @@
   - `metal.gputime`：六个已知工作量的命令缓冲区（大小交替），再加一个空的。它们的 `GPUStartTime`/`GPUEndTime` 要
     有序、不重叠、做了事的要大于 0，每个的时间要和工作量相称。K40 移植版的驱动报的是缓冲区完成的时刻，不是真正运行
     的时间，所以这个用例在那里预计会失败；它照实报告读到的数。
-- 从 1.8（build 47）起，Run 还按预期结果测试 Metal 功能，照着一个 Unity 游戏（Yamanote Rush）画的东西和 Apple
+- 从 1.9（build 47）起，Run 还按预期结果测试 Metal 功能，照着一个 Unity 游戏（Yamanote Rush）画的东西和 Apple
   自己录下的答案来写：
   - `metal.msaa.memory`：游戏的 4x 场景 pass，用它的尺寸 673x1458：RG11B10Float 加 Depth32Float_Stencil8，先清除并
     resolve，再两次载入、在上面画、再 resolve，中间夹一个在载入的深度和模板上画的 4x BGRA8Unorm_sRGB pass。三种变体：
@@ -129,7 +129,7 @@
   - `metal.compute.skinning.frame` 只由 `systemcheck://metal/skinning` 启动。它把游戏的一帧一步一步搭起来：只有
     kernel、kernel 加一次绘制、整帧（dispatch、300 次重绘制和上面的 4x pass）、先画 30 帧不带 kernel 再上整帧。遇到第一
     个卡死的步骤就停下，报告走到了哪一步。
-- 从 1.8（build 48）起：
+- 从 1.9（build 48）起：
   - `metal.msaa.memory` 还在回收来的内存上跑，和游戏的纹理一样。另外三种变体每种开始前，先用一组调色板颜色画六张
     内存大小相同、布局不同（576x1808）的 4x 纹理，再往三个缓冲区里填 0x5a，全部释放，然后才建新的目标；新目标通常
     就拿到这些内存。这几种变体画的是一张“忙”的图（噪点、渐变、纯色小块），让 UBWC 压缩遇到各种各样的块。用游戏自己的
@@ -141,7 +141,7 @@
     Rush 带 RectMask2D 的 UI/Default：vertex 阶段写 COLOR0、TEXCOORD0、TEXCOORD1、TEXCOORD2，fragment 阶段读 COLOR0、
     TEXCOORD0、TEXCOORD2。第二组换了声明顺序：vertex 阶段是 TEXCOORD0、5、1，fragment 阶段是 TEXCOORD0、1、5。每个值都
     不一样，所以读错时能看出读到的是哪个输出。
-- 从 1.8（build 49）起：
+- 从 1.9（build 49）起：
   - `metal.msaa.bins` 照游戏的做法画 Yamanote Rush 的第二个场景 pass：只有一个 4x RG11B10Float 颜色目标（没有深度和
     模板），先清除，再用一次绘制盖满整个目标，然后 resolve（MultisampleResolve）进一张单采样的 RG11B10Float 纹理。
     尺寸有三个：886x1918 和 779x1688，游戏在最初几秒出现细横条时就是这两个尺寸；还有 673x1458，到这个尺寸横条就没了
@@ -152,7 +152,7 @@
     RG11B10Float 时正是经过这个缓存写的。这样的驱动在前两个尺寸会 FAIL：每个 bin 的最后几行都是错的（886x1918 是
     368-383、752-767……；779x1688 是每 256 行的最后 11 行左右）。对照组在那里能通过，因为它的 bin（4x4 个 192x368）
     停在缓存之前。
-- 从 1.8（build 57）起：
+- 从 1.9（build 57）起：
   - `metal.msaa.reload` 重现 Yamanote Rush 下雨时的问题：一个在 tile 里 resolve 的 4x pass，被下一个 pass 读回。游戏
     的一帧（673x1458）里，一个 4x RG11B10Float 颜色先清除、绘制，再以 MultisampleResolve 存进一张单采样纹理；之后的
     pass 读回这个 4x 颜色，在上面画（天空；下雨时还有一个盖满整个画面的叠加反射），再 resolve 一次。K40 移植版的驱动
@@ -166,7 +166,7 @@
     是 pass A 的颜色却少了绿色。从不在那里写采样的驱动从第一帧起就 FAIL。移植版的修复是驱动的
     `metal_tile_unresolve`（2026-12-23 起默认开启；`metal_tile_unresolve=0` 回到旧做法）：在这种读回之前把 resolve
     的结果复制回每个采样。
-- 从 1.8（build 58）起：
+- 从 1.9（build 58）起：
   - `metal.consts.many`：一个片段着色器和一个计算 kernel，由应用当场生成，各有 1,400 个互不相同的浮点字面量。K40
     移植版的驱动把一个程序的状态（顶点和片段着色器的寄存器，以及着色器编译器放进常量区的每一个浮点立即数）放在一块
     固定 4 KB 的区域里，计算 kernel 的状态也一样。字面量这么多的着色器在第一次绘制时就会写出这块区域，让应用崩溃：
@@ -176,7 +176,7 @@
     RGBA32Float，kernel 写 256 个 float4；每个值都必须正好等于这个和，读错时会说明是哪种做法、错了多少个、第一个错的
     装的是什么。区域太小的驱动会在这里让应用崩溃；下次启动时把这个用例标成 CRASHED 并继续，而且它排在 Run 的末尾（后面
     只有 `metal.compute.skinning` 和 GPU 计数），崩溃挡不住几个别的用例。移植版的修复（2026-12-23 起在它的 alioth 分支里）按着色器的立即数来定这块区域的大小：在手机上，有这个修复时本用例通过，没有时应用崩溃。
-- 从 1.8（build 60）起：
+- 从 1.9（build 60）起：
   - `metal.maps.satellite`（紧跟在 `metal.stencil.edges` 后面）照 K40 移植版驱动的日志，画 Apple 地图卫星视图的那个
     pass（[hakios-alioth #11](https://github.com/xiongnemo/hakios-alioth/issues/11)：在那台手机上，道路曾经画成一层
     淡淡的半透明薄纱，还有细直线从路口向外放射；当时把驱动限制成单采样就正常了；其他 4x 和模板用例在那里都能通过）。
