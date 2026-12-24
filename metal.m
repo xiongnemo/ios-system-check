@@ -451,6 +451,33 @@ hakios_number(const char *name, uint32_t *value)
 /* kern.hakios.gpu_hangs as the run found it at its start (UINT32_MAX: no such number) */
 static uint32_t g_hangs_at_run = UINT32_MAX;
 
+/* (build 62) the FAILs of this run before the test now running (gpu.hangs waits for the kernel's word after one) */
+static int g_fails_before;
+
+/*
+ * (build 62) kern.hakios.gpu_hangs once the kernel has had its say: a look every 250 ms until the number is past
+ * `before`, or `wait` seconds are over; NO when the kernel has no such number. A command buffer fails ("the GPU did not
+ * finish the work within two seconds") 2 s after it was given to the GPU, but the kernel calls the GPU hung only once
+ * its watch (a look every 250 ms) has seen it standing still 2 s (gpu_hang_s) -- and a submission that comes meanwhile
+ * moves the ring's read pointer and starts that count again. Build 61's metal.stress with metal_fd_sync_prog=0
+ * (2026-12-24) read the number at once: 0, and gpu.hangs PASSed; the kernel's "THE GPU HAS HUNG" came ~4 s later.
+ */
+static BOOL
+hakios_hangs_settled(uint32_t before, double wait, uint32_t *after)
+{
+	const CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+
+	for (;;) {
+		if (!hakios_number("kern.hakios.gpu_hangs", after)) {
+			return NO;
+		}
+		if (*after > before || CFAbsoluteTimeGetCurrent() - began >= wait) {
+			return YES;
+		}
+		usleep(250000);
+	}
+}
+
 /*
  * gpu.supply (1.8 (50), 2026-12-23): which speeds the K40 port's kernel runs the GPU at, and the supply level each
  * speed asks the power controller for (kern.hakios.gpu_supply: 1 the phone's own table, 0 the old one, 2 another
@@ -515,6 +542,15 @@ test_gpu_hangs(MetalTest *t)
 	if (!hakios_number("kern.hakios.gpu_hangs", &hangs)) {
 		[t skip:@"the kernel does not count GPU hangs (kern.hakios.gpu_hangs: the K40 port's kernel, 12-23 on)"];
 		return;
+	}
+	/* (build 62) after a FAIL in this run with no hang counted yet, the kernel's word first (up to 10 s) */
+	if (g_fails_before != 0 && hangs == g_hangs_at_run) {
+		const uint32_t before = hangs;
+
+		if (hakios_hangs_settled(before, 10, &hangs) && hangs > before) {
+			[t note:@"the kernel counted the hang after this run's %d FAIL%s had come (waited for its word)",
+			    g_fails_before, g_fails_before == 1 ? "" : "s"];
+		}
 	}
 	during = g_hangs_at_run != UINT32_MAX && hangs >= g_hangs_at_run ? hangs - g_hangs_at_run : 0;
 	if (hangs == 0) {
@@ -12863,6 +12899,9 @@ test_metal_local_arrays(MetalTest *t)
  * before every draw whose program changes (metal_fd_sync_prog, 2026-12-24): two draws of different programs in flight.
  * Build 55's turns changed only the fragment program; layer 4 and the second horizon layer now turn between mesh_big
  * and mesh_swap (mesh_v2 + mesh_f2: another vertex program, 2 varyings instead of 7), as the game's short draws do.
+ * With metal_fd_sync_prog=0 build 61 FAILed ~100 s in: 4 buffers "did not finish the work within two seconds", the
+ * kernel's GPU hang the game's (stalled on the VPC). (Build 62) after a failed, slow or stuck buffer it waits for the
+ * kernel's word before it reads kern.hakios.gpu_hangs: build 61 read it ~4 s before the kernel called the hang.
  */
 @interface MetalStressTally : NSObject
 @property (nonatomic) unsigned completed, failed, slow, wrong;
@@ -13241,9 +13280,11 @@ test_metal_stress(MetalTest *t)
 	    big != nil ? "3 layers in 16 draws a band, the long fragment shader mesh_big (~9,000 instructions, branches) and a "
 	    "short one in turn" : "no mesh_big", MESH_HORIZON, (unsigned)N, tally.worst,
 	    STRESS_SLOW_S, median * 1000, tally.worstGPU * 1000];
-	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time */
-	const unsigned hung = counted && hakios_number("kern.hakios.gpu_hangs", &hangs_after) && hangs_after > hangs_before ?
-	    hangs_after - hangs_before : 0;
+	/* (build 50) the hangs the kernel counted meanwhile: one is this run's frames, or another app's at the same time;
+	 * (build 62) after a failed, slow or stuck buffer, the kernel's word first (hakios_hangs_settled(): up to 10 s) */
+	const BOOL troubled = stuck != nil || failed != 0 || slow != 0;
+	const unsigned hung = counted && (troubled ? hakios_hangs_settled(hangs_before, 10, &hangs_after) :
+	    hakios_number("kern.hakios.gpu_hangs", &hangs_after)) && hangs_after > hangs_before ? hangs_after - hangs_before : 0;
 
 	if (length != STRESS_SECONDS) {
 		[t note:@"%.0f s asked for (systemcheck://metal/stress?seconds=)", length];
@@ -20412,6 +20453,7 @@ uncaught(NSException *exception)
 		} else {
 			record("running", t.ident, @"");
 			g_running = (sig_atomic_t)i;
+			g_fails_before = counts[ST_FAIL];
 			[t verdict:ST_RUNNING detail:@""];
 			/* (an exception the test's calls throw is its FAIL, with where it came from) */
 			@try {
