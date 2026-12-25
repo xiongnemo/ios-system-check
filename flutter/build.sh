@@ -25,7 +25,8 @@ rm -rf lib test
 cp -R "$HERE/lib" lib
 cp -R "$HERE/shaders" shaders
 flutter pub get
-flutter build ios-framework --no-debug --no-profile --release --output="$WORK/frameworks"
+# (not signed here: ../build.sh signs them with ldid, ad hoc, as it signs the program)
+flutter build ios-framework --no-debug --no-profile --release --no-codesign --output="$WORK/frameworks"
 find "$WORK/frameworks" -maxdepth 3 | sort
 rm -rf "$OUT/Flutter.framework" "$OUT/App.framework"
 for name in Flutter App; do
