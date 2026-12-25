@@ -20902,9 +20902,17 @@ uncaught(NSException *exception)
 			g_running = (sig_atomic_t)i;
 			g_fails_before = counts[ST_FAIL];
 			[t verdict:ST_RUNNING detail:@""];
-			/* (an exception the test's calls throw is its FAIL, with where it came from) */
+			/*
+			 * (an exception the test's calls throw is its FAIL, with where it came from)
+			 * (1.9 (68): each test in a pool of its own -- what a test left autoreleased, its command buffers and the
+			 * buffers and textures they hold, was let go of only at the end of the run. On the K40 port with gpu_umem,
+			 * where the GPU's memory counts in the app's footprint, metal.mem.room began at 970 MB and its 23rd 48 MB
+			 * buffer did not fit in one app's GPU address space)
+			 */
 			@try {
-				g_tests[i].run(t);
+				@autoreleasepool {
+					g_tests[i].run(t);
+				}
 			} @catch (NSException *exception) {
 				[t fail:@"exception %@: %@ (%@)", exception.name, exception.reason, check_backtrace(exception)];
 			}
