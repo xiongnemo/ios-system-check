@@ -283,6 +283,10 @@
   `CRASHED`，但不再跑它（`done` 后面加上 `, K crashed`），别的项照样出结果，直到按 **Run again**——和 Pixels 页一样。正在跑
   哪一项记在 `Documents/fluttercheck.state` 里，每项开始前写好，所以 App 被外面结束时正在跑的那一项也同样记下。这里引擎的启动
   也算一项（`engine`）。
+
+  在 K40 移植上（2026-12-25，build 72，kit 1.14 的内核）：一次启动里跑了三轮——打开这一页、`systemcheck://flutter/run`、
+  点 **Run again**——每轮都是 8 项通过、0 项失败，每秒 117-121 帧，每轮都是新的引擎。同一版移植上 Flutter Check 也是 8 项通过
+  （build 71 那次）。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` 切到那个标签页，
   带 `/run` 就开始测（Flutter 页第一次打开时自己开始，之后 `/run` 等于它的 Run again）。
@@ -295,8 +299,9 @@
   （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
 - 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`、
   `scene.log`、`fluttercheck.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、
-  `videocheck:`、`gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:`、`fluttercheck:` 开头的行（Flutter 页的 Dart
-  代码经 Flutter 输出，是 `flutter: fluttercheck: ...`）。GPS 的记录只有卫星数和精度，不写坐标。
+  `videocheck:`、`gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:`、`fluttercheck:` 开头的行。Flutter 页在控制台上的行是
+  App 自己写的（引擎启动、开始一轮、Run again），各项结果在 `fluttercheck.log` 里。（它的 Dart 代码也经 Flutter 的日志输出
+  结果，是 `flutter: fluttercheck: ...`；在 K40 移植上这些行到不了控制台。）GPS 的记录只有卫星数和精度，不写坐标。
 - Metal 页或 Pixels 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
   反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
   要看普通应用拿到的结果，就重开 App、先跑 GPU 页。

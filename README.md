@@ -357,6 +357,10 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on 
   checks still give their results, until **Run again** -- as on the Pixels tab. The check running is kept in
   `Documents/fluttercheck.state`, written before it starts, so one during which the app was ended from outside is
   marked the same way. The engine starting counts as a check here (`engine`).
+
+  On the K40 port (2026-12-25, build 72, kit 1.14's kernel): three runs in one launch -- the tab opened, then
+  `systemcheck://flutter/run`, then **Run again** tapped -- each 8 pass, 0 fail, 117-121 frames a second, each in a new
+  engine. Flutter Check gave the same 8 pass on the same build of the port (build 71's run).
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
 - From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` opens that
   tab, `/run` starts it (the Flutter tab starts when it is first opened; after that `/run` is its Run again).
@@ -370,9 +374,10 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on 
   picture and are skipped.
 - Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log`,
   `scene.log`, `fluttercheck.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`,
-  `gpscheck:`, `effectscheck:`, `pixelcheck:`, `scene:`, `fluttercheck:` on `/dev/console` and in NSLog (the Flutter
-  tab's Dart code logs through Flutter, as `flutter: fluttercheck: ...`). The GPS log has satellite counts and
-  accuracy only, no coordinates.
+  `gpscheck:`, `effectscheck:`, `pixelcheck:`, `scene:`, `fluttercheck:` on `/dev/console` and in NSLog. The Flutter
+  tab's console lines are the app's own (the engine started, a run, Run again); the checks' results are in
+  `fluttercheck.log`. (Its Dart code also prints them through Flutter's log, as `flutter: fluttercheck: ...`; on the
+  K40 port those lines do not reach the console.) The GPS log has satellite counts and accuracy only, no coordinates.
 - Once the Metal or Pixels tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
   Metal tests pass too and SpriteKit draws with Metal. If the GPU tab ran SKView / SCNView first, SpriteKit and
   SceneKit stay on OpenGL ES and the Metal tab skips them. To see what an ordinary app gets, reopen the app and run the
