@@ -40,8 +40,9 @@ void scene_run(NSDictionary<NSString *, NSString *> *query);
 /* systemcheck://scene/pattern[?seconds=N][&pattern=anim] (build 41): a fixed test pattern on the full-screen
    CAMetalLayer, BGRA8Unorm, a drawable a frame for N s (10; 0.5..600); anim: its counter band the drawable's number */
 void scene_pattern(NSDictionary<NSString *, NSString *> *query);
-/* systemcheck://flutter/run: the Flutter tab's run (its first in a launch, when the tab is first shown; later ones as
-   Run again: a new engine, the marks of earlier launches forgotten) */
+/* systemcheck://flutter/run: a Flutter tab run at every call, as its button starts one (the first in a launch: Run,
+   when the tab is first shown; then Run again: a new engine, the marks of earlier launches forgotten); one asked for
+   during a run starts when that run ends */
 void flutter_run(void);
 
 /*

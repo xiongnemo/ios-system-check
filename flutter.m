@@ -254,9 +254,11 @@ uncaught(NSException *exception)
 #pragma mark the screen
 
 @interface FlutterTabController : UIViewController
-- (void)runWhenShown;
+- (void)askedToRun;
 - (void)note:(NSString *)format, ... NS_FORMAT_FUNCTION(1, 2);
 @end
+
+#define TAKE_TRIES      20      /* a run asked for by URL waits for the tab on the screen: tried this often, 0.5 s apart */
 
 @implementation FlutterTabController {
 	UIView *_stage;                 /* where Flutter's view goes */
@@ -266,7 +268,9 @@ uncaught(NSException *exception)
 	id _engine, _channel;
 	NSDictionary<NSString *, NSString *> *_marks;
 	NSTimer *_wait;                 /* for the Dart program's first word */
-	BOOL _ran, _busy, _runWhenShown;
+	BOOL _ran, _busy;
+	BOOL _asked;                    /* a run asked for by systemcheck://flutter/run, not begun yet (one at most) */
+	BOOL _openedNow;                /* the tab's opening run began in this turn of the main thread */
 }
 
 - (instancetype)init
@@ -316,23 +320,63 @@ uncaught(NSException *exception)
 	_flutter.view.frame = _stage.bounds;
 }
 
-/* opened: the first run of this launch (and one asked for by systemcheck://flutter/run before the tab was shown) */
+/* opened: the first run of this launch (which is also the run of a systemcheck://flutter/run that opened the tab) */
 - (void)viewDidAppear:(BOOL)animated
 {
 	[super viewDidAppear:animated];
-	if (!_ran || _runWhenShown) {
-		_runWhenShown = NO;
+	if (!_ran && !_busy) {
+		_openedNow = YES;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			self->_openedNow = NO;
+		});
 		[self runButton];
+	} else {
+		[self takeAsked:0];
 	}
 }
 
-- (void)runWhenShown
+/*
+ * systemcheck://flutter/run: a run as the button starts one -- Run, or Run again (a new engine) once the tab has run --
+ * at every URL, the tab in front or not, a run finished or not: one asked for during a run starts when it ends (one,
+ * however many were asked for). Not inside the URL's delivery: the tab the URL brings to the front settles first (under
+ * More, the tab brought to the front again was off the screen for a moment then, and the run asked for never came,
+ * 2026-12-25), and the run begins once the tab is on the screen.
+ */
+- (void)askedToRun
 {
-	if (self.viewIfLoaded.window != nil) {
-		[self runButton];
-	} else {
-		_runWhenShown = YES;
+	if (_openedNow) {
+		/* (the URL opened the tab, and the tab's opening run has begun in this same turn: that is the run asked for) */
+		_openedNow = NO;
+		return;
 	}
+	_asked = YES;
+	if (_busy) {
+		say(@"systemcheck://flutter/run during a run: another starts when it ends");
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+		[self takeAsked:TAKE_TRIES];
+	});
+}
+
+/* the run asked for, if there is one and no run is going on, once the tab is on the screen: tried again 0.5 s later
+   `left` more times; after that it waits for the tab to appear */
+- (void)takeAsked:(int)left
+{
+	if (!_asked || _busy) {
+		return;
+	}
+	if (self.viewIfLoaded.window == nil) {
+		if (left > 0) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+				[self takeAsked:left - 1];
+			});
+		} else {
+			say(@"systemcheck://flutter/run: the tab is not on the screen; the run starts when it is");
+		}
+		return;
+	}
+	say(@"systemcheck://flutter/run: %@", _ran ? @"Run again" : @"Run");
+	[self runButton];
 }
 
 /* Run: the first in a launch keeps the marks of earlier launches; Run again forgets them */
@@ -344,6 +388,7 @@ uncaught(NSException *exception)
 		say(@"a run is going on: not started again");
 		return;
 	}
+	_asked = NO;            /* (whatever starts a run now is the run asked for) */
 	_ran = YES;
 	self.navigationItem.rightBarButtonItem.title = @"Run again";
 	[self run:again];
@@ -453,6 +498,12 @@ uncaught(NSException *exception)
 	[self line:[NSString stringWithFormat:@"done: %@", summary] color:nil];
 	_busy = NO;
 	self.navigationItem.rightBarButtonItem.enabled = YES;
+	if (_asked) {
+		/* (one asked for by URL during this run: it starts now, as Run again) */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+			[self takeAsked:TAKE_TRIES];
+		});
+	}
 }
 
 /* the engine runs and its Dart program has said nothing: the run ends as failed (it is taken if it speaks later) */
@@ -616,5 +667,5 @@ flutter_controller(void)
 void
 flutter_run(void)
 {
-	[(FlutterTabController *)flutter_controller() runWhenShown];
+	[(FlutterTabController *)flutter_controller() askedToRun];
 }
