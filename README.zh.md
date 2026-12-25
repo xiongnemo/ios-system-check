@@ -17,7 +17,7 @@
 | Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器；常量缓冲区绑在不是 64 的倍数的偏移上（两个着色阶段、常量下标和每个像素自己选的下标、两个命令缓冲区之间改写字节），精确比较；建在应用自己内存上的缓冲区（`newBufferWithBytesNoCopy`：GPU 读和写、建在这种缓冲区上的纹理、`didModifyRange`、只经参数缓冲区访问的缓冲区、释放回调何时调用、不对齐的内存被拒绝），精确比较，设备不给这种缓冲区时为 SKIP。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 | Scene | （1.7 新增） | 一个像游戏的 Metal 画面，全屏跑 30 秒：一列六节车厢的电车沿环线穿过城市（噪声生成的地形、320 栋实例化的楼房和程序生成的窗户、铁轨和枕木、电线杆和路灯、alpha 测试的树、天空、尘土和火花），全部由应用自己生成，不用任何游戏或商店的素材。一帧的结构照手机上 Unity URP 的一帧：compute 内核摆放粒子；4096 x 2048 的阴影图集（两级级联，Depth32Float，反向 Z）；屏幕 0.6 倍大小、4x MSAA 的不透明 pass（RG11B10Float + Depth32Float_Stencil8），着色器照 Unity 的 HLSLcc 的写法写（按运行时下标读局部数组、大量常量缓冲区读取、9 到 25 次纹理采样含 PCF 阴影比较、导数）；透明 pass（玻璃、模板测试的光晕、混合的粒子）和 MSAA resolve；bloom 链（向下 6 级再向上）；色调映射加 32^3 的 3D 纹理 LUT；FXAA 和放大；alpha 混合的四边形拼成的 UI；呈现到全屏的 CAMetalLayer。每部分都计时，第 120、600、1200 帧回读并算哈希（见下） |
 | Flutter | Flutter Check | （1.10）检查 Flutter 自己的渲染器——Impeller 走 Metal，Flutter 在 iPhone 上只有这一个——用的是 Flutter Check 的八项检查（它的 Dart 代码，来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)），跑在一个 Flutter 引擎里；这个引擎只为这一页带着，只在打开这一页时才启动：一个计时的动画画面、控件树回读、图形、图层、应用自己的片段着色器、模糊、经过 PNG 的图片、文字，都回读比对（见下） |
-| IR | （新） | （build 73）K40 移植的红外 LED——手机顶边的红外遥控发射管——经移植的驱动 `/dev/hakios-ir` 来测（启动参数 `ir=1`：只能探测和读状态；`ir=2`：还能发帧）：设备节点、两次探测和驱动的状态逐项核对（引擎的固件和 DMA 接口、采样时钟、时钟投票和引脚是否恢复原样、能不能穿过 SMMU），另有一个单独的按钮发一个很短的测试帧。没有这个节点（iPhone，或者移植没设 `ir=`）时每项都是 SKIP。还没在手机上跑过（见下） |
+| IR | （1.11 新增） | K40 移植的红外 LED——手机顶边的红外遥控发射管——经移植的驱动 `/dev/hakios-ir` 来测（启动参数 `ir=1`：只能探测和读状态；`ir=2`：还能发帧）：设备节点、两次探测和驱动的状态逐项核对（引擎的固件和 DMA 接口、采样时钟、时钟投票和引脚是否恢复原样、能不能穿过 SMMU），另有一个单独的按钮发一个很短的测试帧。没有这个节点（iPhone，或者移植设了 `ir=0`）时每项都是 SKIP。移植从 2026-12-25 起默认 `ir=2` |
 
 - 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels、Scene、IR 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）Flutter 页和 Flutter Check
@@ -325,8 +325,10 @@
   若干行 `note` 记驱动的数值（每次探测的 step，然后逐项的状态），每项一行（`PASS`、`FAIL` 或 `SKIP`、名字、细节，用制表符
   隔开），最后一行 `done`（`done<TAB>-<TAB>N pass, M fail, K skipped`）。每行也写到控制台，以 `ircheck:` 开头。
 
-  这一页还没在手机上跑过。K40 移植自己的探测（`irtool probe`，2026-12-25，`ir=1`）停在 step 1（`ok`）：固件 0x101（SPI），
-  DMA 接口开着，DFS 档位 0 的 19.2 MHz / 10，有空闲的 SMMU match 寄存器（10）和 context（9），时钟投票和引脚都恢复了原样。
+  手机上的结果（2026-12-25，K40 移植，`ir=2`）：Test flash 按了 17 次，每次都 PASS，引擎耗时 15,036 到 15,046 µs（ioctl
+  15.2 ms），用另一台手机的相机对着顶边看到了闪光；Run 6 项通过、0 失败、0 跳过，用的是移植默认的 `ir=2`（启动参数里没写
+  `ir=`）：两次探测都停在 step 1（`ok`），固件 0x101（SPI），DMA 接口开着，DFS 档位 0 的 19.2 MHz / 10，时钟投票和引脚都恢复
+  了原样，有空闲的 SMMU match 寄存器（10）和 context（9）。还没对电视试过。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
 - 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter|ir>[/run]` 切到那个
   标签页，带 `/run` 就开始测（Flutter 页第一次打开时自己开始，之后 `/run` 等于它的 Run again）。
