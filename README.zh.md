@@ -8,7 +8,7 @@
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
 | GPU | GPU Check | 把 iOS 游戏可能用到的图形能力逐项测一遍：OpenGL ES 1/2/3、纹理和压缩格式、扩展、上屏、GLKit、CADisplayLink、Core Image、Metal、SceneKit、SpriteKit。每项 PASS / FAIL / SKIP；把应用带崩或卡住的记 CRASHED / HUNG，以后跳过 |
-| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。从 1.8 起，Scene 页查出的每一类驱动 bug 也各有一个用例（`metal.sampler.index`、`metal.varying.matrix`、`metal.target.float`、`metal.sample.edge`、`metal.texture3d`、`metal.packed16`、`metal.gputime`，见下），答案都精确。从 1.9 起还有照 Yamanote Rush 和苹果地图画的东西设的用例、K40 移植版的 GPU 计数器（`gpu.supply`、`gpu.hangs`、`gpu.dropped`），以及那款游戏碰到的 GPU 卡死的前提条件（`metal.prog.overlap`，见下）。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
+| Metal | Metal Check | 应用能找到的 Metal：系统、GPU 内核服务、Metal 的设备发现、移植的驱动用到的私有部分。Metal 没有自己的设备时，由应用注册移植的驱动，再跑大约一百个小测试：命令队列、清屏、三角形、compute、纹理、混合、深度和模板、4x MSAA 及其 resolve、heap、function constant、blit、SIMD-group 和 quad 函数（shuffle-and-fill、rotate、ballot 和表决，按每个线程报告的宽度核对）、SIMD-group 矩阵（8x8 乘法、转置的读和写、半精度）、4x 下的采样点位置、原子操作、threadgroup 内存、遮挡查询、MetalPerformanceShaders 的图像内核、SpriteKit、SceneKit、MTKView。从 1.6 起还测一帧的开销（`metal.perf.*`，见下）：按一款 Unity 游戏的尺寸和格式（673 x 1458，4x MSAA 的 RG11B10Float + Depth32Float_Stencil8，100 次绘制）画一个场景 pass，一种着色器每个像素用 16 个局部数组（照 Unity 的 HLSLcc 写 D3D 可索引临时数组的写法），另一种是重的卡通风格着色器（32 次纹理采样，含 4x4 PCF 阴影；25 对 dfdx/dfdy），都计时并逐像素核对；只读模板的纹理视图（X32_Stencil8、Stencil8）、8 位和 16 位整数顶点格式读进 float（不归一化）、移植的翻译器每条路上的局部数组；另有只在要求时才跑的 30 秒这种帧（`metal.stress`）。大部分着色器来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)，一部分在手机上现编（1.6 新加的全是）。从 1.8 起，Scene 页查出的每一类驱动 bug 也各有一个用例（`metal.sampler.index`、`metal.varying.matrix`、`metal.target.float`、`metal.sample.edge`、`metal.texture3d`、`metal.packed16`、`metal.gputime`，见下），答案都精确。从 1.9 起还有照 Yamanote Rush 和苹果地图画的东西设的用例、K40 移植版的 GPU 计数器（`gpu.supply`、`gpu.hangs`、`gpu.dropped`），以及那款游戏碰到的 GPU 卡死的前提条件（`metal.prog.overlap`，见下）。从 1.9.1 起还测苹果地图那样的大块分配有没有地方放（`metal.mem.room`，见下）。不测 MapKit：它的地图数据要苹果的服务器（地图用 [Map](https://github.com/xiongnemo/ios-map) 测） |
 | Video | VideoCheck | 用 AVPlayer 和 AVPlayerLayer 循环播放内置的 6 秒测试视频（ffmpeg 的 testsrc2），报告播放器状态 |
 | Sensors | Sensor Check | 每个传感器和硬件输入实时显示：光线、距离、加速度计、陀螺仪、磁力计、气压、计步、指南针、定位、电池、麦克风、摄像头、蓝牙、方向、音量键、屏幕帧率、触摸、振动 |
 | Motion | Motion Test | 一部 3D 的手机跟着这台手机转（Core Motion 的姿态），下面是加速度计、陀螺仪、设备运动的数值 |
@@ -193,12 +193,12 @@
     道路的卫星图……），以及出错的行。2026-12-24 在手机上，移植版修复之前：A、B、C、D、E、H 出错，F（不读帧缓冲）和 G（单采样）正确，问题出在读取
     在分块里 resolve 的 4x 附件的帧缓冲。有了修复（2026-12-24 起在移植版的 alioth 分支里），八种做法全都正确；把它关掉
     （开机参数 `metal_fbread_samples=0`）后，同样这六种又会出错；地图的卫星视图在有修复时画得正确。
-- 从 1.9（build 67）起：
+- 从 1.9.1（build 67）起：
   - `metal.mem.room`（紧跟在 `metal.prog.overlap` 后面）照 Apple 地图要过的东西去要——每个 48 MB 的共享缓冲区，一次
     一个，直到手里有 32 个（1.5 GB），再要地图的 4x 深度纹理（1125x2436 Depth32Float_Stencil8，Private）——遇到第一个
     被拒绝的就 FAIL，并说出建成了几个，因为在 K40 移植版上，每个 Metal 缓冲区和纹理原来都建在内核里同一段放大块数据
     缓冲区的地址范围里（约 2 GB，所有应用、IOSurface 和内核自己的数据共用），开过几个 Metal 应用后就找不到够大的空当，
-    地图的请求被拒绝，画不出地图（移植版的修复，开机参数 `gpu_umem=1`，改把大缓冲区放在应用自己的内存里）；每个缓冲区
+    地图的请求被拒绝，画不出地图（移植版的修复 `gpu_umem`，2026-12-25 起在它的 alioth 分支里默认开，改把大缓冲区放在应用自己的内存里）；每个缓冲区
     建好时还要检查：新内存读出来是零，GPU 复制到的是 CPU 写的字，CPU 读得到 GPU 填的 64 KB（应用的内存上限留下的空间不够它要的全部、约 1.8 GB 时跳过：系统会在半路结束应用）。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
