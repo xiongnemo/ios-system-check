@@ -250,7 +250,8 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
     IOSurfaces and the kernel's own data), which after a few Metal apps had no hole big enough, so Maps' requests were
     refused and it drew no map (the port's fix, boot-arg `gpu_umem=1`, makes big buffers in the app's own memory
     instead); each buffer is also checked as it is made: new memory reads as zeros, the GPU's copies get the words the
-    CPU wrote, and the CPU reads the GPU's 64 KB fill.
+    CPU wrote, and the CPU reads the GPU's 64 KB fill (skipped where the app's memory limit leaves less than all of it
+    needs, about 1.8 GB: the system would end the app half way).
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

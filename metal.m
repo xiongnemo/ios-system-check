@@ -20238,6 +20238,7 @@ test_metal_prog_overlap(MetalTest *t)
  * 64 KB past the middle filled by a blit and read on the CPU, the words around it still zero. The texture: one pass
  * that clears depth to 0.5 and stencil to 0x5a, stored DontCare, must complete. All of it is let go before the case
  * returns. The app's footprint and its room before the memory limit are noted before and with everything held.
+ * Skipped where the app's memory limit leaves less than all of it needs (1.9.1 (69)).
  */
 #define ROOM_BUFFERS    32u
 #define ROOM_MB         48u
@@ -20355,8 +20356,21 @@ test_metal_mem_room(MetalTest *t)
 		[t skip:@"no device"];
 		return;
 	}
+	/*
+	 * (1.9.1 (69)) Where the app has a memory limit and it leaves less than all of it needs (the buffers, the texture's
+	 * ~55 MB and 256 MB besides), the system would end the app half way (jetsam): skipped. The K40 port sets no limit
+	 * for it (os_proc_available_memory: about 2^31 MB).
+	 */
+	const size_t room = os_proc_available_memory(), need = (size_t)ROOM_BUFFERS * ROOM_BYTES + ((size_t)320 << 20);
+
+	if (room < need) {
+		[t skip:@"the app's memory limit leaves %zu MB, and this case needs about %zu MB (%u buffers of %u MB, the 4x "
+		    "depth texture and room besides): the system would end the app before it was done", room >> 20, need >> 20,
+		    ROOM_BUFFERS, ROOM_MB];
+		return;
+	}
 	[t note:@"before: the app's footprint %llu MB, its room before the memory limit (os_proc_available_memory) %zu MB",
-	    room_footprint_mb(), os_proc_available_memory() >> 20];
+	    room_footprint_mb(), room >> 20];
 	began = CFAbsoluteTimeGetCurrent();
 	/* (everything made here, and the command buffers that hold on to it, let go at the pool's end) */
 	@autoreleasepool {
