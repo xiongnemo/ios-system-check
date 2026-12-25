@@ -1,4 +1,5 @@
-# SystemCheck.ipa on a macOS runner (Xcode's clang and SDK), kept as the run's artifact: on every push, and by hand.
+# SystemCheck.ipa on a macOS runner (Xcode's clang and SDK; the Flutter SDK for the Flutter tab's frameworks), kept as
+# the run's artifact: on every push, and by hand.
 # A tag v<version> (v1.0) also publishes it on the Releases page as SystemCheck-<version>.ipa.
 name: build
 on:
@@ -24,12 +25,36 @@ jobs:
       # (the light sensor's entitlement) only when ldid is on the PATH, and the runner has none. (Homebrew's "ldid" is
       # saurik's; "ldid-procursus" is ProcursusTeam's.)
       - run: brew install ldid-procursus
+      # the Flutter tab's engine and Dart program (flutter/build.sh: build/flutter/Flutter.framework, App.framework),
+      # built with the Flutter SDK of the version flutter/.fvmrc names
+      - name: Flutter SDK (the version flutter/.fvmrc names)
+        run: |
+          v=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["flutter"])' flutter/.fvmrc)
+          git clone --depth 1 -b "$v" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter precache --ios
+      - run: bash flutter/build.sh
       - run: bash build.sh
       # the entitlements the program carries, in the log; the job fails when the light sensor's is not among them
       - run: |
           e=$(ldid -e build/Payload/SystemCheck.app/SystemCheck)
           echo "$e"
           grep -q com.apple.private.hid.client.event-monitor <<< "$e"
+      # the Flutter tab's frameworks are in the app, signed; the program loads neither at launch (the tab dlopens
+      # Flutter.framework when it is opened); the job fails otherwise
+      - run: |
+          app=build/Payload/SystemCheck.app
+          for f in Flutter App; do
+            test -f "$app/Frameworks/$f.framework/$f"
+            codesign -dv "$app/Frameworks/$f.framework/$f" 2>&1 | grep -E '^(Identifier|Format|Signature)='
+          done
+          otool -L "$app/SystemCheck"
+          if otool -L "$app/SystemCheck" | grep -q -e Flutter.framework -e App.framework; then
+            echo "the program links Flutter: the application would load it at launch"
+            exit 1
+          fi
+          otool -l "$app/SystemCheck" | grep -A2 LC_RPATH
+          unzip -l build/SystemCheck.ipa | grep -E 'Frameworks/[^/]+\.framework/([^/]+|flutter_assets/NOTICES\.Z)$'
       - uses: actions/upload-artifact@v4
         with:
           name: SystemCheck-ipa

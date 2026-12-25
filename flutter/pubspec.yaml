@@ -1,0 +1,21 @@
+name: fluttercheck
+description: "System Check's Flutter tab: Flutter Check's checks -- Flutter's renderer drawing known pictures, read back and compared, and a moving scene timed -- as a Flutter module."
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/quarters.frag
+  # (a module: `flutter build ios-framework` builds only modules; the identifiers are its own throwaway host apps')
+  module:
+    androidX: true
+    androidPackage: com.anzupop.ios.systemcheck.flutter
+    iosBundleIdentifier: com.anzupop.ios.systemcheck.flutter

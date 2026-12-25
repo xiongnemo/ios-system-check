@@ -2,9 +2,11 @@
 // was GPU Check: every graphics capability a game may need, tested one at a time), Metal (Metal Check: what an
 // application finds of Metal), Video (a clip played through AVPlayer), Sensors (Sensor Check: every sensor and input,
 // live), Motion (Motion Test: a phone in 3D that turns as this one does) and Pixels (Metal's and Core Image's pixels
-// against references computed here), and Scene (a game-like Metal frame, timed pass by pass, its pictures hashed). On
-// an iPhone it is an ordinary application. Nothing runs by itself: a tab's Run button, or a URL from the computer --
-//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]
+// against references computed here), and Scene (a game-like Metal frame, timed pass by pass, its pictures hashed), and
+// Flutter (Flutter Check: Flutter's renderer, in Flutter's engine -- which only that tab loads, when it is opened). On
+// an iPhone it is an ordinary application. Nothing runs by itself (but Video and Flutter, when first opened): a tab's
+// Run button, or a URL from the computer --
+//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 //     systemcheck://metal/stress[?seconds=N]                     (the Metal tab's Stress button: ~30 s of heavy frames)
 //     systemcheck://metal/skinning                               (metal.compute.skinning.frame alone: may hang the GPU)
@@ -306,6 +308,8 @@ static const struct tab {
 	{ @"pixels", @"Pixels", @"square.grid.3x3", pixels_controller, YES, pixels_run },
 	/* (its /run takes a query: below) */
 	{ @"scene", @"Scene", @"tram", scene_controller, YES, NULL },
+	/* (its engine is loaded when the tab is opened: never brought to the front at launch, below) */
+	{ @"flutter", @"Flutter", @"paintbrush", flutter_controller, YES, flutter_run },
 };
 #define TAB_COUNT ((NSUInteger)(sizeof(tabs) / sizeof(tabs[0])))
 
@@ -321,6 +325,10 @@ static const struct tab {
 	NSMutableArray<UIViewController *> *controllers = [NSMutableArray array];
 	NSInteger last = [NSUserDefaults.standardUserDefaults integerForKey:@"tab"];
 
+	/* (not the Flutter tab, even when it was the last one in front: its engine would start with the application) */
+	if (last >= 0 && last < (NSInteger)TAB_COUNT && tabs[last].make == flutter_controller) {
+		last = 0;
+	}
 	for (NSUInteger i = 0; i < TAB_COUNT; i++) {
 		UIViewController *c = tabs[i].make();
 

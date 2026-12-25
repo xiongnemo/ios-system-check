@@ -12,6 +12,9 @@ UIViewController *gps_controller(void);         /* gps.m: the satellites, the fi
 UIViewController *effects_controller(void);     /* effects.m: backdrop blurs, springs, thumbnails, Metal -- timed */
 UIViewController *pixels_controller(void);      /* pixels.m: Metal's and Core Image's pixels against references */
 UIViewController *scene_controller(void);       /* scene.m: a game-like Metal scene, timed pass by pass, hashed */
+/* flutter.m: Flutter Check's checks in Flutter's engine -- a plain controller: the engine is loaded only when the tab
+   is opened (or at flutter_run), never by making the controller */
+UIViewController *flutter_controller(void);
 
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
@@ -37,6 +40,9 @@ void scene_run(NSDictionary<NSString *, NSString *> *query);
 /* systemcheck://scene/pattern[?seconds=N][&pattern=anim] (build 41): a fixed test pattern on the full-screen
    CAMetalLayer, BGRA8Unorm, a drawable a frame for N s (10; 0.5..600); anim: its counter band the drawable's number */
 void scene_pattern(NSDictionary<NSString *, NSString *> *query);
+/* systemcheck://flutter/run: the Flutter tab's run (its first in a launch, when the tab is first shown; later ones as
+   Run again: a new engine, the marks of earlier launches forgotten) */
+void flutter_run(void);
 
 /*
  * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,
