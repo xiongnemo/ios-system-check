@@ -3,7 +3,7 @@ English | [中文](README.zh.md)
 # System Check
 
 The checking apps written for [hakios-alioth](https://github.com/xiongnemo/hakios-alioth) -- iOS 16.5 on the Redmi
-K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on that port only.
+K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried on that port only.
 
 | Tab | Was | What it does |
 |---|---|---|
@@ -17,8 +17,9 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on 
 | Pixels | (new) | Pixel-by-pixel checks of what Metal draws, and of what Core Image draws through Metal, against references the app computes: about 60 Core Image filters and 3 CIKL kernels against Core Image's software renderer, or where that draws nothing against the filter's arithmetic done in the app (the filters whose formula is documented) or against Core Image on OpenGL ES (`vs GL`) (PSNR, or the largest error for blurs and resampling); every pixel format the device offers (upload, clear, draw, blend, nearest and linear sampling, generated mipmaps, blits, two compressed formats) against per-format arithmetic; the MetalPerformanceShaders image kernels against vImage; triangles, 4x MSAA, depth, stencil and 13 blend modes against a small rasteriser; constant buffers bound at offsets that are not multiples of 64 (both stages, a constant index and one each pixel picks, bytes rewritten between command buffers), exactly; buffers over the app's own memory (`newBufferWithBytesNoCopy`: GPU reads and writes, a texture over such a buffer, `didModifyRange`, a buffer reached only through an argument buffer, when the deallocator runs, misaligned memory refused), exactly, or SKIP where the device makes no such buffer. Each case logs its PSNR, largest error and NaN count; a failure leaves actual, reference and difference PNGs in Documents |
 | Scene | (new in 1.7) | One game-like Metal frame, full screen, for 30 seconds: a train of six cars on a loop line through a city (terrain from noise, 320 instanced buildings with procedural windows, rails and sleepers, poles and lamps, alpha-tested trees, a sky, dust and sparks), all made by the app -- no assets from any game or store. The frame is shaped like a Unity URP frame on a phone: particles placed by a compute kernel; a 4096 x 2048 shadow atlas (two cascades, Depth32Float, reversed Z); an opaque pass at 0.6 of the screen with 4x MSAA (RG11B10Float + Depth32Float_Stencil8), its shaders written the way Unity's HLSLcc writes them (local arrays read at run-time indices, many constant-buffer reads, 9 to 25 texture samples with PCF shadow compares, derivatives); a transparent pass (glass, stencil-tested glows, blended particles) and the MSAA resolve; a bloom chain (6 levels down and back up); tonemap with a 32^3 3D-texture LUT; FXAA with the upscale; a UI of alpha-blended quads; presented into a full-screen CAMetalLayer. Each part is timed, and frames 120, 600 and 1200 are read back and hashed (below) |
 | Flutter | Flutter Check | (1.10) Flutter's own renderer -- Impeller on Metal, the only one Flutter has on an iPhone -- checked by Flutter Check's eight checks (its Dart code, from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)) in a Flutter engine the app carries for this tab only and starts only when the tab is opened: a moving scene timed, the widget tree read back, shapes, layers, the app's own fragment shader, a blur, an image through PNG, and text, each read back and compared (below) |
+| IR | (new) | (build 73) The K40 port's infrared LED -- the IR blaster on the phone's top edge -- through the port's driver, `/dev/hakios-ir` (boot-arg `ir=1`: probe and status only; `ir=2`: frames too): the node, two probes and the driver's status, checked field by field (the engine's firmware and DMA interface, the sample clock, the clock vote and the pins put back, a way through the SMMU), and on a button of its own one short test frame. Without the node (an iPhone, or the port without `ir=`) every case is SKIP. Not yet run on the phone (below) |
 
-- Nothing runs on its own: GPU, Metal, Video, Effects, Pixels and Scene each have a Run button. If the last launch crashed in
+- Nothing runs on its own: GPU, Metal, Video, Effects, Pixels, Scene and IR each have a Run button. If the last launch crashed in
   the middle of a run, the first Run goes on after the test that crashed it; Run again starts over. (A Pixels case
   that runs for 90 seconds ends the app, to be skipped the same way.) The Flutter tab, like Flutter Check, runs when
   it is first opened (below); the app never reopens on it.
@@ -361,9 +362,62 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on 
   On the K40 port (2026-12-25, build 72, kit 1.14's kernel): three runs in one launch -- the tab opened, then
   `systemcheck://flutter/run`, then **Run again** tapped -- each 8 pass, 0 fail, 117-121 frames a second, each in a new
   engine. Flutter Check gave the same 8 pass on the same build of the port (build 71's run).
+- The **IR** tab (build 73) checks the K40 port's infrared LED through the port's driver, `/dev/hakios-ir`
+  ([hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s `bsd/dev/hakios.ir.c`, boot-arg `ir=N`). The LED
+  hangs on the data line of a SPI engine (serial engine 2 of QUP wrapper 0), and the driver sends a frame as a
+  1.92 MHz bit stream through the engine's own DMA. `ir=1` makes the node with probe and status only (frames
+  refused), `ir=2` sends as well. Without the boot-arg, and on an iPhone, there is no node, and every case is SKIP:
+  "no /dev/hakios-ir (not the K40 port, or boot-arg ir= not set)". The ioctls and structures are in `ir.h`, written
+  to match the port's `bsd/sys/hakios.ir.h` (branch `w25-ir`), with static asserts on the two structures' sizes
+  (2056 and 256 bytes) and on the three ioctl numbers.
+
+  **Run** (or `systemcheck://ir/run`) opens the node and asks the driver to PROBE twice, then reads its STATUS. A
+  probe votes the clocks on, reads the engine, the clock's presets and the SMMU, and withdraws the engine's clock
+  vote: it writes nothing to the engine, the pins or the SMMU, and nothing is lit. The page shows the status field by
+  field: the step and its name, the firmware and protocol, the FIFO and DMA interfaces, the clock's presets and the
+  preset and divider chosen, the clock vote and GPIO115-118 as found and after, and the SMMU's match register,
+  context and route. The cases:
+  - `ir.node`: `/dev/hakios-ir` is a character device and opens read-write. A node that is there but does not open
+    FAILs, and the other cases are SKIP.
+  - `ir.probe`: both probes end at step 1 (`ok`), and STATUS answers. Any other step FAILs with its name
+    (`bus clock`, `protocol`, `dma`, `busy`, `rate`, `engine clock`, `smmu`, `stuck`, ...).
+  - `ir.engine`: the engine's firmware is SPI (bits 15:8 of `firmware` are 1) and its own DMA interface is on
+    (`dma_on`): the two things a frame sent by DMA needs.
+  - `ir.rate`: the clock preset the driver chose (`preset`, `engine_hz`) is one of the presets it read
+    (`source_hz`), and `engine_hz` is exactly `divider` x 1.92 MHz x `oversampling`, with a divider from 1 to 0xfff.
+    The result also says whether it is the slowest preset that divides, which is the driver's rule.
+  - `ir.restore`: bit 12 of the clock vote (GCC 0x52008, serial engine 2's own clock) is back as found
+    (`clock_vote_after` against `clock_vote`), and GPIO115-118 are as found (`pins_after` against `pins`; after a
+    frame, a pin that was found lent out may be at rest instead, as the driver leaves it). The wrapper's bits 6-9,
+    which the driver sets and keeps on because the touch screen and Bluetooth use the same wrapper, are reported but
+    not judged.
+  - `ir.smmu`: stream 0x5a3 has a way through the SMMU: untranslated (the whole SMMU in bypass, or somebody's match
+    register passing the stream untranslated), or a free match register and a free context for the driver's own
+    (`smmu_slot`, `smmu_context`); once a frame has set it up, the route it took (`smmu_route`). A match register
+    that translates or faults the stream FAILs: the driver leaves it alone and sends nothing.
+
+  **Test flash** (top left, or `systemcheck://ir/flash`) is never part of Run. It sends one frame -- 38 kHz, 5000,
+  5000, 5000 µs: lit, dark, lit, about 15 ms -- then reads STATUS. The light is infrared, so the eye does not see
+  it: look at the phone's top edge through another phone's camera. `ir.flash` passes when the frame counter went up
+  by one, the error counter did not, and the driver's `elapsed_us` is from 14,500 to 25,000 µs. The frame is 900
+  words of 32 bits (28,790 samples), which take 15,000 µs at 1.92 MHz, and the time runs from the DMA's start until
+  the driver sees the engine idle: a shorter time means the engine ran fast or stopped early. The driver sleeps
+  through all but the last 2 ms, so up to 10 ms of late wake-up is allowed (the driver's own limit is 65 ms). With
+  `ir=1` the driver refuses frames with `EPERM` before it touches anything: `ir.flash` is SKIP, "frames need
+  boot-arg ir=2". Any other error FAILs with its errno and the driver's step.
+
+  The results are on the page and in `Documents/ircheck.log` (appended), in Flutter Check's format: a `run` line
+  (Run or Test flash), `note` lines with the driver's numbers (each probe's step, then the status field by field),
+  one line per case (`PASS`, `FAIL` or `SKIP`, the name, the details, separated by tabs), then `done`
+  (`done<TAB>-<TAB>N pass, M fail, K skipped`). Each is also a console line, `ircheck: ...`.
+
+  The tab has not yet run on the phone. The K40 port's own probe (`irtool probe`, 2026-12-25, `ir=1`) found step 1
+  (`ok`): firmware 0x101 (SPI), the DMA interface on, 19.2 MHz / 10 from DFS preset 0, a free SMMU match register
+  (10) and context (9), and the clock vote and the pins put back as found.
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
-- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` opens that
-  tab, `/run` starts it (the Flutter tab starts when it is first opened; after that `/run` is its Run again).
+- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter|ir>[/run]` opens
+  that tab, `/run` starts it (the Flutter tab starts when it is first opened; after that `/run` is its Run again).
+  `systemcheck://ir/flash` is the IR tab's Test flash (one 38 kHz frame, about 15 ms; frames need boot-arg `ir=2`).
   `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://metal/skinning` runs
   `metal.compute.skinning.frame` alone (it may hang the GPU). `systemcheck://scene/pattern` is the
   test pattern above. `systemcheck://effects/photos` adds
@@ -373,18 +427,20 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on 
   when it has settled, then holds it 2 seconds (`&hold=SECONDS` for longer). The two camera scenarios have no fixed
   picture and are skipped.
 - Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log`,
-  `scene.log`, `fluttercheck.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`,
-  `gpscheck:`, `effectscheck:`, `pixelcheck:`, `scene:`, `fluttercheck:` on `/dev/console` and in NSLog. The Flutter
-  tab's console lines are the app's own (the engine started, a run, Run again); the checks' results are in
-  `fluttercheck.log`. (Its Dart code also prints them through Flutter's log, as `flutter: fluttercheck: ...`; on the
-  K40 port those lines do not reach the console.) The GPS log has satellite counts and accuracy only, no coordinates.
+  `scene.log`, `fluttercheck.log`, `ircheck.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`,
+  `videocheck:`, `gpscheck:`, `effectscheck:`, `pixelcheck:`, `scene:`, `fluttercheck:`, `ircheck:` on `/dev/console`
+  and in NSLog. The Flutter tab's console lines are the app's own (the engine started, a run, Run again); the checks'
+  results are in `fluttercheck.log`. (Its Dart code also prints them through Flutter's log, as
+  `flutter: fluttercheck: ...`; on the K40 port those lines do not reach the console.) The GPS log has satellite
+  counts and accuracy only, no coordinates.
 - Once the Metal or Pixels tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
   Metal tests pass too and SpriteKit draws with Metal. If the GPU tab ran SKView / SCNView first, SpriteKit and
   SceneKit stay on OpenGL ES and the Metal tab skips them. To see what an ordinary app gets, reopen the app and run the
   GPU tab first.
 
 Bundle ID `com.anzupop.ios.systemcheck`; iOS 15.0 or later, iPhone, portrait. Objective-C and the system's frameworks,
-one `.m` file per tab; the Flutter tab adds Flutter's engine and its Dart code (`flutter/`).
+one `.m` file per tab (the IR tab's driver interface in `ir.h`); the Flutter tab adds Flutter's engine and its Dart
+code (`flutter/`).
 
 ## Install
 

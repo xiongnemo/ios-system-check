@@ -3,7 +3,7 @@
 # System Check
 
 把给 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth)（Redmi K40 / POCO F3 / 小米 Mi 11X 上的 iOS 16.5）写的
-几个检测应用合成一个：一个 App，十个标签页。目前只在这个移植上试过。
+几个检测应用合成一个：一个 App，十一个标签页。目前只在这个移植上试过。
 
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
@@ -17,8 +17,9 @@
 | Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器；常量缓冲区绑在不是 64 的倍数的偏移上（两个着色阶段、常量下标和每个像素自己选的下标、两个命令缓冲区之间改写字节），精确比较；建在应用自己内存上的缓冲区（`newBufferWithBytesNoCopy`：GPU 读和写、建在这种缓冲区上的纹理、`didModifyRange`、只经参数缓冲区访问的缓冲区、释放回调何时调用、不对齐的内存被拒绝），精确比较，设备不给这种缓冲区时为 SKIP。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 | Scene | （1.7 新增） | 一个像游戏的 Metal 画面，全屏跑 30 秒：一列六节车厢的电车沿环线穿过城市（噪声生成的地形、320 栋实例化的楼房和程序生成的窗户、铁轨和枕木、电线杆和路灯、alpha 测试的树、天空、尘土和火花），全部由应用自己生成，不用任何游戏或商店的素材。一帧的结构照手机上 Unity URP 的一帧：compute 内核摆放粒子；4096 x 2048 的阴影图集（两级级联，Depth32Float，反向 Z）；屏幕 0.6 倍大小、4x MSAA 的不透明 pass（RG11B10Float + Depth32Float_Stencil8），着色器照 Unity 的 HLSLcc 的写法写（按运行时下标读局部数组、大量常量缓冲区读取、9 到 25 次纹理采样含 PCF 阴影比较、导数）；透明 pass（玻璃、模板测试的光晕、混合的粒子）和 MSAA resolve；bloom 链（向下 6 级再向上）；色调映射加 32^3 的 3D 纹理 LUT；FXAA 和放大；alpha 混合的四边形拼成的 UI；呈现到全屏的 CAMetalLayer。每部分都计时，第 120、600、1200 帧回读并算哈希（见下） |
 | Flutter | Flutter Check | （1.10）检查 Flutter 自己的渲染器——Impeller 走 Metal，Flutter 在 iPhone 上只有这一个——用的是 Flutter Check 的八项检查（它的 Dart 代码，来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)），跑在一个 Flutter 引擎里；这个引擎只为这一页带着，只在打开这一页时才启动：一个计时的动画画面、控件树回读、图形、图层、应用自己的片段着色器、模糊、经过 PNG 的图片、文字，都回读比对（见下） |
+| IR | （新） | （build 73）K40 移植的红外 LED——手机顶边的红外遥控发射管——经移植的驱动 `/dev/hakios-ir` 来测（启动参数 `ir=1`：只能探测和读状态；`ir=2`：还能发帧）：设备节点、两次探测和驱动的状态逐项核对（引擎的固件和 DMA 接口、采样时钟、时钟投票和引脚是否恢复原样、能不能穿过 SMMU），另有一个单独的按钮发一个很短的测试帧。没有这个节点（iPhone，或者移植没设 `ir=`）时每项都是 SKIP。还没在手机上跑过（见下） |
 
-- 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels、Scene 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
+- 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels、Scene、IR 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
   那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）Flutter 页和 Flutter Check
   一样，第一次打开就开始跑（见下）；App 重新打开时不会停在这一页。
 - Metal 页的 `metal.perf.*` 既看像素也看时间。每个 pass 先跑一帧不计时，再跑 7 帧，每帧一个命令缓冲区；时间取 GPU
@@ -287,9 +288,49 @@
   在 K40 移植上（2026-12-25，build 72，kit 1.14 的内核）：一次启动里跑了三轮——打开这一页、`systemcheck://flutter/run`、
   点 **Run again**——每轮都是 8 项通过、0 项失败，每秒 117-121 帧，每轮都是新的引擎。同一版移植上 Flutter Check 也是 8 项通过
   （build 71 那次）。
+- **IR** 页（build 73）经移植的驱动 `/dev/hakios-ir`（[hakios-alioth](https://github.com/xiongnemo/hakios-alioth) 的
+  `bsd/dev/hakios.ir.c`，启动参数 `ir=N`）检查 K40 移植的红外 LED。这颗 LED 挂在一个 SPI 引擎（QUP wrapper 0 的
+  serial engine 2）的数据线上，驱动把一帧变成 1.92 MHz 的比特流，用引擎自己的 DMA 发出去。`ir=1` 生成这个节点，只能探测
+  和读状态（拒绝发帧），`ir=2` 还能发帧。没有这个启动参数时、以及在 iPhone 上，没有这个节点，每项都是 SKIP：
+  “no /dev/hakios-ir (not the K40 port, or boot-arg ir= not set)”。ioctl 和结构体在 `ir.h` 里，照移植的
+  `bsd/sys/hakios.ir.h`（`w25-ir` 分支）写成，用静态断言核对两个结构体的大小（2056 和 256 字节）和三个 ioctl 编号。
+
+  **Run**（或 `systemcheck://ir/run`）打开节点，让驱动探测（PROBE）两次，再读它的状态（STATUS）。探测会投票打开时钟，
+  读引擎、时钟的预设档位和 SMMU，再撤回引擎的时钟投票：不往引擎、引脚和 SMMU 写任何东西，也不发光。页面上逐项显示状态：
+  step 和它的名字、固件和协议、FIFO 和 DMA 接口、时钟的预设档位和选中的档位与分频、时钟投票和 GPIO115-118 原来的值和之后
+  的值、SMMU 的 match 寄存器、context 和路径。各项：
+  - `ir.node`：`/dev/hakios-ir` 是字符设备，能以读写方式打开。节点在但打不开为 FAIL，其余各项为 SKIP。
+  - `ir.probe`：两次探测都停在 step 1（`ok`），且 STATUS 有回应。别的 step 为 FAIL，并写出它的名字
+    （`bus clock`、`protocol`、`dma`、`busy`、`rate`、`engine clock`、`smmu`、`stuck` 等）。
+  - `ir.engine`：引擎的固件是 SPI（`firmware` 的 15:8 位为 1），而且它自己的 DMA 接口是开的（`dma_on`）：用 DMA 发帧
+    要的就是这两样。
+  - `ir.rate`：驱动选的时钟档位（`preset`、`engine_hz`）是它读到的档位之一（`source_hz`），而且 `engine_hz` 恰好等于
+    `divider` x 1.92 MHz x `oversampling`，分频在 1 到 0xfff 之间。结果里也写出它是不是能整除的档位里最慢的一个
+    （这是驱动的规则）。
+  - `ir.restore`：时钟投票（GCC 0x52008）的第 12 位（serial engine 2 自己的时钟）恢复原样（`clock_vote_after` 对照
+    `clock_vote`），GPIO115-118 也是原样（`pins_after` 对照 `pins`；发过帧以后，原来被借作别用的引脚也可以是驱动留下的
+    静止状态）。wrapper 的 6-9 位由驱动打开并保持（触摸屏和蓝牙用的是同一个 wrapper），只报告，不判定。
+  - `ir.smmu`：流 0x5a3 能穿过 SMMU：不经转换（整个 SMMU 旁路，或者别人的 match 寄存器让这个流不经转换通过），或者有一个
+    空闲的 match 寄存器和一个空闲的 context 给驱动自己用（`smmu_slot`、`smmu_context`）；发过帧以后看它走的路径
+    （`smmu_route`）。有 match 寄存器对这个流做转换或报错时为 FAIL：驱动不碰它，也不发帧。
+
+  **Test flash**（左上角，或 `systemcheck://ir/flash`）不属于 Run。它发一帧——38 kHz，5000、5000、5000 µs：亮、灭、亮，
+  约 15 ms——再读 STATUS。红外光肉眼看不见：用另一部手机的摄像头对着这部手机的顶边看。帧计数加 1、错误计数没有增加、驱动的
+  `elapsed_us` 在 14,500 到 25,000 µs 之间，`ir.flash` 就通过。这一帧是 900 个 32 位字（28,790 个采样），按 1.92 MHz
+  发要 15,000 µs；计时从 DMA 开始到驱动看到引擎空闲：比这短说明引擎跑快了或者提前停了。驱动在最后 2 ms 之前都在睡眠，所以
+  允许最多 10 ms 的晚醒（驱动自己的上限是 65 ms）。`ir=1` 时驱动在碰任何硬件之前就用 `EPERM` 拒绝发帧：`ir.flash` 为
+  SKIP，“frames need boot-arg ir=2”。别的错误为 FAIL，并写出 errno 和驱动的 step。
+
+  结果显示在页面上，也写进 `Documents/ircheck.log`（追加），格式和 Flutter Check 一样：一行 `run`（Run 或 Test flash），
+  若干行 `note` 记驱动的数值（每次探测的 step，然后逐项的状态），每项一行（`PASS`、`FAIL` 或 `SKIP`、名字、细节，用制表符
+  隔开），最后一行 `done`（`done<TAB>-<TAB>N pass, M fail, K skipped`）。每行也写到控制台，以 `ircheck:` 开头。
+
+  这一页还没在手机上跑过。K40 移植自己的探测（`irtool probe`，2026-12-25，`ir=1`）停在 step 1（`ok`）：固件 0x101（SPI），
+  DMA 接口开着，DFS 档位 0 的 19.2 MHz / 10，有空闲的 SMMU match 寄存器（10）和 context（9），时钟投票和引脚都恢复了原样。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
-- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` 切到那个标签页，
-  带 `/run` 就开始测（Flutter 页第一次打开时自己开始，之后 `/run` 等于它的 Run again）。
+- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter|ir>[/run]` 切到那个
+  标签页，带 `/run` 就开始测（Flutter 页第一次打开时自己开始，之后 `/run` 等于它的 Run again）。
+  `systemcheck://ir/flash` 等于按 IR 页的 Test flash（一个 38 kHz 的帧，约 15 ms；发帧要启动参数 `ir=2`）。
   `systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://metal/skinning` 单独运行
   `metal.compute.skinning.frame`（可能让 GPU 卡死）。`systemcheck://scene/pattern` 是上面的
   测试图。`systemcheck://effects/photos` 往相册里加
@@ -298,15 +339,17 @@
   固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒
   （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
 - 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`、
-  `scene.log`、`fluttercheck.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、
-  `videocheck:`、`gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:`、`fluttercheck:` 开头的行。Flutter 页在控制台上的行是
+  `scene.log`、`fluttercheck.log`、`ircheck.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、
+  `metalcheck:`、`videocheck:`、`gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:`、`fluttercheck:`、`ircheck:`
+  开头的行。Flutter 页在控制台上的行是
   App 自己写的（引擎启动、开始一轮、Run again），各项结果在 `fluttercheck.log` 里。（它的 Dart 代码也经 Flutter 的日志输出
   结果，是 `flutter: fluttercheck: ...`；在 K40 移植上这些行到不了控制台。）GPS 的记录只有卫星数和精度，不写坐标。
 - Metal 页或 Pixels 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
   反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
   要看普通应用拿到的结果，就重开 App、先跑 GPU 页。
 
-包名 `com.anzupop.ios.systemcheck`；最低 iOS 15.0，iPhone，竖屏。用 Objective-C 和系统框架，每个标签页一个 `.m` 文件；
+包名 `com.anzupop.ios.systemcheck`；最低 iOS 15.0，iPhone，竖屏。用 Objective-C 和系统框架，每个标签页一个 `.m` 文件
+（IR 页的驱动接口在 `ir.h` 里）；
 Flutter 页另外带 Flutter 的引擎和它的 Dart 代码（`flutter/`）。
 
 ## 安装
