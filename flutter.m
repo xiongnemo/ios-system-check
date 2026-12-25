@@ -497,8 +497,11 @@ uncaught(NSException *exception)
 	if (![project instancesRespondToSelector:@selector(initWithPrecompiledDartBundle:)] ||
 	    ![engine instancesRespondToSelector:@selector(initWithName:project:allowHeadlessExecution:)] ||
 	    ![engine instancesRespondToSelector:@selector(runWithEntrypoint:)] ||
+	    ![engine instancesRespondToSelector:@selector(binaryMessenger)] ||
+	    ![engine instancesRespondToSelector:@selector(destroyContext)] ||
 	    ![view instancesRespondToSelector:@selector(initWithEngine:nibName:bundle:)] ||
-	    ![channel respondsToSelector:@selector(methodChannelWithName:binaryMessenger:)]) {
+	    ![channel respondsToSelector:@selector(methodChannelWithName:binaryMessenger:)] ||
+	    ![channel instancesRespondToSelector:@selector(setMethodCallHandler:)]) {
 		return @"Flutter.framework's classes lack a method this tab calls";
 	}
 	@try {

@@ -3,7 +3,7 @@ English | [中文](README.zh.md)
 # System Check
 
 The checking apps written for [hakios-alioth](https://github.com/xiongnemo/hakios-alioth) -- iOS 16.5 on the Redmi
-K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on that port only.
+K40 / POCO F3 / Xiaomi Mi 11X -- in one app with ten tabs. It has been tried on that port only.
 
 | Tab | Was | What it does |
 |---|---|---|
@@ -16,10 +16,12 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
 | Effects | (new) | The "frosted glass" of apps such as Telegram on iOS 16, one piece at a time, each run for 10 seconds over moving content: frame rate, late frames, the slowest frame. UIVisualEffectView, CABackdropLayer blurs, colour matrix and variable blur, glass capsules, a spring panel, scrolling thumbnails, the camera's live picture, and the app's own Metal glass shader to compare. Written from public facts, with no Telegram code. The same scenarios can also be shown frozen, one still picture each, for screenshots (see the URLs below) |
 | Pixels | (new) | Pixel-by-pixel checks of what Metal draws, and of what Core Image draws through Metal, against references the app computes: about 60 Core Image filters and 3 CIKL kernels against Core Image's software renderer, or where that draws nothing against the filter's arithmetic done in the app (the filters whose formula is documented) or against Core Image on OpenGL ES (`vs GL`) (PSNR, or the largest error for blurs and resampling); every pixel format the device offers (upload, clear, draw, blend, nearest and linear sampling, generated mipmaps, blits, two compressed formats) against per-format arithmetic; the MetalPerformanceShaders image kernels against vImage; triangles, 4x MSAA, depth, stencil and 13 blend modes against a small rasteriser; constant buffers bound at offsets that are not multiples of 64 (both stages, a constant index and one each pixel picks, bytes rewritten between command buffers), exactly; buffers over the app's own memory (`newBufferWithBytesNoCopy`: GPU reads and writes, a texture over such a buffer, `didModifyRange`, a buffer reached only through an argument buffer, when the deallocator runs, misaligned memory refused), exactly, or SKIP where the device makes no such buffer. Each case logs its PSNR, largest error and NaN count; a failure leaves actual, reference and difference PNGs in Documents |
 | Scene | (new in 1.7) | One game-like Metal frame, full screen, for 30 seconds: a train of six cars on a loop line through a city (terrain from noise, 320 instanced buildings with procedural windows, rails and sleepers, poles and lamps, alpha-tested trees, a sky, dust and sparks), all made by the app -- no assets from any game or store. The frame is shaped like a Unity URP frame on a phone: particles placed by a compute kernel; a 4096 x 2048 shadow atlas (two cascades, Depth32Float, reversed Z); an opaque pass at 0.6 of the screen with 4x MSAA (RG11B10Float + Depth32Float_Stencil8), its shaders written the way Unity's HLSLcc writes them (local arrays read at run-time indices, many constant-buffer reads, 9 to 25 texture samples with PCF shadow compares, derivatives); a transparent pass (glass, stencil-tested glows, blended particles) and the MSAA resolve; a bloom chain (6 levels down and back up); tonemap with a 32^3 3D-texture LUT; FXAA with the upscale; a UI of alpha-blended quads; presented into a full-screen CAMetalLayer. Each part is timed, and frames 120, 600 and 1200 are read back and hashed (below) |
+| Flutter | Flutter Check | (1.10) Flutter's own renderer -- Impeller on Metal, the only one Flutter has on an iPhone -- checked by Flutter Check's eight checks (its Dart code, from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)) in a Flutter engine the app carries for this tab only and starts only when the tab is opened: a moving scene timed, the widget tree read back, shapes, layers, the app's own fragment shader, a blur, an image through PNG, and text, each read back and compared (below) |
 
 - Nothing runs on its own: GPU, Metal, Video, Effects, Pixels and Scene each have a Run button. If the last launch crashed in
   the middle of a run, the first Run goes on after the test that crashed it; Run again starts over. (A Pixels case
-  that runs for 90 seconds ends the app, to be skipped the same way.)
+  that runs for 90 seconds ends the app, to be skipped the same way.) The Flutter tab, like Flutter Check, runs when
+  it is first opened (below); the app never reopens on it.
 - The Metal tab's `metal.perf.*` cases are judged on time as well as on pixels. Each pass is 7 frames after one that is
   not timed, each its own command buffer; the time is the GPU's (`GPUStartTime` to `GPUEndTime`), the median. They
   fail when:
@@ -326,9 +328,39 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   0's bytes (B, G, R, A per pixel, rows of 4W bytes), the time the first drawable was committed, and at the end how
   many drawables were presented and the last value of the counter. The formulas are also in `scene.m`
   (`pattern_pixel`).
+- The **Flutter** tab (1.10) runs the checks of [Flutter Check](https://github.com/xiongnemo/ios-alioth-devtools#flutter-check)
+  (its `main.dart`, in `flutter/`) in Flutter's engine. The engine (`Flutter.framework`) and the Dart program
+  (`App.framework`: the Dart code compiled ahead of time, with its shader) are in the app's `Frameworks` folder, but the
+  program does not link them: the tab loads the engine (`dlopen`) and starts it only when the tab is opened or with
+  `systemcheck://flutter/run` -- never at launch, never for another tab. Before that it gets the Metal device the way
+  the Pixels and Scene tabs do (registering the port's driver if Metal has none); without one it does not start the
+  engine, which stops an app that has no Metal device, and the result is `FAIL engine`. It runs when the tab is first
+  opened; **Run again** starts a new engine. The checks:
+  - `frames`: a moving scene for 5 seconds, frames per second and raster time from Flutter's FrameTiming (FAIL under
+    20 frames a second)
+  - `tree`: the widget tree read back (`RenderRepaintBoundary.toImage`): stripes, the right half under a
+    `BackdropFilter` blur
+  - `shapes`, `layers`: rectangles, a circle, a clip path, a linear gradient and a translucent layer, drawn into
+    off-screen pictures and compared pixel by pixel
+  - `shader`: the app's own fragment shader (`flutter/shaders/quarters.frag`, compiled by impellerc at build time), four
+    colours in four quarters, to check orientation
+  - `blur`: whether a Gaussian blur's edge goes from dark to light
+  - `image`: a small pixel image drawn enlarged, then PNG-encoded, decoded and read back
+  - `text`: Latin and Chinese text in the system font, with dark strokes and anti-aliased edges
+
+  The results are on Flutter's page, in a list of the tab's own under it, and in `Documents/fluttercheck.log` in
+  Flutter Check's format: a `run` line, one line per check (`PASS` or `FAIL`, the name, the details, separated by
+  tabs), then `done` (`done<TAB>-<TAB>N pass, M fail`). When no check could run -- no Metal device, no engine in the
+  app, the engine did not start, or its Dart program said nothing for 30 seconds -- the tab writes the log itself, with
+  one line named `engine`. A check that takes the app down gets a `CRASHED` line in the log on the way down; the first
+  run of a later launch reports it as `CRASHED` again without running it (and `done` adds `, K crashed`), so the other
+  checks still give their results, until **Run again** -- as on the Pixels tab. The check running is kept in
+  `Documents/fluttercheck.state`, written before it starts, so one during which the app was ended from outside is
+  marked the same way. The engine starting counts as a check here (`engine`).
 - Sensors, Motion and GPS turn their sensors on only while their tab is in front.
-- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` opens that tab,
-  `/run` starts it. `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://metal/skinning` runs
+- From a computer: `systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` opens that
+  tab, `/run` starts it (the Flutter tab starts when it is first opened; after that `/run` is its Run again).
+  `systemcheck://metal/stress` is the Metal tab's Stress button. `systemcheck://metal/skinning` runs
   `metal.compute.skinning.frame` alone (it may hang the GPU). `systemcheck://scene/pattern` is the
   test pattern above. `systemcheck://effects/photos` adds
   60 numbered test pictures to Photos.
@@ -337,16 +369,17 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with nine tabs. It has been tried on
   when it has settled, then holds it 2 seconds (`&hold=SECONDS` for longer). The two camera scenarios have no fixed
   picture and are skipped.
 - Logs: `Documents/gpucheck.log`, `metalcheck.log`, `gpscheck.log`, `effectscheck.log`, `pixelcheck.log`,
-  `scene.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`, `gpscheck:`,
-  `effectscheck:`, `pixelcheck:`, `scene:` on `/dev/console` and in NSLog. The GPS log has satellite counts and
+  `scene.log`, `fluttercheck.log` (file sharing is on), and lines starting `gpucheck:`, `metalcheck:`, `videocheck:`,
+  `gpscheck:`, `effectscheck:`, `pixelcheck:`, `scene:`, `fluttercheck:` on `/dev/console` and in NSLog (the Flutter
+  tab's Dart code logs through Flutter, as `flutter: fluttercheck: ...`). The GPS log has satellite counts and
   accuracy only, no coordinates.
 - Once the Metal or Pixels tab has registered the port's driver (for the whole process; it cannot be undone), the GPU tab's
   Metal tests pass too and SpriteKit draws with Metal. If the GPU tab ran SKView / SCNView first, SpriteKit and
   SceneKit stay on OpenGL ES and the Metal tab skips them. To see what an ordinary app gets, reopen the app and run the
   GPU tab first.
 
-Bundle ID `com.anzupop.ios.systemcheck`; iOS 15.0 or later, iPhone, portrait. Objective-C and the system's frameworks
-only, one `.m` file per tab.
+Bundle ID `com.anzupop.ios.systemcheck`; iOS 15.0 or later, iPhone, portrait. Objective-C and the system's frameworks,
+one `.m` file per tab; the Flutter tab adds Flutter's engine and its Dart code (`flutter/`).
 
 ## Install
 
@@ -366,6 +399,7 @@ Releases hold the last tagged version; `main` may have more tests.
 ## Build
 
 ```sh
+bash flutter/build.sh                                        # the Flutter tab's frameworks (macOS, Xcode, Flutter)
 ./build.sh                                                   # macOS with Xcode (what GitHub Actions runs)
 CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # a clang that targets iOS and links with ld64, an iPhoneOS SDK
 ```
@@ -385,7 +419,19 @@ on Windows 10 with hakios-alioth's toolchain (`xnu-clang` after `source xnu-env.
 - The icon is drawn by `mkicon.py` (plain Python).
 - The Metal sources the app compiles on the phone are checked in GitHub Actions too: `mslcheck.py` takes them out of
   the `.m` files and compiles each with Xcode's Metal compiler for iOS 16.
+- The Flutter tab's `Flutter.framework` and `App.framework` are made by `flutter/build.sh`: `flutter/` is a Flutter
+  module (`pubspec.yaml`, `lib/main.dart`, the shader) built with `flutter build ios-framework` (release) into
+  `build/flutter/`, with the Flutter version `flutter/.fvmrc` names (3.50.2); GitHub Actions clones that version.
+  `build.sh` copies them into the app's `Frameworks` (`FLUTTER_FRAMEWORKS=DIR` takes them from elsewhere), without
+  their headers, and signs them with ldid as it signs the program. The program does not link them; it has an rpath to
+  `Frameworks`. Without them (no macOS or no Flutter, as in the WSL build) the app is built all the same and the
+  Flutter tab writes `FAIL engine` (no Flutter.framework in the app). GitHub Actions fails the build unless both
+  frameworks are in the app, signed, and the program does not link them.
 
 ## Licence
 
-MIT (`LICENSE`). The test video is ffmpeg's `testsrc2` pattern.
+MIT (`LICENSE`). The test video is ffmpeg's `testsrc2` pattern. The Flutter tab's Dart code (`flutter/lib/main.dart`)
+and shader are Flutter Check's, from [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools) (MIT).
+`SystemCheck.ipa` holds Flutter's engine and framework (`Flutter.framework`, and Flutter's Dart framework compiled into
+`App.framework`), under Flutter's BSD-3-Clause licence and the notices it ships (in the app:
+`Frameworks/App.framework/flutter_assets/NOTICES.Z`).

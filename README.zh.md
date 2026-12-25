@@ -3,7 +3,7 @@
 # System Check
 
 把给 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth)（Redmi K40 / POCO F3 / 小米 Mi 11X 上的 iOS 16.5）写的
-几个检测应用合成一个：一个 App，九个标签页。目前只在这个移植上试过。
+几个检测应用合成一个：一个 App，十个标签页。目前只在这个移植上试过。
 
 | 标签 | 原来的应用 | 做什么 |
 |---|---|---|
@@ -16,9 +16,11 @@
 | Effects | （新） | Telegram 一类应用在 iOS 16 上的“毛玻璃”拆成单项，每项在移动的内容上跑 10 秒：帧率、迟到的帧、最慢的一帧。有 UIVisualEffectView、CABackdropLayer 的模糊、colorMatrix 和 variableBlur、玻璃胶囊、弹簧面板、缩略图滚动、摄像头实时画面，最后是应用自己用 Metal 画的玻璃着色器作对比。照公开的事实自己写的，没有 Telegram 的代码。这些场景也可以定格显示，每个一张静止画面，供截图（见下面的 URL） |
 | Pixels | （新） | 逐像素检查 Metal 画的、以及 Core Image 经 Metal 画的，对照应用自己算出的参考：大约 60 个 Core Image 滤镜和 3 个 CIKL 内核对照 Core Image 的软件渲染器，软件渲染器什么都不画时对照应用自己算的滤镜算术（公式有文档的那些滤镜）或 OpenGL ES 上的 Core Image（`vs GL`）（看 PSNR，模糊和重采样看最大误差）；设备提供的每种像素格式（上传、清屏、绘制、混合、最近点和线性采样、生成 mipmap、blit、两种压缩格式）对照逐格式的算术；MetalPerformanceShaders 的图像内核对照 vImage；三角形、4x MSAA、深度、模板和 13 种混合模式对照一个小光栅化器；常量缓冲区绑在不是 64 的倍数的偏移上（两个着色阶段、常量下标和每个像素自己选的下标、两个命令缓冲区之间改写字节），精确比较；建在应用自己内存上的缓冲区（`newBufferWithBytesNoCopy`：GPU 读和写、建在这种缓冲区上的纹理、`didModifyRange`、只经参数缓冲区访问的缓冲区、释放回调何时调用、不对齐的内存被拒绝），精确比较，设备不给这种缓冲区时为 SKIP。每项记 PSNR、最大误差和 NaN 个数；失败的项在 Documents 里留下实际、参考和差值三张 PNG |
 | Scene | （1.7 新增） | 一个像游戏的 Metal 画面，全屏跑 30 秒：一列六节车厢的电车沿环线穿过城市（噪声生成的地形、320 栋实例化的楼房和程序生成的窗户、铁轨和枕木、电线杆和路灯、alpha 测试的树、天空、尘土和火花），全部由应用自己生成，不用任何游戏或商店的素材。一帧的结构照手机上 Unity URP 的一帧：compute 内核摆放粒子；4096 x 2048 的阴影图集（两级级联，Depth32Float，反向 Z）；屏幕 0.6 倍大小、4x MSAA 的不透明 pass（RG11B10Float + Depth32Float_Stencil8），着色器照 Unity 的 HLSLcc 的写法写（按运行时下标读局部数组、大量常量缓冲区读取、9 到 25 次纹理采样含 PCF 阴影比较、导数）；透明 pass（玻璃、模板测试的光晕、混合的粒子）和 MSAA resolve；bloom 链（向下 6 级再向上）；色调映射加 32^3 的 3D 纹理 LUT；FXAA 和放大；alpha 混合的四边形拼成的 UI；呈现到全屏的 CAMetalLayer。每部分都计时，第 120、600、1200 帧回读并算哈希（见下） |
+| Flutter | Flutter Check | （1.10）检查 Flutter 自己的渲染器——Impeller 走 Metal，Flutter 在 iPhone 上只有这一个——用的是 Flutter Check 的八项检查（它的 Dart 代码，来自 [ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)），跑在一个 Flutter 引擎里；这个引擎只为这一页带着，只在打开这一页时才启动：一个计时的动画画面、控件树回读、图形、图层、应用自己的片段着色器、模糊、经过 PNG 的图片、文字，都回读比对（见下） |
 
 - 打开时不会自己跑：GPU、Metal、Video、Effects、Pixels、Scene 各有 Run 按钮。上次启动跑到一半崩了的话，第一次按 Run 从崩掉的
-  那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）
+  那一项后面接着跑；Run again 从头跑。（Pixels 的某项跑满 90 秒会让应用自己退出，下次同样跳过它。）Flutter 页和 Flutter Check
+  一样，第一次打开就开始跑（见下）；App 重新打开时不会停在这一页。
 - Metal 页的 `metal.perf.*` 既看像素也看时间。每个 pass 先跑一帧不计时，再跑 7 帧，每帧一个命令缓冲区；时间取 GPU
   的（`GPUStartTime` 到 `GPUEndTime`）中位数。下面几种情况判 FAIL：
   - `metal.perf.control`（100 次纯色绘制，无 MSAA）超过 3 ms；
@@ -260,9 +262,31 @@
   了一部分的帧会出现两个不同的计数：k = 0 和 2 两带不一致，或 k = 1 不是 k = 0 的反码。日志给出尺寸、第 0 帧字节
   （每像素 B、G、R、A，每行 4W 字节）的 FNV-1a 64 哈希、第一个 drawable 提交的时刻，结束时给出呈现了多少个 drawable
   和计数的最后一个值。公式也写在 `scene.m`（`pattern_pixel`）里。
+- **Flutter** 页（1.10）在 Flutter 引擎里跑 [Flutter Check](https://github.com/xiongnemo/ios-alioth-devtools#flutter-check)
+  的检查（它的 `main.dart`，在 `flutter/` 里）。引擎（`Flutter.framework`）和 Dart 程序（`App.framework`：预先编译好的 Dart
+  代码和它的着色器）放在 App 的 `Frameworks` 文件夹里，但主程序不链接它们：只有打开这一页、或者用 `systemcheck://flutter/run`
+  时，这一页才加载引擎（`dlopen`）并启动它——启动 App 时不会，别的页也不会。启动之前，它像 Pixels 页和 Scene 页那样先拿 Metal
+  设备（Metal 自己没有设备时注册移植的驱动）；拿不到就不启动引擎（没有 Metal 设备时引擎会直接停掉 App），结果记为
+  `FAIL engine`。第一次打开这一页就开始跑；**Run again** 换一个新引擎重跑。各项检查：
+  - `frames`：一个一直在动的画面跑 5 秒，用 Flutter 自己的 FrameTiming 算每秒帧数和光栅化时间（低于每秒 20 帧为 FAIL）
+  - `tree`：屏幕上的控件树读回来（`RenderRepaintBoundary.toImage`）：条纹，右半边盖着 `BackdropFilter` 模糊
+  - `shapes`、`layers`：矩形、圆、裁剪路径、线性渐变、半透明图层，画进离屏图片再逐点比对
+  - `shader`：App 自己的片段着色器（`flutter/shaders/quarters.frag`，构建时由 impellerc 编译），四个象限四种颜色，看方向对不对
+  - `blur`：高斯模糊的边缘是不是由暗到亮
+  - `image`：像素做的小图放大画出来，再经过 PNG 编码、解码读回
+  - `text`：中英文文字（系统字体）画出来，有深色笔画和抗锯齿的边
+
+  结果显示在 Flutter 的页面上和它下面这一页自己的列表里，也写进 `Documents/fluttercheck.log`，格式和 Flutter Check 一样：
+  一行 `run`，每项一行（`PASS` 或 `FAIL`、名字、细节，用制表符隔开），最后一行 `done`（`done<TAB>-<TAB>N pass, M fail`）。
+  一项都跑不了时——没有 Metal 设备、App 里没有引擎、引擎没起来、或者它的 Dart 程序 30 秒内没有任何回应——由这一页自己写日志，
+  其中一行名为 `engine`。把 App 带崩的那一项，在 App 退出的路上往日志里写一行 `CRASHED`；以后某次启动的第一次运行会再报一次
+  `CRASHED`，但不再跑它（`done` 后面加上 `, K crashed`），别的项照样出结果，直到按 **Run again**——和 Pixels 页一样。正在跑
+  哪一项记在 `Documents/fluttercheck.state` 里，每项开始前写好，所以 App 被外面结束时正在跑的那一项也同样记下。这里引擎的启动
+  也算一项（`engine`）。
 - Sensors、Motion、GPS 只在自己的标签页在前台时才开传感器。
-- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene>[/run]` 切到那个标签页，带
-  `/run` 就开始测。`systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://metal/skinning` 单独运行
+- 从电脑上驱动：`systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]` 切到那个标签页，
+  带 `/run` 就开始测（Flutter 页第一次打开时自己开始，之后 `/run` 等于它的 Run again）。
+  `systemcheck://metal/stress` 等于按 Metal 页的 Stress 按钮。`systemcheck://metal/skinning` 单独运行
   `metal.compute.skinning.frame`（可能让 GPU 卡死）。`systemcheck://scene/pattern` 是上面的
   测试图。`systemcheck://effects/photos` 往相册里加
   60 张编号的测试图。
@@ -270,13 +294,15 @@
   固定的位置，Metal 着色器停在固定的时间——画面稳定后打印 `effectscheck: still NAME ready`，再保持 2 秒
   （`&hold=秒数` 可以更长）。两个摄像头场景没有固定的画面，跳过。
 - 记录：`Documents/gpucheck.log`、`metalcheck.log`、`gpscheck.log`、`effectscheck.log`、`pixelcheck.log`、
-  `scene.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、`videocheck:`、
-  `gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:` 开头的行。GPS 的记录只有卫星数和精度，不写坐标。
+  `scene.log`、`fluttercheck.log`（开了文件共享），以及 `/dev/console` 和 NSLog 里以 `gpucheck:`、`metalcheck:`、
+  `videocheck:`、`gpscheck:`、`effectscheck:`、`pixelcheck:`、`scene:`、`fluttercheck:` 开头的行（Flutter 页的 Dart
+  代码经 Flutter 输出，是 `flutter: fluttercheck: ...`）。GPS 的记录只有卫星数和精度，不写坐标。
 - Metal 页或 Pixels 页注册了移植的驱动以后（对整个进程有效，撤不回来），GPU 页的 Metal 两项也会过，SpriteKit 改走 Metal。
   反过来，GPU 页先跑过 SKView / SCNView，SpriteKit、SceneKit 就定在 OpenGL ES 上，Metal 页跳过它们。
   要看普通应用拿到的结果，就重开 App、先跑 GPU 页。
 
-包名 `com.anzupop.ios.systemcheck`；最低 iOS 15.0，iPhone，竖屏。只用 Objective-C 和系统框架，每个标签页一个 `.m` 文件。
+包名 `com.anzupop.ios.systemcheck`；最低 iOS 15.0，iPhone，竖屏。用 Objective-C 和系统框架，每个标签页一个 `.m` 文件；
+Flutter 页另外带 Flutter 的引擎和它的 Dart 代码（`flutter/`）。
 
 ## 安装
 
@@ -294,6 +320,7 @@ Releases 里是最后一个打了标签的版本，`main` 上的测试可能更�
 ## 编译
 
 ```sh
+bash flutter/build.sh                                        # Flutter 页的两个框架（macOS、Xcode、Flutter）
 ./build.sh                                                   # macOS，用 Xcode（GitHub Actions 就是这么编的）
 CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS、用 ld64 链接的 clang，加一份 iPhoneOS SDK
 ```
@@ -311,7 +338,16 @@ CC=xnu-clang SDK=$THEOS/sdks/iPhoneOS16.5.sdk ./build.sh     # 一个面向 iOS�
 - 图标由 `mkicon.py` 生成（纯 Python）。
 - 应用在手机上现编的 Metal 源码也在 GitHub Actions 里检查：`mslcheck.py` 把它们从 `.m` 文件里取出来，用 Xcode 的
   Metal 编译器按 iOS 16 逐个编译。
+- Flutter 页的 `Flutter.framework` 和 `App.framework` 由 `flutter/build.sh` 生成：`flutter/` 是一个 Flutter 模块
+  （`pubspec.yaml`、`lib/main.dart`、着色器），用 `flutter build ios-framework`（release）编到 `build/flutter/`，Flutter
+  用 `flutter/.fvmrc` 写的版本（3.50.2）；GitHub Actions 克隆的就是这个版本。`build.sh` 把它们拷进 App 的 `Frameworks`
+  （`FLUTTER_FRAMEWORKS=目录` 从别处取），去掉头文件，再像给主程序签名一样用 ldid 签。主程序不链接它们，只有一条指向
+  `Frameworks` 的 rpath。没有这两个框架时（没有 macOS 或没有 Flutter，比如在 WSL 里编），App 照样编出来，Flutter 页会写
+  `FAIL engine`（App 里没有 Flutter.framework）。两个框架不在 App 里、没签名、或者主程序链接了它们，GitHub Actions 的构建就失败。
 
 ## 许可
 
-MIT（`LICENSE`）。测试视频是 ffmpeg 的 `testsrc2` 图案。
+MIT（`LICENSE`）。测试视频是 ffmpeg 的 `testsrc2` 图案。Flutter 页的 Dart 代码（`flutter/lib/main.dart`）和着色器来自
+[ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools) 的 Flutter Check（MIT）。`SystemCheck.ipa` 里有
+Flutter 的引擎和框架（`Flutter.framework`，以及编进 `App.framework` 的 Flutter Dart 框架），按 Flutter 的 BSD-3-Clause
+许可和它自带的声明（App 里的 `Frameworks/App.framework/flutter_assets/NOTICES.Z`）。
