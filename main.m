@@ -3,10 +3,11 @@
 // application finds of Metal), Video (a clip played through AVPlayer), Sensors (Sensor Check: every sensor and input,
 // live), Motion (Motion Test: a phone in 3D that turns as this one does) and Pixels (Metal's and Core Image's pixels
 // against references computed here), and Scene (a game-like Metal frame, timed pass by pass, its pictures hashed), and
-// Flutter (Flutter Check: Flutter's renderer, in Flutter's engine -- which only that tab loads, when it is opened). On
-// an iPhone it is an ordinary application. Nothing runs by itself (but Video and Flutter, when first opened): a tab's
-// Run button, or a URL from the computer --
-//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter>[/run]
+// Flutter (Flutter Check: Flutter's renderer, in Flutter's engine -- which only that tab loads, when it is opened), and
+// IR (the K40 port's infrared LED through its driver, /dev/hakios-ir). On an iPhone it is an ordinary application.
+// Nothing runs by itself (but Video and Flutter, when first opened): a tab's Run button, or a URL from the computer --
+//     systemcheck://<gpu|metal|video|sensors|motion|gps|effects|pixels|scene|flutter|ir>[/run]
+//     systemcheck://ir/flash                                     (the IR tab's Test flash: one 38 kHz frame, ~15 ms)
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 //     systemcheck://metal/stress[?seconds=N]                     (the Metal tab's Stress button: ~30 s of heavy frames)
 //     systemcheck://metal/skinning                               (metal.compute.skinning.frame alone: may hang the GPU)
@@ -16,7 +17,8 @@
 // (GPS, after the GPS Status app: the satellites -- from the modem, on the K40 port -- and the fix; its /run: a DEMO sky)
 // (the tab brought to the front, and its tests started). The tests' logs, Documents/gpucheck.log and metalcheck.log,
 // and their lines on /dev/console ("gpucheck: ...", "metalcheck: ...", "videocheck: ...") are what they were in the
-// separate applications. build.sh builds it into SystemCheck.ipa (mkicon.py its icon).
+// separate applications; the IR tab's are Documents/ircheck.log and "ircheck: ...". build.sh builds it into
+// SystemCheck.ipa (mkicon.py its icon).
 #import "check.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -310,6 +312,8 @@ static const struct tab {
 	{ @"scene", @"Scene", @"tram", scene_controller, YES, NULL },
 	/* (its engine is loaded when the tab is opened: never brought to the front at launch, below) */
 	{ @"flutter", @"Flutter", @"paintbrush", flutter_controller, YES, flutter_run },
+	/* (build 73: the K40 port's infrared LED; its Test flash is /flash, below) */
+	{ @"ir", @"IR", @"dot.radiowaves.right", ir_controller, YES, ir_run },
 };
 #define TAB_COUNT ((NSUInteger)(sizeof(tabs) / sizeof(tabs[0])))
 
@@ -390,6 +394,8 @@ query_value(NSURL *url, NSString *name)
 				metal_stress(query_value(url, @"seconds").doubleValue);
 			} else if ([url.path isEqualToString:@"/skinning"] && [tabs[i].name isEqualToString:@"metal"]) {
 				metal_skinning();
+			} else if ([url.path isEqualToString:@"/flash"] && [tabs[i].name isEqualToString:@"ir"]) {
+				ir_flash();
 			} else if (([url.path isEqualToString:@"/run"] || [url.path isEqualToString:@"/pattern"]) &&
 			    [tabs[i].name isEqualToString:@"scene"]) {
 				NSMutableDictionary<NSString *, NSString *> *query = [NSMutableDictionary dictionary];

@@ -43,7 +43,7 @@ $CC -target arm64-apple-ios15.0 -isysroot "$SDK" -O1 -fobjc-arc -Wl,-rpath,@exec
 	-weak_framework Metal -weak_framework MetalKit -weak_framework SpriteKit -weak_framework SceneKit \
 	-weak_framework MetalPerformanceShaders -weak_framework Photos \
 	-o "$APP/SystemCheck" "$HERE/main.m" "$HERE/gpu.m" "$HERE/metal.m" "$HERE/video.m" "$HERE/sensors.m" \
-	"$HERE/motion.m" "$HERE/gps.m" "$HERE/effects.m" "$HERE/pixels.m" "$HERE/scene.m" "$HERE/flutter.m"
+	"$HERE/motion.m" "$HERE/gps.m" "$HERE/effects.m" "$HERE/pixels.m" "$HERE/scene.m" "$HERE/flutter.m" "$HERE/ir.m"
 if [ -f "$FLUTTER_FRAMEWORKS/Flutter.framework/Flutter" ] && [ -f "$FLUTTER_FRAMEWORKS/App.framework/App" ]; then
 	mkdir -p "$APP/Frameworks"
 	for name in Flutter App; do

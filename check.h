@@ -15,6 +15,7 @@ UIViewController *scene_controller(void);       /* scene.m: a game-like Metal sc
 /* flutter.m: Flutter Check's checks in Flutter's engine -- a plain controller: the engine is loaded only when the tab
    is opened (or at flutter_run), never by making the controller */
 UIViewController *flutter_controller(void);
+UIViewController *ir_controller(void);          /* ir.m: the K40 port's infrared LED (/dev/hakios-ir) */
 
 /* systemcheck://<tab>/run: the tab's tests, as its Run button would start them (the tab is in front by then) */
 void gpu_run(void);
@@ -44,6 +45,11 @@ void scene_pattern(NSDictionary<NSString *, NSString *> *query);
    when the tab is first shown; then Run again: a new engine, the marks of earlier launches forgotten); one asked for
    during a run starts when that run ends */
 void flutter_run(void);
+/* systemcheck://ir/run: the IR tab's Run -- /dev/hakios-ir probed twice, its status read, nothing lit (SKIP without the
+   node); systemcheck://ir/flash: its Test flash, one 38 kHz frame of 5000, 5000, 5000 us (boot-arg ir=2; ir=1: SKIP).
+   Either starts at once, on the tab's own queue; one asked for while the other runs is not started */
+void ir_run(void);
+void ir_flash(void);
 
 /*
  * Metal's device for the process (metal.m): Metal's own, or -- where Metal has none -- the K40 port's driver,
