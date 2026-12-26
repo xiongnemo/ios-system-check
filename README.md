@@ -256,6 +256,13 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     as zeros, the GPU's copies get the words the
     CPU wrote, and the CPU reads the GPU's 64 KB fill (skipped where the app's memory limit leaves less than all of it
     needs, about 1.8 GB: the system would end the app half way).
+- In build 74 (not released yet):
+  - `metal.depth.split` (right after `metal.prog.overlap`; [hakios-alioth #19](https://github.com/xiongnemo/hakios-alioth/issues/19))
+    draws with a Depth32Float depth attachment and a Stencil8 stencil attachment, two textures in one pass, as Subway
+    Surfers, Temple Run and Hungry Shark do. Four columns: pass 1 marks depth and stencil in three of them and draws green
+    where both tests pass (column 1 only); pass 2 loads both and draws blue where both pass (column 3 only). It FAILs
+    when such a pipeline is refused (what those games met on the K40 port's kit 1.14: black or cyan screens), when a
+    test does not cut, or when an aspect is not kept from one pass to the next. Not run on the phone yet.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
