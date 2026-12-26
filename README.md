@@ -262,7 +262,7 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     Surfers, Temple Run and Hungry Shark do. Four columns: pass 1 marks depth and stencil in three of them and draws green
     where both tests pass (column 1 only); pass 2 loads both and draws blue where both pass (column 3 only). It FAILs
     when such a pipeline is refused (what those games met on the K40 port's kit 1.14: black or cyan screens), when a
-    test does not cut, or when an aspect is not kept from one pass to the next. Not run on the phone yet.
+    test does not cut, or when an aspect is not kept from one pass to the next. On the phone (2026-12-26): FAIL on the port without its fix (the pipeline refused), PASS with it (boot-arg `metal_split_zs`, on by default in its alioth branch since 2026-12-26).
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

@@ -208,7 +208,7 @@
     用一张 Depth32Float 深度附件加一张 Stencil8 模板附件来画，同一个 pass 里两张纹理，和 Subway Surfers、Temple Run、
     Hungry Shark 一样。分四列：第一个 pass 在其中三列标上深度和模板，在两个测试都通过的地方画绿色（只有第 1 列）；第二个
     pass 把两者都加载进来，在两个测试都通过的地方画蓝色（只有第 3 列）。这种管线被拒绝时 FAIL（这几个游戏在 K40 移植版
-    kit 1.14 上遇到的就是这个：黑屏或青色屏），哪个测试没起作用、或者哪个分量没从一个 pass 留到下一个 pass，也 FAIL。还没在手机上跑过。
+    kit 1.14 上遇到的就是这个：黑屏或青色屏），哪个测试没起作用、或者哪个分量没从一个 pass 留到下一个 pass，也 FAIL。手机上（2026-12-26）：移植版没有修复时 FAIL（管线被拒绝），有修复时 PASS（开机参数 `metal_split_zs`，2026-12-26 起在它的 alioth 分支里默认开）。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
