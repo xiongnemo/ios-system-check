@@ -209,6 +209,17 @@
     Hungry Shark 一样。分四列：第一个 pass 在其中三列标上深度和模板，在两个测试都通过的地方画绿色（只有第 1 列）；第二个
     pass 把两者都加载进来，在两个测试都通过的地方画蓝色（只有第 3 列）。这种管线被拒绝时 FAIL（这几个游戏在 K40 移植版
     kit 1.14 上遇到的就是这个：黑屏或青色屏），哪个测试没起作用、或者哪个分量没从一个 pass 留到下一个 pass，也 FAIL。手机上（2026-12-26）：移植版没有修复时 FAIL（管线被拒绝），有修复时 PASS（开机参数 `metal_split_zs`，2026-12-26 起在它的 alioth 分支里默认开）。
+- build 75（还没发布）：七条着色器语言的检查，排在 `metal.depth.split` 后面。做法是把 iOS 27.2 自带的着色器库在电脑上全部过一遍 K40
+  移植版的翻译器，凡是被拒绝或者算错的，都用我们自己写的着色器做成检查：
+  - `metal.clip.one`：只有一个裁剪平面、写成 `float d [[clip_distance]]`（不是数组）。
+  - `metal.lod.query`：`calculate_clamped_lod` 和 `calculate_unclamped_lod`。
+  - `metal.pack.srgb`：`pack_float_to_srgb_unorm4x8` 和 `unpack_unorm4x8_srgb_to_float`，曲线只作用在颜色上，不碰 alpha。
+  - `metal.ints.more`：`abs`、`reverse_bits`（包括 16 位）、`rotate`、`addsat`、`subsat`、`min3`、`max3`、`median3`，以及八个线程一起减的原子数。
+  - `metal.quad.index`：线程在四元组里的位置、四元组在线程组里的编号。
+  - `metal.copy.struct`：一个装着纹理和几个数的结构体，拷进局部变量、交给函数去改，调用者必须看得到改动（以前会丢，Memoji 的灯光就没了）。
+  - `metal.global.texture`：在函数外面绑定的纹理（Metal 4，iOS 26 起；更早的系统跳过）。
+  - 手机上（2026-12-28，iOS 27 移植版）：Metal 页 145 条里 140 条 PASS、0 条 FAIL、5 条 SKIP。第一轮时 `metal.ints.more`、`metal.copy.struct`、
+    `metal.global.texture` 是 FAIL：前两条是移植版的错误，已经改好；最后一条是检查自己写得不对。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

@@ -263,6 +263,20 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     where both tests pass (column 1 only); pass 2 loads both and draws blue where both pass (column 3 only). It FAILs
     when such a pipeline is refused (what those games met on the K40 port's kit 1.14: black or cyan screens), when a
     test does not cut, or when an aspect is not kept from one pass to the next. On the phone (2026-12-26): FAIL on the port without its fix (the pipeline refused), PASS with it (boot-arg `metal_split_zs`, on by default in its alioth branch since 2026-12-26).
+- In build 75 (not released yet), seven checks of the shading language, after `metal.depth.split`. The shader libraries of iOS
+  27.2 were put through the K40 port's translator on a PC; what it refused or got wrong is here as shaders of our own:
+  - `metal.clip.one`: one clip plane declared as `float d [[clip_distance]]`, not as an array.
+  - `metal.lod.query`: `calculate_clamped_lod` and `calculate_unclamped_lod`.
+  - `metal.pack.srgb`: `pack_float_to_srgb_unorm4x8` and `unpack_unorm4x8_srgb_to_float`: the curve on the colours, not on alpha.
+  - `metal.ints.more`: `abs`, `reverse_bits` (16 bits too), `rotate`, `addsat`, `subsat`, `min3`, `max3`, `median3`, and an
+    atomic taken down by eight threads.
+  - `metal.quad.index`: a thread's place in its quadgroup and the quadgroup's in the threadgroup.
+  - `metal.copy.struct`: a struct of a texture and numbers, copied into a local and changed by a function it is handed to; the
+    caller has to see the change (lost, it left the Memoji's lights out).
+  - `metal.global.texture`: a texture bound outside any function (Metal 4: iOS 26 and later, else SKIP).
+  - On the phone (2026-12-28, the iOS 27 port): 140 PASS, 0 FAIL, 5 SKIP of the Metal page's 145. Its first run said FAIL for
+    `metal.ints.more`, `metal.copy.struct` and `metal.global.texture`: two errors of the port, corrected since, and one of
+    the check's.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

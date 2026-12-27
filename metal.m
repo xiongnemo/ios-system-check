@@ -14716,6 +14716,534 @@ test_metal_texture3d(MetalTest *t)
 }
 
 /*
+ * Seven checks of the shading language itself (1.12 (75)). Every shader library of iOS 27.2 was put through the K40 port's
+ * translator on a PC; what it refused or got wrong is here, each as a shader of ours that says the right answer:
+ *   metal.clip.one     one clip plane declared as `float d [[clip_distance]]` (not as an array): what lies behind it goes
+ *   metal.lod.query    calculate_clamped_lod and calculate_unclamped_lod in a fragment function
+ *   metal.pack.srgb    pack_float_to_srgb_unorm4x8 and unpack_unorm4x8_srgb_to_float: the sRGB curve on the colours only
+ *   metal.ints.more    abs, reverse_bits, rotate, addsat, subsat, min3, max3, median3, atomic_fetch_sub
+ *   metal.quad.index   a thread's place in its quadgroup, the quadgroup's in the threadgroup, and how many there are
+ *   metal.copy.struct  a struct that holds a texture and numbers, copied into a local and handed on by reference
+ *   metal.global.texture  a texture bound outside any function (Metal 4: iOS 26 and later)
+ */
+static NSString *const kLanguageSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct ClipOut { float4 p [[position]]; float d [[clip_distance]]; };\n"
+"vertex ClipOut lang_clip_v(uint i [[vertex_id]], constant float &cut [[buffer(0)]]) {\n"
+"    float2 q = float2(float((i << 1u) & 2u), float(i & 2u)) * 2.0 - 1.0;\n"
+"    ClipOut o; o.p = float4(q, 0.0, 1.0); o.d = q.x - cut; return o;\n"
+"}\n"
+"fragment float4 lang_red_f() { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+"\n"
+"struct PlainOut { float4 p [[position]]; };\n"
+"vertex PlainOut lang_full_v(uint i [[vertex_id]]) {\n"
+"    float2 q = float2(float((i << 1u) & 2u), float(i & 2u)) * 2.0 - 1.0;\n"
+"    PlainOut o; o.p = float4(q, 0.0, 1.0); return o;\n"
+"}\n"
+"fragment float4 lang_lod_f(PlainOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],\n"
+"    constant float &step [[buffer(0)]]) {\n"
+"    float2 uv = in.p.xy * step / 64.0;\n"
+"    return float4(t.calculate_clamped_lod(s, uv), t.calculate_unclamped_lod(s, uv), 0.0, 1.0);\n"
+"}\n"
+"\n"
+"kernel void lang_srgb_k(device uint *packed [[buffer(0)]], device float4 *open [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+"    float v = float(i) / 255.0;\n"
+"    packed[i] = pack_float_to_srgb_unorm4x8(float4(v, 1.0 - v, v * 0.5, v));\n"
+"    open[i] = unpack_unorm4x8_srgb_to_float(i | (255u - i) << 8 | (i / 2u) << 16 | i << 24);\n"
+"}\n"
+"\n"
+"kernel void lang_ints_k(device const int4 *in [[buffer(0)]], device int *out [[buffer(1)]], device atomic_int *left [[buffer(2)]],\n"
+"    uint i [[thread_position_in_grid]]) {\n"
+"    int4 v = in[i]; uint4 u = as_type<uint4>(v); device int *o = out + i * 12u;\n"
+"    o[0] = abs(v.x); o[1] = as_type<int>(reverse_bits(u.x)); o[2] = as_type<int>(rotate(u.x, u.w & 31u));\n"
+"    o[3] = as_type<int>(addsat(u.x, u.y)); o[4] = as_type<int>(subsat(u.x, u.y)); o[5] = min3(v.x, v.y, v.z);\n"
+"    o[6] = max3(v.x, v.y, v.z); o[7] = as_type<int>(min3(u.x, u.y, u.z)); o[8] = as_type<int>(max3(u.x, u.y, u.z));\n"
+"    o[9] = median3(v.x, v.y, v.z); o[10] = int(reverse_bits(ushort(u.x))); o[11] = int(abs(short(v.x)));\n"
+"    atomic_fetch_sub_explicit(left, v.w, memory_order_relaxed);\n"
+"}\n"
+"\n"
+"struct Weights { float4 a; float2 b; float c; float d; };\n"
+"struct Bag { texture2d<float> tex; Weights w; };\n"
+"__attribute__((noinline)) float4 lang_use(thread Bag &bag, uint2 at) {\n"
+"    float4 c = bag.tex.read(at) * bag.w.a + float4(bag.w.b, bag.w.c, bag.w.d);\n"
+"    bag.w.c += 1.0; return c;\n"
+"}\n"
+"kernel void lang_copy_k(texture2d<float> t [[texture(0)]], constant Weights *w [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+"    uint2 at [[thread_position_in_grid]]) {\n"
+"    Bag bag; bag.tex = t; bag.w = w[at.y];\n"
+"    float4 first = lang_use(bag, at);\n"
+"    out[(at.y * 4u + at.x) * 2u] = first; out[(at.y * 4u + at.x) * 2u + 1u] = lang_use(bag, at);\n"
+"}\n";
+
+static NSString *const kLanguageQuadSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"kernel void lang_quad_k(device uint4 *out [[buffer(0)]], uint i [[thread_index_in_threadgroup]],\n"
+"    uint quad [[quadgroup_index_in_threadgroup]], uint lane [[thread_index_in_quadgroup]],\n"
+"    uint quads [[quadgroups_per_threadgroup]]) {\n"
+"    out[i] = uint4(quad, lane, quads, quad_sum(1u));\n"
+"}\n";
+
+static NSString *const kLanguageGlobalSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"constant texture2d<float> g_ramp [[texture(5)]];\n"
+"kernel void lang_global_k(device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"    out[i] = g_ramp.read(uint2(i, 0u));\n"
+"}\n";
+
+static id<MTLLibrary> g_language;
+
+static void
+test_metal_clip_one(MetalTest *t)
+{
+	id<MTLLibrary> lib = gate_library(t, kLanguageSource, &g_language);
+	static const float cuts[3] = { -2.0f, 0.0f, 0.5f };     /* nothing behind the plane, half of it, three quarters */
+	static const int first[3] = { 0, 4, 6 };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLRenderPipelineState> pipe = gate_pipe(lib, @"lang_clip_v", @"lang_red_f", MTLPixelFormatRGBA32Float, &problem);
+
+	if (pipe == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	for (int k = 0; k < 3; k++) {
+		id<MTLTexture> target = gate_texture(MTLPixelFormatRGBA32Float, 8, 8,
+		    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+		id<MTLRenderCommandEncoder> e = gate_pass(b, target, YES);
+		float v[8][8][4];
+
+		[e setRenderPipelineState:pipe];
+		[e setVertexBytes:&cuts[k] length:sizeof(float) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[t fail:@"%@", problem];
+			return;
+		}
+		[target getBytes:v bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+		for (int y = 0; y < 8; y++) {
+			for (int x = 0; x < 8; x++) {
+				float want = x >= first[k] ? 1.0f : 0.5f;
+
+				if (fabsf(v[y][x][0] - want) > 1e-3f && bad.count < 4) {
+					[bad addObject:[NSString stringWithFormat:@"plane at %.2g, pixel %d %d: red %.3g, want %.3g", cuts[k], x, y,
+					    v[y][x][0], want]];
+				}
+			}
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"one clip plane given as a float: a triangle over an 8x8 target cut at none, half and three quarters of it"];
+}
+
+static void
+test_metal_lod_query(MetalTest *t)
+{
+	id<MTLLibrary> lib = gate_library(t, kLanguageSource, &g_language);
+	static const float steps[5] = { 0.5f, 1.0f, 2.0f, 4.0f, 32.0f };        /* texels a pixel: level -1, 0, 1, 2, 5 */
+	static const float want[5][2] = { { 0, -1 }, { 0, 0 }, { 1, 1 }, { 2, 2 }, { 3, 5 } };  /* (the sampler stops at 3) */
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64
+	    height:64 mipmapped:YES];
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	NSString *problem = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	d.usage = MTLTextureUsageShaderRead;
+	sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+	sd.mipFilter = MTLSamplerMipFilterLinear;
+	sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeRepeat;
+	sd.lodMaxClamp = 3;
+	id<MTLTexture> tex = [g_device newTextureWithDescriptor:d];
+	id<MTLSamplerState> s = [g_device newSamplerStateWithDescriptor:sd];
+	id<MTLRenderPipelineState> pipe = gate_pipe(lib, @"lang_full_v", @"lang_lod_f", MTLPixelFormatRGBA32Float, &problem);
+
+	if (pipe == nil || tex == nil) {
+		[t fail:@"%@", problem ?: @"no texture"];
+		return;
+	}
+	for (int k = 0; k < 5; k++) {
+		id<MTLTexture> target = gate_texture(MTLPixelFormatRGBA32Float, 8, 8,
+		    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+		id<MTLRenderCommandEncoder> e = gate_pass(b, target, YES);
+		float v[8][8][4];
+
+		[e setRenderPipelineState:pipe];
+		[e setFragmentTexture:tex atIndex:0];
+		[e setFragmentSamplerState:s atIndex:0];
+		[e setFragmentBytes:&steps[k] length:sizeof(float) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (!finish(b, &problem)) {
+			[t fail:@"%@", problem];
+			return;
+		}
+		[target getBytes:v bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+		if (fabsf(v[3][3][0] - want[k][0]) > 0.06f || fabsf(v[3][3][1] - want[k][1]) > 0.06f) {
+			[bad addObject:[NSString stringWithFormat:@"%.3g texels a pixel: clamped %.3g, unclamped %.3g, want %.3g and %.3g",
+			    steps[k], v[3][3][0], v[3][3][1], want[k][0], want[k][1]]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"the level a sample would take, clamped and not, at half a texel to 32 texels a pixel (the sampler stops at 3)"];
+}
+
+static float
+lang_to_srgb(float v)
+{
+	return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f;
+}
+
+static float
+lang_from_srgb(float v)
+{
+	return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static void
+test_metal_pack_srgb(MetalTest *t)
+{
+	id<MTLLibrary> lib = gate_library(t, kLanguageSource, &g_language);
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	int wrong = 0;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"lang_srgb_k", &problem);
+
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLBuffer> packed = [g_device newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> open = [g_device newBufferWithLength:256 * 16 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	[c setComputePipelineState:k];
+	[c setBuffer:packed offset:0 atIndex:0];
+	[c setBuffer:open offset:0 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[c endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const uint8_t *pv = packed.contents;
+	const float *ov = open.contents;
+
+	for (int i = 0; i < 256; i++) {
+		float v = i / 255.0f;
+		float pw[4] = { lang_to_srgb(v) * 255, lang_to_srgb(1 - v) * 255, lang_to_srgb(v * 0.5f) * 255, (float)i };
+		float ow[4] = { lang_from_srgb(v), lang_from_srgb((255 - i) / 255.0f), lang_from_srgb((i / 2) / 255.0f), v };
+
+		for (int ch = 0; ch < 4; ch++) {
+			if (fabsf(pv[i * 4 + ch] - pw[ch]) > 1.01f && wrong++ < 3) {
+				[bad addObject:[NSString stringWithFormat:@"packed %d channel %d: %u, want %.1f", i, ch, pv[i * 4 + ch], pw[ch]]];
+			}
+			if (fabsf(ov[i * 4 + ch] - ow[ch]) > 2e-3f && wrong++ < 3) {
+				[bad addObject:[NSString stringWithFormat:@"unpacked %d channel %d: %.4g, want %.4g", i, ch, ov[i * 4 + ch],
+				    ow[ch]]];
+			}
+		}
+	}
+	if (wrong != 0) {
+		[t fail:@"%d wrong: %@", wrong, [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"256 values packed to sRGB bytes and 256 unpacked: the curve on red, green and blue, alpha as it is"];
+}
+
+static uint32_t
+lang_reverse(uint32_t v)
+{
+	uint32_t r = 0;
+
+	for (int i = 0; i < 32; i++) {
+		r |= (v >> i & 1) << (31 - i);
+	}
+	return r;
+}
+
+static void
+test_metal_ints_more(MetalTest *t)
+{
+	id<MTLLibrary> lib = gate_library(t, kLanguageSource, &g_language);
+	static const int32_t in[8][4] = { { 5, 9, -3, 1 }, { -7, 7, 0, 5 }, { 0x7fffffff, 1, -1, 31 }, { -2147483647, 2, 3, 16 },
+	    { -1, 1, 100, 0 }, { 0, 0, 0, 7 }, { 0x12345678, 0x0fedcba9, -5, 12 }, { -40, -50, -60, 29 } };
+	static const char *const names[12] = { "abs", "reverse_bits", "rotate", "addsat", "subsat", "min3", "max3", "min3 of uint",
+	    "max3 of uint", "median3", "reverse_bits of ushort", "abs of short" };
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+	int32_t sum = 0;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"lang_ints_k", &problem);
+
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLBuffer> ib = [g_device newBufferWithBytes:in length:sizeof(in) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> ob = [g_device newBufferWithLength:8 * 12 * 4 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> left = [g_device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	*(int32_t *)left.contents = 1000;
+	[c setComputePipelineState:k];
+	[c setBuffer:ib offset:0 atIndex:0];
+	[c setBuffer:ob offset:0 atIndex:1];
+	[c setBuffer:left offset:0 atIndex:2];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+	[c endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
+		int32_t x = in[i][0], y = in[i][1], z = in[i][2];
+		uint32_t ux = (uint32_t)x, uy = (uint32_t)y, uz = (uint32_t)z, n = (uint32_t)in[i][3] & 31;
+		int16_t sx = (int16_t)ux;
+		int32_t want[12] = { x < 0 ? -x : x, (int32_t)lang_reverse(ux), (int32_t)(n == 0 ? ux : ux << n | ux >> (32 - n)),
+		    (int32_t)(ux + uy < ux ? 0xffffffffu : ux + uy), (int32_t)(ux < uy ? 0 : ux - uy), MIN(MIN(x, y), z),
+		    MAX(MAX(x, y), z), (int32_t)MIN(MIN(ux, uy), uz), (int32_t)MAX(MAX(ux, uy), uz),
+		    MAX(MIN(x, y), MIN(MAX(x, y), z)), (int32_t)(lang_reverse(ux & 0xffff) >> 16), sx < 0 ? -sx : sx };
+		const int32_t *got = (const int32_t *)ob.contents + i * 12;
+
+		sum += in[i][3];
+		for (int m = 0; m < 12; m++) {
+			if (got[m] != want[m] && bad.count < 4) {
+				[bad addObject:[NSString stringWithFormat:@"%s of %#x %#x %#x (%u): %#x, want %#x", names[m], ux, uy, uz, n, got[m],
+				    want[m]]];
+			}
+		}
+	}
+	if (*(int32_t *)left.contents != 1000 - sum) {
+		[bad addObject:[NSString stringWithFormat:@"atomic_fetch_sub left %d, want %d", *(int32_t *)left.contents, 1000 - sum]];
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"abs, reverse_bits, rotate, addsat, subsat, min3, max3 and median3 of eight sets of integers, and an atomic taken "
+	    "down by eight threads"];
+}
+
+static void
+test_metal_quad_index(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib;
+	NSString *problem = nil;
+	uint32_t seen = 0, places[16] = { 0 };
+
+	if ((lib = gate_library(t, kLanguageQuadSource, &cache)) == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"lang_quad_k", &problem);
+
+	if (k == nil) {
+		/* (Apple's own GPUs number quadgroups from the A11 on) */
+		if (![g_device supportsFamily:MTLGPUFamilyApple4]) {
+			[t skip:@"no quadgroup numbers, and MTLGPUFamilyApple4, which they want, is not claimed: %@", problem];
+			return;
+		}
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLBuffer> ob = [g_device newBufferWithLength:64 * 16 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	[c setComputePipelineState:k];
+	[c setBuffer:ob offset:0 atIndex:0];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[c endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	const uint32_t *v = ob.contents;
+
+	for (int i = 0; i < 64; i++, v += 4) {
+		if (v[0] >= 16 || v[1] >= 4 || v[2] != 16 || v[3] != 4) {
+			[t fail:@"thread %d: quadgroup %u, place %u, %u quadgroups, %u threads in its own; 64 threads are 16 of 4", i, v[0], v[1],
+			    v[2], v[3]];
+			return;
+		}
+		places[v[0]] |= 1u << v[1];
+		seen |= 1u << v[0];
+	}
+	for (int i = 0; i < 16; i++) {
+		if (places[i] != 15) {
+			[t fail:@"quadgroup %d has the places %#x, not all four: two threads were given one place", i, places[i]];
+			return;
+		}
+	}
+	[t pass:@"64 threads in 16 quadgroups (%#x) of four, each thread a place of its own", seen];
+}
+
+static void
+test_metal_copy_struct(MetalTest *t)
+{
+	id<MTLLibrary> lib = gate_library(t, kLanguageSource, &g_language);
+	static const float w[2][8] = { { 1, 0.5f, 0.25f, 1, 0.1f, 0.2f, 0.3f, 0 }, { 0, 2, 1, 0.5f, 1, 0, -1, 0.5f } };
+	uint8_t px[2][4][4];
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+	NSString *problem = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"lang_copy_k", &problem);
+	id<MTLTexture> tex = gate_texture(MTLPixelFormatRGBA8Unorm, 4, 2, MTLTextureUsageShaderRead);
+
+	if (k == nil || tex == nil) {
+		[t fail:@"%@", problem ?: @"no texture"];
+		return;
+	}
+	for (int y = 0; y < 2; y++) {
+		for (int x = 0; x < 4; x++) {
+			px[y][x][0] = (uint8_t)(x * 60);
+			px[y][x][1] = (uint8_t)(y * 200);
+			px[y][x][2] = (uint8_t)(255 - x * 40);
+			px[y][x][3] = 255;
+		}
+	}
+	[tex replaceRegion:MTLRegionMake2D(0, 0, 4, 2) mipmapLevel:0 withBytes:px bytesPerRow:16];
+	id<MTLBuffer> wb = [g_device newBufferWithBytes:w length:sizeof(w) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> ob = [g_device newBufferWithLength:8 * 2 * 16 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	[c setComputePipelineState:k];
+	[c setTexture:tex atIndex:0];
+	[c setBuffer:wb offset:0 atIndex:0];
+	[c setBuffer:ob offset:0 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 2, 1)];
+	[c endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	for (int i = 0; i < 16; i++) {
+		int y = i / 8, x = i / 2 % 4;
+		const float *g = (const float *)ob.contents + i * 4;
+		float want[4];
+
+		for (int ch = 0; ch < 4; ch++) {
+			want[ch] = px[y][x][ch] / 255.0f * w[y][ch] + w[y][4 + ch] + (ch == 2 && i % 2 == 1 ? 1 : 0);
+		}
+		if ((fabsf(g[0] - want[0]) > 3e-3f || fabsf(g[1] - want[1]) > 3e-3f || fabsf(g[2] - want[2]) > 3e-3f ||
+		    fabsf(g[3] - want[3]) > 3e-3f) && bad.count < 4) {
+			[bad addObject:[NSString stringWithFormat:@"texel %d %d, call %d: %@, want %@", x, y, i % 2 + 1, gate_f4(g),
+			    gate_f4(want)]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"a texture and 32 bytes of numbers in one struct, copied from a buffer into a local, read and written through a "
+	    "reference by a function called twice"];
+}
+
+static void
+test_metal_global_texture(MetalTest *t)
+{
+	NSError *error = nil;
+	NSString *problem = nil;
+	uint8_t px[8][4];
+	NSMutableArray<NSString *> *bad = [NSMutableArray array];
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	/* (Metal 4 has it, iOS 26's: what a source is compiled as unless it says otherwise goes by the SDK the app was built with) */
+	MTLCompileOptions *options = [MTLCompileOptions new];
+
+	if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26) {
+		options.languageVersion = (MTLLanguageVersion)(4 << 16);
+	}
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:kLanguageGlobalSource options:options error:&error];
+
+	if (lib == nil) {
+		if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26) {
+			[t skip:@"a binding outside a function is not in this system's Metal language"];
+		} else {
+			[t fail:@"the shader did not compile: %@", error.localizedDescription ?: @"nil, no error"];
+		}
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"lang_global_k", &problem);
+	id<MTLTexture> tex = gate_texture(MTLPixelFormatRGBA8Unorm, 8, 1, MTLTextureUsageShaderRead);
+	id<MTLTexture> decoy = gate_texture(MTLPixelFormatRGBA8Unorm, 8, 1, MTLTextureUsageShaderRead);
+
+	if (k == nil || tex == nil || decoy == nil) {
+		[t fail:@"%@", problem ?: @"no texture"];
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
+		px[i][0] = (uint8_t)(i * 30);
+		px[i][1] = (uint8_t)(255 - i * 20);
+		px[i][2] = (uint8_t)(i * 7);
+		px[i][3] = 255;
+	}
+	[tex replaceRegion:MTLRegionMake2D(0, 0, 8, 1) mipmapLevel:0 withBytes:px bytesPerRow:32];
+	id<MTLBuffer> ob = [g_device newBufferWithLength:8 * 16 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> b = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+
+	[c setComputePipelineState:k];
+	[c setTexture:decoy atIndex:0];
+	[c setTexture:tex atIndex:5];
+	[c setBuffer:ob offset:0 atIndex:0];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+	[c endEncoding];
+	if (!finish(b, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
+		const float *g = (const float *)ob.contents + i * 4;
+		float want[4] = { px[i][0] / 255.0f, px[i][1] / 255.0f, px[i][2] / 255.0f, 1 };
+
+		if (fabsf(g[0] - want[0]) > 3e-3f || fabsf(g[1] - want[1]) > 3e-3f || fabsf(g[2] - want[2]) > 3e-3f ||
+		    fabsf(g[3] - want[3]) > 3e-3f) {
+			[bad addObject:[NSString stringWithFormat:@"texel %d: %@, want %@", i, gate_f4(g), gate_f4(want)]];
+		}
+	}
+	if (bad.count != 0) {
+		[t fail:@"%@", [bad componentsJoinedByString:@"; "]];
+		return;
+	}
+	[t pass:@"a texture declared outside the function with [[texture(5)]], read from where the encoder bound it"];
+}
+
+/*
  * metal.packed16: the four packed 16-bit formats (40-43) in Apple's layout, the channels named from the low end: the
  * word an Apple M4 stored for a clear of (0.5, 0.25, 0.75, alpha) -- as metal2vulkan recorded them -- read and sampled
  * must decode to the clear's codes; and a clear here must store a word whose fields hold the same codes (to one, for
@@ -20831,6 +21359,13 @@ static const struct {
 	{ "metal.prog.overlap", test_metal_prog_overlap },
 	/* (build 74: hakios-alioth #19's games -- a Depth32Float and a Stencil8 as two attachments of one pass) */
 	{ "metal.depth.split", test_metal_depth_split },
+	{ "metal.clip.one", test_metal_clip_one },
+	{ "metal.lod.query", test_metal_lod_query },
+	{ "metal.pack.srgb", test_metal_pack_srgb },
+	{ "metal.ints.more", test_metal_ints_more },
+	{ "metal.quad.index", test_metal_quad_index },
+	{ "metal.copy.struct", test_metal_copy_struct },
+	{ "metal.global.texture", test_metal_global_texture },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },
