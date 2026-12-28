@@ -25061,6 +25061,777 @@ test_metal_xr_round(MetalTest *t)
 	[t pass:@"4 formats: clear, draw, 8 additive layers and compute write sampled on GPU, packed CPU pixel"];
 }
 
+/* metal.depth.transient.mip
+ * metal_apple3=SystemCheck. No read from a discarded MS image.
+ */
+static NSString *const depth84source = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "vertex float4 d84v(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+    "  return float4(i==1u?3.f:-1.f,i==2u?3.f:-1.f,z,1.f); }\n"
+    "fragment float4 d84f(){ return float4(1.f,0.f,0.f,1.f); }\n";
+
+static void
+test_metal_depth_transient_mip(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:depth84source options:nil error:&err];
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	p.vertexFunction = [lib newFunctionWithName:@"d84v"];
+	p.fragmentFunction = [lib newFunctionWithName:@"d84f"];
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLRenderPipelineState> ps = [g_device newRenderPipelineStateWithDescriptor:p error:&err];
+	MTLDepthStencilDescriptor *z = [MTLDepthStencilDescriptor new];
+	z.depthCompareFunction = MTLCompareFunctionEqual;
+	id<MTLDepthStencilState> equal = [g_device newDepthStencilStateWithDescriptor:z];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	if (!ps || !equal || !queue) { [t fail:@"depth84 setup %@",err]; return; }
+	for (unsigned samples=2; samples<=4; samples*=2) for (unsigned filter=0; filter<3; ++filter) @autoreleasepool {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+		    width:147 height:75 mipmapped:YES];
+		d.mipmapLevelCount = 3;
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageRenderTarget;
+		id<MTLTexture> dst = [g_device newTextureWithDescriptor:d];
+		d.mipmapLevelCount = 1;
+		d.width = 73; d.height = 37;
+		d.textureType = MTLTextureType2DMultisample;
+		d.sampleCount = samples;
+		d.storageMode = MTLStorageModeMemoryless;
+		id<MTLTexture> src = [g_device newTextureWithDescriptor:d];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		if (!src || !dst || !cb) { [t fail:@"depth84 targets %ux",samples]; return; }
+		const float expected[3] = {0.125f, (2*filter+3)/16.f, 0.875f};
+		for (unsigned level=0; level<3; ++level) {
+			MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+			clear.depthAttachment.texture = dst;
+			clear.depthAttachment.level = level;
+			clear.depthAttachment.clearDepth = level == 1 ? 1.0 : expected[level];
+			clear.depthAttachment.loadAction = MTLLoadActionClear;
+			clear.depthAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:clear];
+			if (!re) { [t fail:@"depth84 prefill"]; return; }
+			[re endEncoding];
+		}
+		MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+		r.depthAttachment.texture = src;
+		r.depthAttachment.resolveTexture = dst;
+		r.depthAttachment.resolveLevel = 1;
+		r.depthAttachment.depthResolveFilter = (MTLMultisampleDepthResolveFilter)filter;
+		r.depthAttachment.loadAction = MTLLoadActionClear;
+		r.depthAttachment.clearDepth = expected[1];
+		r.depthAttachment.storeAction = samples == 2 ? MTLStoreActionMultisampleResolve : MTLStoreActionUnknown;
+		id<MTLRenderCommandEncoder> pass = [cb renderCommandEncoderWithDescriptor:r];
+		if (!pass) { [t fail:@"depth84 resolve encoder %u/%u",samples,filter]; return; }
+		if (samples == 4) [pass setDepthStoreAction:MTLStoreActionMultisampleResolve];
+		[pass endEncoding];
+		id<MTLTexture> colors[3];
+		for (unsigned l=0; l<3; ++l) {
+			MTLTextureDescriptor *color = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			    width:(147u>>l) height:(75u>>l) mipmapped:NO];
+			color.usage = MTLTextureUsageRenderTarget;
+			color.storageMode = MTLStorageModeShared;
+			colors[l] = [g_device newTextureWithDescriptor:color];
+			if (!colors[l]) { [t fail:@"depth84 output %u",l]; return; }
+			MTLRenderPassDescriptor *read = [MTLRenderPassDescriptor renderPassDescriptor];
+			read.colorAttachments[0].texture = colors[l];
+			read.colorAttachments[0].loadAction = MTLLoadActionClear;
+			read.colorAttachments[0].storeAction = MTLStoreActionStore;
+			read.depthAttachment.texture = dst;
+			read.depthAttachment.level = l;
+			read.depthAttachment.loadAction = MTLLoadActionLoad;
+			read.depthAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:read];
+			if (!re) { [t fail:@"depth84 compare %u",l]; return; }
+			[re setRenderPipelineState:ps];
+			[re setDepthStencilState:equal];
+			[re setVertexBytes:&expected[l] length:sizeof(float) atIndex:0];
+			[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[re endEncoding];
+		}
+		NSString *why = nil;
+		if (!finish(cb, &why)) { [t fail:@"depth84 %u/%u %@",samples,filter,why]; return; }
+		for (unsigned l=0;l<3;++l) {
+			unsigned w=147u>>l,h=75u>>l;
+			uint32_t pixels[147*75];
+			memset(pixels,0,sizeof(pixels));
+			[colors[l] getBytes:pixels bytesPerRow:4*w fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+			for (unsigned i=0;i<w*h;++i) if (pixels[i]!=0xff0000ffu) {
+				[t fail:@"depth84 %u/%u level %u at %u got %#x",samples,filter,l,i,pixels[i]]; return;
+			}
+		}
+	}
+	[t pass:@"D32 memoryless 2x/4x Sample0, Min, Max to mip 1, both neighbours intact"];
+}
+
+/* metal.apple3.patch.sparse32, metal.apple3.patch.perpatch
+ * A650 metal_apple3=SystemCheck. Compile separately so one rejected
+ * per-patch layout cannot hide the sparse control-point result.
+ */
+
+static NSString *const kSC84Sparse32 = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct C { float3 tint [[attribute(29)]]; float2 lo [[attribute(2)]]; };\n"
+    "struct V { float4 pos [[position]]; float4 color; };\n"
+    "[[patch(quad,32)]] vertex V sparse84(patch_control_point<C> cp [[stage_in]], float2 uv [[position_in_patch]]) {\n"
+    "    V v; v.pos = float4(cp[0].lo + float2(uv.x, 2.0f * uv.y), 0, 1);\n"
+    "    float peak = max(0.0f, 1.0f - abs(uv.x * 16.0f - 1.0f));\n"
+    "    v.color = float4(cp[31].tint, 200.0f * peak); return v;\n"
+    "}\n"
+    "fragment float4 shade84(V v [[stage_in]]) { return floor(v.color + 0.5f) / 255.0f; }\n";
+
+static NSString *const kSC84PerPatch = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct C { float3 tint [[attribute(29)]]; float2 lo [[attribute(2)]]; };\n"
+    "struct P { float2 translation [[attribute(7)]]; };\n"
+    "struct I { patch_control_point<C> cp; P shift; };\n"
+    "struct V { float4 pos [[position]]; float4 color; };\n"
+    "[[patch(quad,32)]] vertex V sparse84(I data [[stage_in]], float2 uv [[position_in_patch]]) {\n"
+    "    V v; v.pos = float4(data.cp[0].lo + data.shift.translation + float2(uv.x, 2.0f * uv.y), 0, 1);\n"
+    "    float peak = max(0.0f, 1.0f - abs(uv.x * 16.0f - 1.0f));\n"
+    "    v.color = float4(data.cp[31].tint, 200.0f * peak); return v;\n"
+    "}\n"
+    "fragment float4 shade84(V v [[stage_in]]) { return floor(v.color + 0.5f) / 255.0f; }\n";
+
+static void
+sc84_patch_layout(MetalTest *t, BOOL perPatch)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:(perPatch ? kSC84PerPatch : kSC84Sparse32)
+	    options:nil error:&error];
+	if (!lib) { [t fail:@"patch layout library %@",error]; return; }
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	const unsigned loc[] = {2,29,7};
+	for (unsigned i=0; i<(perPatch ? 3u : 2u); ++i) {
+		vd.attributes[loc[i]].bufferIndex = i;
+		vd.attributes[loc[i]].format = i == 1 ? MTLVertexFormatFloat3 : MTLVertexFormatFloat2;
+		vd.layouts[i].stride = i == 1 ? 12 : 8;
+		vd.layouts[i].stepFunction = i == 2 ? MTLVertexStepFunctionPerPatch : MTLVertexStepFunctionPerPatchControlPoint;
+		vd.layouts[i].stepRate = 1;
+	}
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"sparse84"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"shade84"];
+	pd.vertexDescriptor = vd;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
+	pd.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
+	pd.maxTessellationFactor = 16;
+	pd.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+	if (!pd.vertexFunction || !pd.fragmentFunction) { [t fail:@"patch layout functions"]; return; }
+	id<MTLRenderPipelineState> state = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!state) { [t fail:@"patch layout pipeline %@",error]; return; }
+
+	// An edge 32 pixels wide is divided into 16 two-pixel cells. The
+	// only nonzero vertex alpha is at u=1/16. Fewer cells miss this peak.
+	enum { W=64, H=32 };
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:W height:H mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+	float xy[64][2] = {}, rgb[64][3] = {};
+	xy[0][0] = xy[0][1] = xy[32][1] = -1;
+	xy[32][0] = perPatch ? -1 : 0;
+	const uint8_t expect[][3] = {{25,62,123},{180,104,7}};
+	for (unsigned j=0; j<2; ++j) for (unsigned c=0; c<3; ++c) rgb[32*j+31][c] = expect[j][c];
+	const float shift[][2] = {{0,0},{1,0}};
+	const uint32_t second = 1;
+	uint16_t factors[12];
+	for (unsigned i=0; i<12; ++i) factors[i] = 0x4c00; // half(16)
+	id<MTLBuffer> pos = [g_device newBufferWithBytes:xy length:sizeof xy options:0];
+	id<MTLBuffer> tint = [g_device newBufferWithBytes:rgb length:sizeof rgb options:0];
+	id<MTLBuffer> move = [g_device newBufferWithBytes:shift length:sizeof shift options:0];
+	id<MTLBuffer> index = [g_device newBufferWithBytes:&second length:sizeof second options:0];
+	id<MTLBuffer> tf = [g_device newBufferWithBytes:factors length:sizeof factors options:0];
+	if (!dst || !pos || !tint || !move || !index || !tf) { [t fail:@"patch layout resources"]; return; }
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = dst;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!enc) { [t fail:@"patch layout encoder"]; return; }
+	[enc setRenderPipelineState:state];
+	[enc setTessellationFactorBuffer:tf offset:0 instanceStride:0];
+	[enc setVertexBuffer:pos offset:0 atIndex:0];
+	[enc setVertexBuffer:tint offset:0 atIndex:1];
+	if (perPatch) [enc setVertexBuffer:move offset:0 atIndex:2];
+	[enc drawPatches:32 patchStart:0 patchCount:(perPatch ? 1 : 2) patchIndexBuffer:(perPatch ? index : nil)
+	    patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+	[enc endEncoding];
+	NSString *why = nil;
+	if (!finish(cb,&why)) { [t fail:@"patch layout %@",why]; return; }
+	uint8_t bytes[H][W][4] = {};
+	[dst getBytes:bytes bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+	const uint8_t ramp[] = {50,150,150,50};
+	for (unsigned y=0; y<H; ++y) for (unsigned x=0; x<W; ++x) {
+		uint8_t want[4] = {};
+		if (!perPatch || x >= 32) {
+			memcpy(want,expect[x/32],3);
+			if (x%32 < 4) want[3] = ramp[x%32];
+		}
+		uint8_t *got=bytes[y][x];
+		if (memcmp(want,got,4)) {
+			[t fail:@"patch layout (%u,%u) got %u %u %u %u expected %u %u %u %u", x,y,
+			    got[0],got[1],got[2],got[3],want[0],want[1],want[2],want[3]]; return;
+		}
+	}
+	[t pass:@"32 control points, factor 16, float2/3 at 2 and 29, %@, 2048 exact pixels",
+	    perPatch ? @"per-patch translation at 7 through index 1" : @"two adjacent patches"];
+}
+
+static void test_metal_patch_sparse32(MetalTest *t) { sc84_patch_layout(t,NO); }
+static void test_metal_patch_perpatch(MetalTest *t) { sc84_patch_layout(t,YES); }
+
+/* metal.xr.mrt.resolve
+ * Run with metal_xr_round=SystemCheck on A650.
+ */
+static void
+test_metal_xr_mrt_resolve(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	static NSString *const xr84code =
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	    "struct XR84 { float4 ordinary [[color(0)]]; float4 lin [[color(1)]]; float4 gamma [[color(2)]]; };\n"
+	    "vertex float4 xrv84(uint i [[vertex_id]]) {"
+	    " return float4(i==1?3.f:-1.f,i==2?3.f:-1.f,0.f,1.f); }\n"
+	    "static inline XR84 paint84(uint i) { XR84 v;"
+	    " v.ordinary=float4(0.2f,0.4f,0.8f,0.f);"
+	    " v.lin=float4(0.00002f,i==0?5.f/510.f:0.f,-0.8f,0.2f);"
+	    " v.gamma=float4(1.125f,i==0?1.f:0.f,0.00002f,0.f); return v; }\n"
+	    "fragment XR84 xrf84() { return paint84(0u); }\n"
+	    "fragment XR84 xrms84(uint i [[sample_id]]) { return paint84(i); }\n"
+	    "kernel void xrr84(texture2d<float,access::read> lin [[texture(0)]],"
+	    " texture2d<float,access::read> gamma [[texture(1)]],device float4 *p [[buffer(0)]]) {"
+	    " p[0]=lin.read(uint2(17,19)); p[1]=gamma.read(uint2(17,19)); }";
+	NSError *e = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:xr84code options:nil error:&e];
+	if (!lib) { [t fail:@"XR84 library %@",e]; return; }
+	id<MTLComputePipelineState> read =
+	    [g_device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"xrr84"] error:&e];
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+	if (!read || !q || !out) { [t fail:@"XR84 probe %@",e]; return; }
+	MTLPixelFormat formats[] = { MTLPixelFormatRGBA8Unorm, (MTLPixelFormat)552, (MTLPixelFormat)555 };
+	for (unsigned n=1; n<=4; n*=2) {
+		MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+		p.vertexFunction = [lib newFunctionWithName:@"xrv84"];
+		p.fragmentFunction = [lib newFunctionWithName:n==1?@"xrf84":@"xrms84"];
+		p.rasterSampleCount = n;
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLTexture> targets[3];
+		for (unsigned j=0;j<3;j++) {
+			MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[j]
+			    width:256 height:256 mipmapped:NO];
+			d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			d.storageMode = MTLStorageModeShared;
+			targets[j] = [g_device newTextureWithDescriptor:d];
+			MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[j];
+			if (n==1) {
+				a.texture = targets[j];
+				a.storeAction = MTLStoreActionStore;
+			} else {
+				d.textureType = MTLTextureType2DMultisample;
+				d.sampleCount = n;
+				d.storageMode = MTLStorageModePrivate;
+				d.usage = MTLTextureUsageRenderTarget;
+				a.texture = [g_device newTextureWithDescriptor:d];
+				a.resolveTexture = targets[j];
+				a.storeAction = j==2 ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+			}
+			if (!targets[j] || !a.texture) { [t fail:@"XR84 target %u at %ux",j,n]; return; }
+			a.loadAction = MTLLoadActionClear;
+			a.clearColor = MTLClearColorMake(0,0,0,j==0?1:0);
+			MTLRenderPipelineColorAttachmentDescriptor *c = p.colorAttachments[j];
+			c.pixelFormat = formats[j];
+			if (j<2) {
+				c.blendingEnabled = YES;
+				c.sourceRGBBlendFactor = j ? MTLBlendFactorBlendColor : MTLBlendFactorOne;
+				c.destinationRGBBlendFactor = MTLBlendFactorOne;
+				c.sourceAlphaBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOne;
+				if (!j) c.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
+			}
+		}
+		id<MTLRenderPipelineState> pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&e];
+		if (!pipe) { [t fail:@"XR84 %ux pipeline %@",n,e]; return; }
+		memset(out.contents,0xff,32);
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+		[r setRenderPipelineState:pipe];
+		for (unsigned j=0;j<2;j++) {
+			// Only the second draw contributes to green, only in sample 0.
+			// Linear XR input codes above black are 5, 4 and 5 at 1/2/4x.
+			[r setBlendColorRed:1 green:j?(n==2?0.8f:1.f):0 blue:1 alpha:1];
+			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[r endEncoding];
+		id<MTLComputeCommandEncoder> probe = [cb computeCommandEncoder];
+		[probe setComputePipelineState:read];
+		[probe setTexture:targets[1] atIndex:0];
+		[probe setTexture:targets[2] atIndex:1];
+		[probe setBuffer:out offset:0 atIndex:0];
+		[probe dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+		[probe endEncoding];
+		NSString *problem = nil;
+		if (!finish(cb,&problem)) { [t fail:@"XR84 %ux %@",n,problem]; return; }
+		unsigned lg = n==1?5:n==2?2:1, sg = n==1?894:n==2?759:658;
+		const float *pixel = out.contents;
+		// At 4x, raw mean 1.25/510 differs from the rounded linear 1/510
+		// by 0.00049. CPU packing alone could hide this error.
+		float want[8] = {0,lg/510.f,-384.f/510.f,204.f/510.f,
+		    powf((537.f/510.f+0.055f)/1.055f,2.4f),powf(((sg-384)/510.f+0.055f)/1.055f,2.4f),0,1};
+		for (unsigned i=0;i<8;i++) {
+			float tol = (i==0 || i==6) ? .000001f : i==1 ? .00002f : .00065f;
+			if (!(fabsf(pixel[i]-want[i])<=tol)) {
+				[t fail:@"XR84 %ux GPU lane %u got %.7g expected %.7g",n,i,pixel[i],want[i]]; return;
+			}
+		}
+		uint64_t packed[] = {0xff00cc66u, ((uint64_t)(384+lg)<<22)|(384ull<<38)|(588ull<<54),
+		    384u|(sg<<10)|(921u<<20)};
+		for (unsigned j=0;j<3;j++) {
+			uint64_t got = 0;
+			[targets[j] getBytes:&got bytesPerRow:j==1?8:4 fromRegion:MTLRegionMake2D(17,19,1,1) mipmapLevel:0];
+			if (got!=packed[j]) {
+				[t fail:@"XR84 %ux target %u bytes %llx expected %llx",n,j,got,packed[j]]; return;
+			}
+		}
+	}
+	[t pass:@"XR MRT, independent mask and blend colour, 1/2/4x, GPU probe and packed bytes"];
+}
+
+/* metal.icb.compute.slots, metal.icb.render.slots
+ * metal_icb_gpu=SystemCheck. A CPU reset after completion permits
+ * rebinding. A blit reset executes in order between write and replay.
+ */
+static NSString *const sc84_icb_slots_code = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct Set84 { command_buffer commands [[id(0)]]; };\n"
+    "kernel void drawSlots84(device Set84 &set [[buffer(0)]], device uint *range [[buffer(1)]],\n"
+    "                   device uint *left [[buffer(2)]], device uint *right [[buffer(3)]]) {\n"
+    "    range[4] = 0u; range[5] = 2u;\n"
+    "    render_command a(set.commands,0u);\n"
+    "    a.set_vertex_buffer(left,1u); a.set_fragment_buffer(right,2u);\n"
+    "    a.draw_primitives(primitive_type::triangle,0u,6u,1u,0u);\n"
+    "    render_command b(set.commands,1u);\n"
+    "    b.set_vertex_buffer(right,1u); b.set_fragment_buffer(left,2u);\n"
+    "    b.draw_primitives(primitive_type::triangle,0u,6u,1u,0u);\n"
+    "}\n"
+    "struct VSlots84 { float4 pos [[position]]; };\n"
+    "vertex VSlots84 vSlots84(uint v [[vertex_id]], device const uint *column [[buffer(1)]]) {\n"
+    "    float r=(v==1u || v==4u || v==5u) ? 1.0f : 0.0f;\n"
+    "    float y=(v==0u || v==1u || v==4u) ? -1.0f : 1.0f;\n"
+    "    VSlots84 o; o.pos=float4((float(column[0])+r)*0.5f-1.0f,y,0,1); return o;\n"
+    "}\n"
+    "fragment float4 fSlots84(device const uint *color [[buffer(2)]]) {\n"
+    "    return float4(float(color[1]) / 255.0f, 1, 0, 1);\n"
+    "}\n"
+    "kernel void dispatchSlots84(device Set84 &set [[buffer(0)]], device uint *range [[buffer(1)]],\n"
+    "                   device uint *input [[buffer(2)]], device uint *output [[buffer(3)]],\n"
+    "                   uint slot [[thread_position_in_grid]]) {\n"
+    "    if (slot == 0u) { range[4] = 1u; range[5] = 3u; }\n"
+    "    compute_command c(set.commands,slot);\n"
+    "    c.set_kernel_buffer(input+slot,0u); c.set_kernel_buffer(output+slot,1u);\n"
+    "    c.concurrent_dispatch_threadgroups(uint3(1),uint3(1));\n"
+    "}\n"
+    "kernel void consumeSlot84(device const uint *input [[buffer(0)]],device uint *output [[buffer(1)]]) {\n"
+    "    output[0] = 7u + input[0];\n"
+    "}\n";
+
+static void
+sc84_icb_slots(MetalTest *t, BOOL draw)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	enum { W=4, H=4, Words=16 };
+	const unsigned n = draw ? 2 : 4;
+	const MTLResourceOptions shared = MTLResourceStorageModeShared;
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:sc84_icb_slots_code options:nil error:&error];
+	id<MTLFunction> producer = [lib newFunctionWithName:draw ? @"drawSlots84" : @"dispatchSlots84"];
+	if (!producer) { [t fail:@"ICB slots source %@",error]; return; }
+	id<MTLComputePipelineState> encode = [g_device newComputePipelineStateWithFunction:producer error:&error];
+	if (!encode) { [t fail:@"ICB slots encoder %@",error]; return; }
+	id<MTLArgumentEncoder> ae = [producer newArgumentEncoderWithBufferIndex:0];
+	if (!ae.encodedLength || ![ae respondsToSelector:@selector(setIndirectCommandBuffer:atIndex:)]) {
+		[t fail:@"ICB slots argument encoder"]; return;
+	}
+	MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+	d.inheritPipelineState = YES;
+	d.inheritBuffers = NO;
+	d.commandTypes = draw ? MTLIndirectCommandTypeDraw : MTLIndirectCommandTypeConcurrentDispatch;
+	if (draw) { d.maxVertexBufferBindCount = 2; d.maxFragmentBufferBindCount = 3; }
+	else d.maxKernelBufferBindCount = 2;
+	id<MTLIndirectCommandBuffer> icb = [g_device newIndirectCommandBufferWithDescriptor:d maxCommandCount:n options:0];
+	id<MTLBuffer> table = [g_device newBufferWithLength:ae.encodedLength options:shared];
+	id<MTLBuffer> range = [g_device newBufferWithLength:32 options:shared];
+	id<MTLBuffer> a = [g_device newBufferWithLength:Words*4 options:shared];
+	id<MTLBuffer> b = [g_device newBufferWithLength:Words*4 options:shared];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	if (!icb || !table || !range.contents || !a.contents || !b.contents || !queue) {
+		[t fail:@"ICB slots allocation"]; return;
+	}
+	[ae setArgumentBuffer:table offset:0];
+	[ae setIndirectCommandBuffer:icb atIndex:0];
+	id<MTLRenderPipelineState> render = nil;
+	id<MTLComputePipelineState> compute = nil;
+	id<MTLTexture> target = nil;
+	if (draw) {
+		MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+		pd.vertexFunction = [lib newFunctionWithName:@"vSlots84"];
+		pd.fragmentFunction = [lib newFunctionWithName:@"fSlots84"];
+		pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		pd.supportIndirectCommandBuffers = YES;
+		render = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		    width:W height:H mipmapped:NO];
+		td.storageMode = MTLStorageModeShared;
+		td.usage = MTLTextureUsageRenderTarget;
+		target = [g_device newTextureWithDescriptor:td];
+		if (!render || !target) { [t fail:@"ICB slots render %@", error]; return; }
+	} else {
+		MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+		pd.computeFunction = [lib newFunctionWithName:@"consumeSlot84"];
+		pd.supportIndirectCommandBuffers = YES;
+		compute = [g_device newComputePipelineStateWithDescriptor:pd options:0 reflection:NULL error:&error];
+		if (!compute) { [t fail:@"ICB slots dispatch %@", error]; return; }
+	}
+	for (unsigned round=0; round<3; ++round) {
+		[icb resetWithRange:NSMakeRange(0,n)];
+		id<MTLBuffer> left = round == 2 ? b : a;
+		id<MTLBuffer> right = round == 2 ? a : b;
+		uint32_t *l = left.contents, *r = right.contents;
+		for (unsigned i=0; i<Words; ++i) { l[i] = 100*i+round; r[i] = 0x98765432; }
+		l[0]=0; l[1]=32; l[8]=3; l[9]=224;
+		if (draw) { l[4]=1; l[5]=96; r[4]=2; r[5]=160; }
+		uint32_t guards[] = {0,0,0x8585,0x8586,0,0,0x8587,0x8588};
+		memcpy(range.contents,guards,sizeof guards);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> writer = [cb computeCommandEncoder];
+		if (!writer) { [t fail:@"ICB slots producer encoder"]; return; }
+		[writer setComputePipelineState:encode];
+		[writer setBuffer:table offset:0 atIndex:0];
+		[writer setBuffer:range offset:0 atIndex:1];
+		[writer setBuffer:left offset:16 atIndex:2];
+		[writer setBuffer:right offset:16 atIndex:3];
+		[writer useResource:icb usage:MTLResourceUsageWrite];
+		[writer dispatchThreadgroups:MTLSizeMake(draw?1:n,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+		[writer endEncoding];
+		if (round) {
+			id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+			if (!blit) { [t fail:@"ICB slots blit encoder"]; return; }
+			[blit resetCommandsInBuffer:icb withRange:NSMakeRange(draw ? round-1 : round,1)];
+			[blit endEncoding];
+		}
+		if (draw) {
+			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.colorAttachments[0].texture = target;
+			pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+			pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,1,1);
+			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+			if (!enc) { [t fail:@"ICB slots render encoder"]; return; }
+			[enc setRenderPipelineState:render];
+			[enc useResource:left usage:MTLResourceUsageRead stages:MTLRenderStageVertex|MTLRenderStageFragment];
+			[enc useResource:right usage:MTLResourceUsageRead stages:MTLRenderStageVertex|MTLRenderStageFragment];
+			[enc setVertexBuffer:left offset:0 atIndex:1];
+			[enc setFragmentBuffer:left offset:0 atIndex:2];
+			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			[enc executeCommandsInBuffer:icb indirectBuffer:range indirectBufferOffset:16];
+			[enc setVertexBuffer:left offset:32 atIndex:1];
+			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			[enc endEncoding];
+		} else {
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (!enc) { [t fail:@"ICB slots compute encoder"]; return; }
+			[enc setComputePipelineState:compute];
+			[enc useResource:left usage:MTLResourceUsageRead];
+			[enc useResource:right usage:MTLResourceUsageWrite];
+			if (round == 0) [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0,n)];
+			else [enc executeCommandsInBuffer:icb indirectBuffer:range indirectBufferOffset:16];
+			[enc endEncoding];
+		}
+		NSString *problem = nil;
+		if (!finish(cb,&problem)) { [t fail:@"ICB slots round %u %@",round,problem]; return; }
+		guards[4]=draw ? 0 : 1; guards[5]=draw ? 2 : 3;
+		if (memcmp(range.contents,guards,sizeof guards)) { [t fail:@"slot range %u",round]; return; }
+		if (draw) {
+			uint8_t pixels[H][W][4] = {};
+			[target getBytes:pixels bytesPerRow:sizeof pixels[0] fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+			for (unsigned y=0; y<H; ++y) for (unsigned x=0; x<W; ++x) {
+				BOOL live = !round || x != round;
+				uint8_t expected[] = {live ? (x==1 ? 160 : x==2 ? 96 : 32) : 0,live ? 255 : 0,live ? 0 : 255,255};
+				if (memcmp(pixels[y][x],expected,4)) {
+					const uint8_t *p=pixels[y][x];
+					[t fail:@"ICB slot %u (%u,%u) got %u,%u,%u,%u",round,x,y,p[0],p[1],p[2],p[3]]; return;
+				}
+			}
+		} else {
+			for (unsigned i=0; i<Words; ++i) {
+				BOOL live = i>=4 && i<8 && (!round || (i>4 && i!=4+round));
+				uint32_t expected = live ? l[i]+7 : 0x98765432;
+				if (r[i]!=expected) { [t fail:@"ICB slot round %u word %u got %x wanted %x",round,i,r[i],expected]; return; }
+			}
+		}
+	}
+	[t pass:@"%@, 3 rounds with reset, rebinding and guards", draw ? @"48 RGBA pixels" : @"48 words"];
+}
+
+static void test_metal_icb_compute_slots(MetalTest *t) { sc84_icb_slots(t,NO); }
+static void test_metal_icb_render_slots(MetalTest *t) { sc84_icb_slots(t,YES); }
+
+/* metal.int64.wide
+ * Arithmetic already compiled on f4bb72de. Compare both halves on the GPU.
+ */
+static NSString *const i84source = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void i84wide(device const ulong *in [[buffer(0)]],device ulong *out [[buffer(1)]],uint i [[thread_position_in_grid]]) {\n"
+    "  ulong x=in[3*i],y=in[3*i+1];uint n=uint(in[3*i+2]);long a=as_type<long>(x),b=as_type<long>(y);\n"
+    "  uint j=12*i;out[j]=x+y;out[j+1]=x-y;out[j+2]=x*y;out[j+3]=mulhi(x,y);\n"
+    "  out[j+4]=as_type<ulong>(mulhi(a,b));out[j+5]=x/y;out[j+6]=x%y;\n"
+    "  out[j+7]=as_type<ulong>(a/b);out[j+8]=as_type<ulong>(a%b);\n"
+    "  out[j+9]=x<<n;out[j+10]=x>>n;out[j+11]=as_type<ulong>(a>>n);\n"
+    "}\n";
+static void
+test_metal_int64_wide(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	const uint64_t top = UINT64_C(1)<<63;
+	const uint64_t data[][3] = {
+		{0xffffffffu,1,31}, {UINT64_C(0x100000000),1,32}, {top+3,7,33}, {top-7,(uint64_t)-13,37},
+		{~0ull,top+5,45}, {top,top-1,48}, {UINT64_C(0x123456789abcdef),UINT64_C(0xfedcba9876543210),51},
+		{UINT64_C(0x9800ffff80000000),UINT64_C(0x100000003),62}, {top+1,top+3,63}, {0,top,0}
+	};
+	const unsigned count = sizeof(data)/sizeof(data[0]);
+	NSError *err=nil;
+	MTLCompileOptions *opts=[MTLCompileOptions new];
+	opts.languageVersion=MTLLanguageVersion2_4;
+	id<MTLLibrary> lib=[g_device newLibraryWithSource:i84source options:opts error:&err];
+	id<MTLFunction> fn=[lib newFunctionWithName:@"i84wide"];
+	if (!fn) { [t fail:@"wide library %@",err]; return; }
+	id<MTLComputePipelineState> ps=[g_device newComputePipelineStateWithFunction:fn error:&err];
+	id<MTLBuffer> in=[g_device newBufferWithBytes:data length:sizeof(data) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out=[g_device newBufferWithLength:count*12*sizeof(uint64_t) options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb=[[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> ce=[cb computeCommandEncoder];
+	if (!ps || !in || !out.contents || !ce) { [t fail:@"wide setup %@",err]; return; }
+	memset(out.contents,0xcc,out.length);
+	[ce setComputePipelineState:ps];
+	[ce setBuffer:in offset:0 atIndex:0];
+	[ce setBuffer:out offset:0 atIndex:1];
+	[ce dispatchThreadgroups:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+	[ce endEncoding];
+	NSString *why=nil;
+	if (!finish(cb,&why)) { [t fail:@"wide command %@",why]; return; }
+	const uint64_t *actual=out.contents;
+	for (unsigned i=0;i<count;i++) {
+		const uint64_t x=data[i][0],y=data[i][1],n=data[i][2];
+		const int64_t a=(int64_t)x,b=(int64_t)y;
+		const uint64_t ref[12]={x+y,x-y,x*y,(uint64_t)(((unsigned __int128)x*y)>>64),
+		    (uint64_t)((unsigned __int128)((__int128)a*b)>>64),x/y,x%y,(uint64_t)(a/b),(uint64_t)(a%b),
+		    x<<n,x>>n,(x&top)?~(~x>>n):x>>n};
+		for (unsigned j=0;j<12;j++) if (actual[12*i+j]!=ref[j]) {
+			[t fail:@"wide row %u op %u got %016llx expected %016llx",i,j,
+			    (unsigned long long)actual[12*i+j],(unsigned long long)ref[j]]; return;
+		}
+	}
+	[t pass:@"120 exact wide results, signed and unsigned, shifts 0,31,32,33,37,45,48,51,62,63"];
+}
+
+/* metal.limit.width16384, metal.limit.height16384, metal.limit.shared16384, metal.limit.threads512, metal.limit.fragment60, metal.limit.color32
+ * Exercise the limits even when supportsFamily:Apple3 is still NO.
+ * Compile each shader separately so unsupported limits remain independent.
+ */
+
+static NSString *const kSC84LimitDim = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void dim84(texture2d<uint, access::read> src [[texture(0)]], device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+    "    uint n = i < 2u ? i : 16380u+i;\n"
+    "    uint2 p = src.get_width()==1u ? uint2(0u,n) : uint2(n,0u);\n"
+    "    out[i] = src.read(p).r;\n"
+    "    if (i==0u) { out[4] = src.get_width(); out[5] = src.get_height(); }\n"
+    "}\n";
+
+static NSString *const kSC84LimitShared = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void share84(device uint *out [[buffer(0)]], threadgroup uint *s [[threadgroup(0)]], uint t [[thread_position_in_threadgroup]]) {\n"
+    "    threadgroup uint first[64];\n"
+    "    first[t] = t ^ 0x12345678u;\n"
+    "    for (uint i=t; i<4032u; i+=64u) s[i] = (i+64u) ^ 0x12345678u;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint i=t; i<4032u; i+=64u) out[i] = s[4031u-i];\n"
+    "    out[4032u+t] = first[63u-t];\n"
+    "}\n";
+
+static NSString *const kSC84LimitThreads = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void threads84(device uint *out [[buffer(0)]], uint t [[thread_position_in_threadgroup]], uint n [[threads_per_threadgroup]]) {\n"
+    "    out[t] = (n << 16) | t;\n"
+    "}\n";
+
+static void
+sc84_limit_compute(MetalTest *t, NSString *source, NSString *name, unsigned threads,
+    unsigned words, BOOL tall)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	if (!lib) { [t fail:@"%@ library %@",name,error]; return; }
+	id<MTLFunction> fn = [lib newFunctionWithName:name];
+	if (!fn) { [t fail:@"%@ missing",name]; return; }
+	id<MTLComputePipelineState> pipe = [g_device newComputePipelineStateWithFunction:fn error:&error];
+	if (!pipe) { [t fail:@"%@ pipeline %@",name,error]; return; }
+	NSUInteger maxX = g_device.maxThreadsPerThreadgroup.width;
+	NSUInteger maxN = pipe.maxTotalThreadsPerThreadgroup;
+	NSUInteger shared = [g_device respondsToSelector:@selector(maxThreadgroupMemoryLength)] ?
+	    g_device.maxThreadgroupMemoryLength : 0;
+	[t note:@"%@ threads/device=%lu pipeline=%lu shared/device=%lu",name,
+	    (unsigned long)maxX,(unsigned long)maxN,(unsigned long)shared];
+	if (maxX < threads || maxN < threads) { [t fail:@"%@ limit below %u",name,threads]; return; }
+	if (words == 4096) {
+		NSUInteger fixed = pipe.staticThreadgroupMemoryLength;
+		if (shared < 16384) { [t fail:@"reported shared-memory limit below 16384"]; return; }
+		if (fixed != 256) { [t fail:@"static threadgroup bytes %lu, expected 256",(unsigned long)fixed]; return; }
+		[t note:@"threadgroup layout 256 static + 16128 dynamic"];
+	}
+	id<MTLBuffer> out = [g_device newBufferWithLength:words*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+	if (!out || !out.contents) { [t fail:@"%@ output",name]; return; }
+	memset(out.contents,0,words*sizeof(uint32_t));
+	unsigned width = tall ? 1 : 16384, height = tall ? 16384 : 1;
+	const uint32_t tags[] = {0x101f12f0u,0x45798254u,0x81234567u,0xeaaeadccu,width,height};
+	id<MTLTexture> tex = nil;
+	if (words == 6) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+		    width:width height:height mipmapped:NO];
+		td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageShaderRead;
+		tex = [g_device newTextureWithDescriptor:td];
+		if (!tex) { [t fail:@"allocate %ux%u",width,height]; return; }
+		unsigned indices[] = {0,1,16382,16383};
+		for (unsigned i=0; i<4; ++i) {
+			unsigned p = indices[i];
+			[tex replaceRegion:MTLRegionMake2D(tall?0:p,tall?p:0,1,1) mipmapLevel:0
+			    withBytes:&tags[i] bytesPerRow:4];
+		}
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+	if (!e) { [t fail:@"%@ encoder",name]; return; }
+	[e setComputePipelineState:pipe];
+	[e setBuffer:out offset:0 atIndex:0];
+	if (tex) [e setTexture:tex atIndex:0];
+	if (words == 4096) [e setThreadgroupMemoryLength:16128 atIndex:0];
+	[e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+	[e endEncoding];
+	NSString *why = nil;
+	if (!finish(cb,&why)) { [t fail:@"%@ %@",name,why]; return; }
+	const uint32_t *got = out.contents;
+	for (unsigned i=0; i<words; ++i) {
+		uint32_t want = tex ? tags[i] : (words == 4096 ? ((4095u-i)^0x12345678u) : ((512u<<16)|i));
+		if (got[i]!=want) { [t fail:@"%@ word %u=%08x expected %08x",name,i,got[i],want]; return; }
+	}
+	[t pass:@"%@ %u threads, %u words exact",name,threads,words];
+}
+
+static void test_metal_width16384(MetalTest *t)  { sc84_limit_compute(t,kSC84LimitDim,@"dim84",4,6,NO); }
+static void test_metal_height16384(MetalTest *t) { sc84_limit_compute(t,kSC84LimitDim,@"dim84",4,6,YES); }
+static void test_metal_shared16384(MetalTest *t) { sc84_limit_compute(t,kSC84LimitShared,@"share84",64,4096,NO); }
+static void test_metal_threads512(MetalTest *t)  { sc84_limit_compute(t,kSC84LimitThreads,@"threads84",512,512,NO); }
+
+static NSString *const kSC84LimitVaryings = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct V { float4 pos [[position]];\n"
+    "    float4 a0; float4 a1; float4 a2; float4 a3; float4 a4;\n"
+    "    float4 a5; float4 a6; float4 a7; float4 a8; float4 a9;\n"
+    "    float4 a10; float4 a11; float4 a12; float4 a13; float4 a14; };\n"
+    "vertex V full84(uint i [[vertex_id]],constant float4 *a [[buffer(0)]]) {\n"
+    "    V o; o.pos=float4(i==1u ? 3.0f : -1.0f, i==2u ? 3.0f : -1.0f,0,1);\n"
+    "    o.a0=a[0]; o.a1=a[1]; o.a2=a[2]; o.a3=a[3]; o.a4=a[4];\n"
+    "    o.a5=a[5]; o.a6=a[6]; o.a7=a[7]; o.a8=a[8]; o.a9=a[9];\n"
+    "    o.a10=a[10]; o.a11=a[11]; o.a12=a[12]; o.a13=a[13]; o.a14=a[14]; return o;\n"
+    "}\n"
+    "fragment float4 shade84(V v [[stage_in]]) {\n"
+    "    float4 s=v.a0+v.a1+v.a2+v.a3+v.a4+v.a5+v.a6+v.a7+v.a8+v.a9+v.a10+v.a11+v.a12+v.a13+v.a14;\n"
+    "    return floor(s+0.5f)/255.0f;\n"
+    "}\n";
+
+static NSString *const kSC84LimitColor = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct M { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; float4 c2 [[color(2)]]; float4 c3 [[color(3)]];\n"
+    "    float4 c4 [[color(4)]]; float4 c5 [[color(5)]]; float4 c6 [[color(6)]]; float4 c7 [[color(7)]]; };\n"
+    "vertex float4 full84(uint i [[vertex_id]]) {\n"
+    "    return float4(i==1u ? 3.0f : -1.0f, i==2u ? 3.0f : -1.0f,0,1);\n"
+    "}\n"
+    "fragment M shade84() {\n"
+    "    M o; float4 v=float4(1,2,3,4);\n"
+    "    o.c0=v/255.0f; o.c1=(v+4.0f)/255.0f; o.c2=(v+8.0f)/255.0f; o.c3=(v+12.0f)/255.0f;\n"
+    "    o.c4=(v+16.0f)/255.0f; o.c5=(v+20.0f)/255.0f; o.c6=(v+24.0f)/255.0f; o.c7=(v+28.0f)/255.0f;\n"
+    "    return o;\n"
+    "}\n";
+
+static void
+sc84_limit_render(MetalTest *t, BOOL mrt)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:(mrt ? kSC84LimitColor : kSC84LimitVaryings)
+	    options:nil error:&error];
+	if (!lib) { [t fail:@"render limit library %@",error]; return; }
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"full84"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"shade84"];
+	if (!pd.vertexFunction || !pd.fragmentFunction) { [t fail:@"missing render stages"]; return; }
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:8 height:8 mipmapped:NO];
+	td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget;
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	unsigned count = mrt ? 8 : 1;
+	for (unsigned j=0; j<count; ++j) {
+		pd.colorAttachments[j].pixelFormat = td.pixelFormat;
+		id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+		if (!dst) { [t fail:@"allocate colour %u",j]; return; }
+		rp.colorAttachments[j].texture = dst;
+		rp.colorAttachments[j].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[j].clearColor = MTLClearColorMake(0,0,0,0);
+		rp.colorAttachments[j].storeAction = MTLStoreActionStore;
+	}
+	id<MTLRenderPipelineState> pipe = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!pipe) { [t fail:@"render pipeline %@",error]; return; }
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+	if (!e) { [t fail:@"render encoder"]; return; }
+	[e setRenderPipelineState:pipe];
+	if (!mrt) {
+		float values[15][4];
+		for (unsigned j=0; j<15; ++j) for (unsigned c=0; c<4; ++c) values[j][c] = 1+j+c;
+		[e setVertexBytes:values length:sizeof values atIndex:0];
+	}
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	NSString *why = nil;
+	if (!finish(cb,&why)) { [t fail:@"render %@",why]; return; }
+	for (unsigned j=0; j<count; ++j) {
+		uint8_t pixels[64][4] = {{0}};
+		[rp.colorAttachments[j].texture getBytes:pixels bytesPerRow:32
+		    fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+		for (unsigned i=0; i<64; ++i) for (unsigned c=0; c<4; ++c) {
+			unsigned want = mrt ? (4*j+1+c) : (120+15*c);
+			if (pixels[i][c]!=want) {
+				[t fail:@"attachment %u pixel %u lane %u = %u expected %u",j,i,c,(unsigned)pixels[i][c],want];
+				return;
+			}
+		}
+	}
+	[t pass:@"%@, all pixels exact",mrt ? @"8 RGBA8 colours / 32 B per sample" : @"15 float4 / 60 fragment inputs"];
+}
+
+static void test_metal_fragment60(MetalTest *t) { sc84_limit_render(t,NO); }
+static void test_metal_color32(MetalTest *t)    { sc84_limit_render(t,YES); }
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -25231,6 +26002,19 @@ static const struct {
 	{ "metal.binary.archive.payload", test_metal_binary_archive_payload },
 	{ "metal.icb.render.indexed", test_metal_icb_render_indexed },
 	{ "metal.xr.round", test_metal_xr_round },
+	{ "metal.depth.transient.mip", test_metal_depth_transient_mip },
+	{ "metal.apple3.patch.sparse32", test_metal_patch_sparse32 },
+	{ "metal.apple3.patch.perpatch", test_metal_patch_perpatch },
+	{ "metal.xr.mrt.resolve", test_metal_xr_mrt_resolve },
+	{ "metal.icb.compute.slots", test_metal_icb_compute_slots },
+	{ "metal.icb.render.slots", test_metal_icb_render_slots },
+	{ "metal.int64.wide", test_metal_int64_wide },
+	{ "metal.limit.width16384", test_metal_width16384 },
+	{ "metal.limit.height16384", test_metal_height16384 },
+	{ "metal.limit.shared16384", test_metal_shared16384 },
+	{ "metal.limit.threads512", test_metal_threads512 },
+	{ "metal.limit.fragment60", test_metal_fragment60 },
+	{ "metal.limit.color32", test_metal_color32 },
 	{ "metal.occlusion.reset", test_metal_occlusion_reset },
 	{ "metal.sampler.compare", test_metal_sampler_compare },
 	{ "metal.depth.gather", test_metal_depth_gather },
