@@ -23130,6 +23130,137 @@ test_metal_icb_barrier(MetalTest *t)
 	[t pass:@"4 dependent ICB dispatches with setBarrier, 64 words increased by 12"];
 }
 
+/* The port's texture entry point takes tightly packed rows. A snapshot at
+ * creation misses later CPU writes. A mirror updated only at commit misses
+ * the immediate CPU read. The GPU must also see an edit after that read,
+ * and make its own writes visible in the original pages without getBytes. */
+@protocol SCTextureImport <NSObject>
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
+@end
+
+enum { NCTSide = 64, NCTRow = NCTSide * 4, NCTBytes = NCTSide * NCTRow, NCTPixels = NCTSide * NCTSide };
+
+static uint32_t
+nct_pixel(unsigned i, unsigned tag)
+{
+	return 0xff000000u | (tag << 16) | ((i / NCTSide) << 8) | (i % NCTSide);
+}
+
+/* The copied block and the test share the page, even on early release. */
+@interface SCTexturePage : NSObject {
+@public
+	void *bytes;
+	_Atomic unsigned calls, invalid, mayRelease;
+}
+@end
+
+@implementation SCTexturePage
+- (void)dealloc { free(bytes); }
+@end
+
+static BOOL
+nct_round(MetalTest *t, SCTexturePage *page, unsigned round)
+{
+	unsigned cpu = 0x31 + round, gpu = 0xa7 + round;
+	uint32_t *mine = page->bytes;
+	memset(mine, 0x5a, NCTBytes);
+	__attribute__((objc_precise_lifetime)) id<MTLTexture> view = nil;
+	@autoreleasepool {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		    width:NCTSide height:NCTSide mipmapped:NO];
+		d.storageMode = MTLStorageModeShared;
+		d.allowGPUOptimizedContents = NO;
+		d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+		id<MTLTexture> base = [(id<SCTextureImport>)g_device newTextureWithBytesNoCopy:mine length:NCTBytes descriptor:d
+		    deallocator:^(void *p, NSUInteger n) {
+			unsigned error = p != page->bytes || n != NCTBytes;
+			if (!page->mayRelease) error |= 2;
+			else for (unsigned i = 0; i < NCTPixels; i++) {
+				if (mine[i] != nct_pixel(i, gpu)) { error |= 4; break; }
+			}
+			page->invalid |= error;
+			page->calls++;
+		}];
+		if (!base) { [t fail:@"nil texture over one 16 KiB page"]; return NO; }
+		view = [base newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+	}
+	if (!view || view.storageMode != MTLStorageModeShared || page->calls) {
+		[t fail:@"missing shared texture view or released at creation"]; return NO;
+	}
+	/* Check both CPU directions before a commit can refresh a shadow. */
+	for (unsigned i = 0; i < NCTPixels; i++) mine[i] = nct_pixel(i, cpu);
+	MTLRegion last = MTLRegionMake2D(NCTSide-1, NCTSide-1, 1, 1);
+	uint32_t expected = nct_pixel(NCTPixels-1, cpu), pixel = 0;
+	[view getBytes:&pixel bytesPerRow:4 fromRegion:last mipmapLevel:0];
+	if (pixel != expected) {
+		[t fail:@"texture snapshot: last CPU pixel %#x, expected %#x", pixel, expected]; return NO;
+	}
+	pixel ^= 0x00ff0000;
+	[view replaceRegion:last mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
+	if (mine[NCTPixels-1] != pixel) {
+		[t fail:@"texture store missed the caller's page"]; return NO;
+	}
+	mine[NCTPixels-1] = expected; /* the GPU must see this later edit too */
+	id<MTLBuffer> src = [g_device newBufferWithLength:NCTBytes options:MTLResourceStorageModeShared];
+	id<MTLBuffer> dst = [g_device newBufferWithLength:NCTBytes options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!src.contents || !dst.contents || !cb) { [t fail:@"missing blit buffers"]; return NO; }
+	uint32_t *in = src.contents, *out = dst.contents;
+	for (unsigned i = 0; i < NCTPixels; i++) in[i] = nct_pixel(i, gpu);
+	memset(out, 0, NCTBytes);
+	@autoreleasepool {
+		id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+		if (!enc) { [t fail:@"missing blit encoder"]; return NO; }
+		MTLSize size = MTLSizeMake(NCTSide, NCTSide, 1);
+		MTLOrigin origin = MTLOriginMake(0, 0, 0);
+		[enc copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size toBuffer:dst
+		    destinationOffset:0 destinationBytesPerRow:NCTRow destinationBytesPerImage:NCTBytes];
+		[enc copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:NCTRow sourceBytesPerImage:NCTBytes sourceSize:size
+		    toTexture:view destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+		[enc endEncoding];
+		if (round) view = nil;  /* let the command alone hold it */
+	}
+	if (page->calls) { [t fail:@"release before commit"]; return NO; }
+	if (round) page->mayRelease = 1;
+	NSString *why = nil;
+	if (!finish(cb, &why)) { [t fail:@"texture blits %@", why]; return NO; }
+	for (unsigned i = 0; i < NCTPixels; i++) {
+		if (out[i] != nct_pixel(i, cpu)) {
+			[t fail:@"GPU read %u got %#x expected %#x", i, out[i], nct_pixel(i, cpu)]; return NO;
+		}
+		if (mine[i] != nct_pixel(i, gpu)) {
+			[t fail:@"GPU write %u got %#x expected %#x", i, mine[i], nct_pixel(i, gpu)]; return NO;
+		}
+	}
+	if (!round && page->calls) { [t fail:@"release with view alive"]; return NO; }
+	page->mayRelease = 1;
+	return YES;
+}
+
+static void
+test_metal_texture_nocopy(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	if (![NSStringFromClass(object_getClass(g_device)) hasPrefix:@"Arcturus"]) {
+		[t skip:@"the Arcturus shared texture entry point only"]; return;
+	}
+	if (![g_device respondsToSelector:@selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:)]) {
+		[t fail:@"missing shared texture entry point"]; return;
+	}
+	for (unsigned round = 0; round < 2; round++) {
+		SCTexturePage *page = [SCTexturePage new];
+		if (!page || posix_memalign(&page->bytes, NCTBytes, NCTBytes)) { [t fail:@"no aligned page"]; return; }
+		@autoreleasepool { if (!nct_round(t, page, round)) return; }
+		for (unsigned i = 0; i < 100 && !page->calls; i++) usleep(10000);
+		unsigned count = page->calls, invalid = page->invalid;
+		if (count != 1 || invalid) {
+			[t fail:@"round %u release count %u errors %u (args=1 early=2 pixels=4)", round, count, invalid]; return;
+		}
+	}
+	[t pass:@"BGRA8 64x64, CPU and GPU shared 4096 pixels twice, view and command retained, released once each"];
+}
+
 /* (build 79) -newBufferWithBytesNoCopy:: the buffer is the program's own memory. What the program writes after making it the GPU must
  * see, what the GPU writes the program must see in its own memory, and the deallocator runs once, when nobody uses it any more. A driver
  * that copies the bytes passes none of the three. */
@@ -23360,6 +23491,7 @@ static const struct {
 	{ "metal.render.buffer.barrier", test_metal_render_barrier },
 	{ "metal.icb.compute.barrier", test_metal_icb_barrier },
 	{ "metal.buffer.nocopy", test_metal_buffer_nocopy },
+	{ "metal.texture.nocopy", test_metal_texture_nocopy },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },
