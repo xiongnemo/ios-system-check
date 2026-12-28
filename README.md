@@ -287,6 +287,20 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
   - On the phone (2026-12-28, the iOS 27 port): 144 PASS, 0 FAIL, 5 SKIP of the Metal page's 149. `metal.vertex.stride` said
     FAIL at first, and the port and the check were both wrong: they looked for `MTLBufferLayoutStrideDynamic` as a symbol of
     Metal, and it is a constant of its headers.
+- In build 78 (not released yet), twelve checks of what an application may count on from an A9 on:
+  - `metal.occlusion.reset`: two render encoders count their fragments into one visibility result buffer.
+  - `metal.sampler.compare`: all eight compare functions of a depth sampler, set by the application and written in the shader.
+  - `metal.depth.gather`: `gather_compare` on a depth texture, with an offset and a clamped edge.
+  - `metal.arrays.direct`: textures and samplers picked from an array with an index of each thread's own.
+  - `metal.volume.astc`: 3D textures of ASTC blocks, with their mip levels.
+  - `metal.int64.bits`: bit fields and bit reversal of 64-bit integers, across the two halves.
+  - `metal.depth.resolve`, `metal.depth.resolve2` and `metal.depth.resolve.s8`: a depth attachment of 4 and of 2 samples resolved to
+    sample 0, alone and with a stencil that must stay as it is. `metal.depth.samples` reads the samples by hand (least and greatest).
+  - `metal.render.buffer.barrier`: what a vertex and a fragment function write into a buffer, read by the next draw of the pass.
+  - `metal.icb.compute.barrier`: four dispatches of an indirect command buffer, each building on the one before.
+  - On the phone (2026-12-28, the iOS 27 port with `metal_apple3=SystemCheck`, off by default): 155 PASS, 0 FAIL, 6 SKIP of the Metal
+    page's 161. The sixth SKIP is `metal.prog.overlap`: with that switch the port lets no two draws that write a buffer run at once,
+    so the check has nothing to look at. The iOS 16.5 port has not run them yet.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

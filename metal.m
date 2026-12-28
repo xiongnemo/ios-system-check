@@ -21704,6 +21704,1430 @@ test_metal_icb_render(MetalTest *t)
 	[t pass:@"ICB [1,5) drew columns 1/3/4 by baseInstance, then 1/4 after reset. All 64 pixels matched"];
 }
 
+static void
+test_metal_occlusion_reset(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; };\n"
+	    "vertex V vis_v(uint i [[vertex_id]]) {\n"
+	    "    V v; v.p = float4(i == 1 ? 3.f : -1.f, i == 2 ? 3.f : -1.f, 0.5f, 1.f); return v;\n"
+	    "}\n"
+	    "fragment float4 vis_f() { return float4(1,0,0,1); }\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> vf = [lib newFunctionWithName:@"vis_v"];
+	id<MTLFunction> ff = [lib newFunctionWithName:@"vis_f"];
+	if (!vf || !ff) {
+		[t fail:@"visibility functions: %@", error.localizedDescription ?: @"missing vis_v or vis_f"];
+		return;
+	}
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = vf;
+	pd.fragmentFunction = ff;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLRenderPipelineState> pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!pipeline) {
+		[t fail:@"visibility pipeline: %@", error.localizedDescription ?: @"no pipeline"];
+		return;
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:4 height:4 mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> color = [g_device newTextureWithDescriptor:td];
+	td.pixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLTexture> depth = [g_device newTextureWithDescriptor:td];
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthWriteEnabled = NO;
+	ds.depthCompareFunction = MTLCompareFunctionLess;
+	id<MTLDepthStencilState> visible = [g_device newDepthStencilStateWithDescriptor:ds];
+	ds.depthCompareFunction = MTLCompareFunctionGreater;
+	id<MTLDepthStencilState> hidden = [g_device newDepthStencilStateWithDescriptor:ds];
+	const NSUInteger size = 65536, last = size - sizeof(uint64_t);
+	id<MTLBuffer> results = [g_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+	id<MTLBuffer> snapshot = [g_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!color || !depth || !visible || !hidden || !results || !snapshot || !cb) {
+		[t fail:@"visibility: missing render target, depth state, buffer or command buffer"];
+		return;
+	}
+	memset(results.contents, 0xee, size);
+	memset(snapshot.contents, 0xcc, size);
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = color;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.depthAttachment.texture = depth;
+	pass.depthAttachment.loadAction = MTLLoadActionClear;
+	pass.depthAttachment.clearDepth = 1.0;
+	pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+	pass.visibilityResultBuffer = results;
+	for (unsigned i = 0; i < 2; ++i) {
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!e) {
+			[t fail:@"visibility: no render encoder %u", i];
+			return;
+		}
+		[e setRenderPipelineState:pipeline];
+		[e setDepthStencilState:visible];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; /* disabled */
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		if (!i) {
+			[e setScissorRect:(MTLScissorRect){0, 0, 2, 4}];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e setScissorRect:(MTLScissorRect){0, 0, 1, 4}];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:last];
+		[e setScissorRect:(MTLScissorRect){0, 0, 4, 4}];
+		if (i) [e setDepthStencilState:hidden];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (!i) {
+			id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+			if (!blit) {
+				[t fail:@"visibility: no snapshot encoder"];
+				return;
+			}
+			[blit copyFromBuffer:results sourceOffset:0 toBuffer:snapshot destinationOffset:0 size:size];
+			[blit endEncoding];
+		}
+	}
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"visibility: %@", problem];
+		return;
+	}
+	const uint64_t *a = snapshot.contents, *b = results.contents;
+	NSUInteger high = last / sizeof(uint64_t);
+	if (a[0] != 12 || a[high] != 16 || b[0] != 4 || b[high] != 0) {
+		[t fail:@"visibility at byte 0 and 65528: %llu,%llu then %llu,%llu (want 12,16 then 4,0)",
+		    a[0], a[high], b[0], b[high]];
+		return;
+	}
+	[t pass:@"visibility at byte 0 and 65528: 12,16 then 4,0 (two encoders, one result buffer)"];
+}
+
+static void
+test_metal_sampler_compare(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	static const char *const names[] = {
+		"never", "less", "equal", "less_equal", "greater", "not_equal", "greater_equal", "always"
+	};
+	NSString *header =
+	    @"#include <metal_stdlib>\n"
+	     "using namespace metal;\n"
+	     "struct D { float4 p [[position]]; };\n"
+	     "vertex D draw_depth(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+	     "  D v; v.p = float4(i==1 ? 3.f : -1.f, i==2 ? 3.f : -1.f, z, 1.f); return v;\n"
+	     "}\n";
+	// Eight constexpr samplers plus eight runtime ones per module.
+	id<MTLLibrary> libs[2];
+	NSError *error = nil;
+	for (unsigned f = 0; f < 2; ++f) {
+		NSMutableString *source = [header mutableCopy];
+		[source appendFormat:@"kernel void shadow%u(depth2d<float> d [[texture(0)]],\n", f];
+		for (unsigned k = 0; k < 8; ++k) {
+			[source appendFormat:@" sampler s%u [[sampler(%u)]],\n", k, k];
+		}
+		[source appendString:
+		    @" device float4 *dst [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+		     " float2 uv = i==5 ? float2(.375f,.5f) : i==4 ? float2(.5f) :\n"
+		     "     float2((i&1u) ? .75f : .25f, (i&2u) ? .75f : .25f);\n"];
+		for (unsigned k = 0; k < 8; ++k) {
+			[source appendFormat:
+			    @" constexpr sampler c%u(address::clamp_to_edge, filter::%s, compare_func::%s);\n"
+			     " dst[8*i+%u] = float4(d.sample_compare(s%u,uv,.5f,level(0.f)),\n"
+			     "                      d.sample_compare(c%u,uv,.5f,level(0.f)),\n"
+			     "                      d.sample(s%u,uv,level(0.f)),d.sample(c%u,uv,level(0.f)));\n",
+			    k, f ? "linear" : "nearest", names[k], k, k, k, k, k];
+		}
+		[source appendString:@"}\n"];
+		libs[f] = [g_device newLibraryWithSource:source options:nil error:&error];
+		if (!libs[f]) {
+			[t fail:@"comparison shader %u: %@", f, error.localizedDescription ?: @"no library"];
+			return;
+		}
+	}
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [libs[0] newFunctionWithName:@"draw_depth"];
+	if (!pd.vertexFunction) {
+		[t fail:@"comparison shader library: %@", error.localizedDescription ?: @"no draw_depth"];
+		return;
+	}
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLRenderPipelineState> render = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:2 height:2 mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> depth = [g_device newTextureWithDescriptor:td];
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthWriteEnabled = YES;
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	id<MTLDepthStencilState> write = [g_device newDepthStencilStateWithDescriptor:ds];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!render || !write || !depth || !cb) {
+		[t fail:@"depth setup: %@", error.localizedDescription ?: @"no pipeline, depth, state or command buffer"];
+		return;
+	}
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.depthAttachment.texture = depth;
+	pass.depthAttachment.loadAction = MTLLoadActionClear;
+	pass.depthAttachment.clearDepth = 0;
+	pass.depthAttachment.storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!e) {
+		[t fail:@"comparison depth encoder"];
+		return;
+	}
+	[e setRenderPipelineState:render];
+	[e setDepthStencilState:write];
+	const float z[4] = { .25f, .5f, .75f, .5f };
+	for (unsigned i = 0; i < 4; ++i) {
+		[e setVertexBytes:&z[i] length:sizeof(float) atIndex:0];
+		[e setScissorRect:(MTLScissorRect){i & 1, i >> 1, 1, 1}];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e endEncoding];
+	id<MTLBuffer> results[2];
+	for (unsigned f = 0; f < 2; ++f) {
+		id<MTLFunction> fn = [libs[f] newFunctionWithName:f ? @"shadow1" : @"shadow0"];
+		id<MTLComputePipelineState> ps = fn ? [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
+		const unsigned n = f ? 6 : 4;
+		results[f] = [g_device newBufferWithLength:n * 8 * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+		id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+		if (!ps || !results[f] || !c) {
+			[t fail:@"comparison kernel %u: %@", f, error.localizedDescription ?: @"missing resources"];
+			return;
+		}
+		memset(results[f].contents, 0xff, results[f].length);
+		[c setComputePipelineState:ps];
+		[c setTexture:depth atIndex:0];
+		[c setBuffer:results[f] offset:0 atIndex:0];
+		for (unsigned k = 0; k < 8; ++k) {
+			MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+			sd.minFilter = sd.magFilter = f ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+			sd.compareFunction = (MTLCompareFunction)k;
+			id<MTLSamplerState> s = [g_device newSamplerStateWithDescriptor:sd];
+			if (!s) {
+				[t fail:@"nil sampler %s filter=%u", names[k], f];
+				return;
+			}
+			[c setSamplerState:s atIndex:k];
+		}
+		[c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(n,1,1)];
+		[c endEncoding];
+	}
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"comparison dispatch: %@", problem];
+		return;
+	}
+	// Bits correspond to the four texels in row-major order, ref=0.5.
+	const unsigned masks[] = { 0, 4, 10, 14, 1, 5, 11, 15 };
+	for (unsigned f = 0; f < 2; ++f) {
+		const float *out = results[f].contents;
+		for (unsigned i = 0; i < (f ? 6u : 4u); ++i) {
+			for (unsigned k = 0; k < 8; ++k) {
+				float compare = 0, raw = 0;
+				for (unsigned j = 0; j < 4; ++j) {
+					float weight = i < 4 ? (i == j) : i == 4 ? .25f : ((j & 1) ? .125f : .375f);
+					compare += weight * ((masks[k] >> j) & 1);
+					raw += weight * z[j];
+				}
+				const float *v = out + (i * 8 + k) * 4;
+				if (v[0] != compare || v[1] != compare || v[2] != raw || v[3] != raw) {
+					[t fail:@"compare %s filter=%u point=%u API/constexpr %g %g raw %g %g want %g raw %g",
+					    names[k], f, i, v[0], v[1], v[2], v[3], compare, raw];
+					return;
+				}
+			}
+		}
+	}
+	[t pass:@"8 functions, API/constexpr, nearest/linear, raw depth and per-tap comparison, 320 floats"];
+}
+
+static void
+test_metal_depth_gather(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source =
+	    @"#include <metal_stdlib>\n"
+	     "using namespace metal;\n"
+	     "struct D { float4 p [[position]]; };\n"
+	     "vertex D draw_depth(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+	     "  D v; v.p = float4(i==1 ? 3.f : -1.f, i==2 ? 3.f : -1.f, z, 1.f); return v;\n"
+	     "}\n"
+	     "kernel void gather_depth(depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]],\n"
+	     "                         device float4 *dst [[buffer(0)]]) {\n"
+	     "  constexpr sampler k(address::clamp_to_edge, filter::nearest, compare_func::greater);\n"
+	     "  float2 c = float2(.5f);\n"
+	     "  dst[0] = d.gather_compare(s,c,.25f);\n"
+	     "  dst[1] = d.gather_compare(s,c,.50f);\n"
+	     "  dst[2] = d.gather_compare(s,c,.75f);\n"
+	     "  dst[3] = d.gather_compare(k,c,.75f,int2(1,0));\n"
+	     "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"draw_depth"];
+	if (!pd.vertexFunction) {
+		[t fail:@"comparison shader library: %@", error.localizedDescription ?: @"no draw_depth"];
+		return;
+	}
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLRenderPipelineState> render = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:2 height:2 mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> depth = [g_device newTextureWithDescriptor:td];
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthWriteEnabled = YES;
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	id<MTLDepthStencilState> write = [g_device newDepthStencilStateWithDescriptor:ds];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!render || !write || !depth || !cb) {
+		[t fail:@"depth setup: %@", error.localizedDescription ?: @"no pipeline, depth, state or command buffer"];
+		return;
+	}
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.depthAttachment.texture = depth;
+	pass.depthAttachment.loadAction = MTLLoadActionClear;
+	pass.depthAttachment.clearDepth = 0;
+	pass.depthAttachment.storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!e) {
+		[t fail:@"comparison depth encoder"];
+		return;
+	}
+	[e setRenderPipelineState:render];
+	[e setDepthStencilState:write];
+	const float z[4] = { .125f, .375f, .625f, .875f };
+	for (unsigned i = 0; i < 4; ++i) {
+		[e setVertexBytes:&z[i] length:sizeof(float) atIndex:0];
+		[e setScissorRect:(MTLScissorRect){i & 1, i >> 1, 1, 1}];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e endEncoding];
+	id<MTLFunction> fn = [lib newFunctionWithName:@"gather_depth"];
+	id<MTLComputePipelineState> ps = fn ? [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
+	id<MTLBuffer> result = [g_device newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	sd.compareFunction = MTLCompareFunctionLess;
+	id<MTLSamplerState> s = [g_device newSamplerStateWithDescriptor:sd];
+	if (!ps || !s || !result) {
+		[t fail:@"depth gather setup: %@", error.localizedDescription ?: @"missing resources"];
+		return;
+	}
+	memset(result.contents, 0xff, result.length);
+	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	if (!c) {
+		[t fail:@"depth gather encoder unavailable"];
+		return;
+	}
+	[c setComputePipelineState:ps];
+	[c setTexture:depth atIndex:0];
+	[c setBuffer:result offset:0 atIndex:0];
+	[c setSamplerState:s atIndex:0];
+	[c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+	[c endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"depth gather: %@", problem];
+		return;
+	}
+	const float want[] = { 1,1,1,0, 1,1,0,0, 0,1,0,0, 0,0,1,1 };
+	const float *v = result.contents;
+	for (unsigned i = 0; i < 16; ++i) {
+		if (v[i] != want[i]) {
+			[t fail:@"depth gather sample %u lane %u: %g, want %g", i / 4, i % 4, v[i], want[i]];
+			return;
+		}
+	}
+	[t pass:@"depth gather: API Less 1110 1100 0100, constexpr Greater with offset and clamp 0011"];
+}
+
+static void
+test_metal_arrays_direct(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void picks(const array<texture2d<float>, 2> tx [[texture(3)]],\n"
+	    "                  const array<sampler, 2> sm [[sampler(5)]],\n"
+	    "                  device uchar4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+	    "    uint a = i & 1u, b = (i >> 1u) & 1u;\n"
+	    "    float r = tx[a].sample(sm[b], float2(1.25f, 0.5f), level(0.0f)).r;\n"
+	    "    float g = tx[a ^ 1u].read(uint2(0), 0).r;\n"
+	    "    out[i] = uchar4(round(float4(r, g, 0.0f, 1.0f) * 255.0f));\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> fn = [lib newFunctionWithName:@"picks"];
+	if (!fn) {
+		[t fail:@"direct array function missing %@", error.localizedDescription ?: @""];
+		return;
+	}
+	id<MTLComputePipelineState> ps = [g_device newComputePipelineStateWithFunction:fn error:&error];
+	if (!ps) {
+		[t fail:@"direct array pipeline refused %@", error.localizedDescription ?: @""];
+		return;
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+	    width:2 height:1 mipmapped:NO];
+	td.usage = MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	sd.normalizedCoordinates = YES;
+	sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+	id<MTLTexture> textures[2];
+	id<MTLSamplerState> samplers[2];
+	const uint8_t texels[2][2] = {{9,17}, {67,83}};
+	for (NSUInteger n = 0; n < 2; n++) {
+		textures[n] = [g_device newTextureWithDescriptor:td];
+		sd.sAddressMode = n ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+		samplers[n] = [g_device newSamplerStateWithDescriptor:sd];
+		if (!textures[n] || !samplers[n]) {
+			[t fail:@"missing direct texture or sampler %lu", (unsigned long)n];
+			return;
+		}
+		[textures[n] replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:texels[n] bytesPerRow:2];
+	}
+	id<MTLBuffer> out = [g_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+	if (!out.contents || !enc) {
+		[t fail:@"missing output or encoder"];
+		return;
+	}
+	memset(out.contents, 0x5a, 64);
+	[enc setComputePipelineState:ps];
+	[enc setTextures:textures withRange:NSMakeRange(3,2)];
+	[enc setSamplerStates:samplers withRange:NSMakeRange(5,2)];
+	[enc setBuffer:out offset:0 atIndex:0];
+	[enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(16,1,1)];
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"direct array dispatch failed %@", problem];
+		return;
+	}
+	const uint8_t *got = out.contents;
+	const uint8_t expected[4][4] = {{17,67,0,255}, {83,9,0,255}, {9,67,0,255}, {67,9,0,255}};
+	for (unsigned i = 0; i < 16; i++) for (unsigned c = 0; c < 4; c++) {
+		if (got[4*i+c] != expected[i&3][c]) {
+			[t fail:@"array lane %u channel %u got %u expected %u", i, c, got[4*i+c], expected[i&3][c]];
+			return;
+		}
+	}
+	[t pass:@"16 lanes, four texture/sampler pairs and opposite reads matched"];
+}
+
+static void
+test_metal_volume_astc(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void vol_astc(texture3d<float, access::sample> vol [[texture(0)]],\n"
+	    "                     sampler s [[sampler(0)]], device uchar4 *out [[buffer(0)]],\n"
+	    "                     uint i [[thread_position_in_grid]]) {\n"
+	    "    if (i >= 18) return;\n"
+	    "    float3 uv = i < 16 ? float3(float(i & 1)*0.5f + 0.25f, float((i>>1)&1)*0.5f + 0.25f,\n"
+	    "                                 float(i>>2)*0.25f + 0.125f)\n"
+	    "                       : float3(0.5f, 0.5f, float(i&1)*0.5f + 0.25f);\n"
+	    "    float4 rgba = vol.sample(s, uv, level(i < 16 ? 0.0f : 1.0f));\n"
+	    "    out[i] = uchar4(round(rgba * 255.0f));\n"
+	    "}\n";
+	NSError *e = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&e];
+	id<MTLFunction> fn = [lib newFunctionWithName:@"vol_astc"];
+	if (!fn) {
+		[t fail:@"volume function missing %@", e.localizedDescription ?: @""];
+		return;
+	}
+	id<MTLComputePipelineState> ps = [g_device newComputePipelineStateWithFunction:fn error:&e];
+	if (!ps) {
+		[t fail:@"volume pipeline refused %@", e.localizedDescription ?: @""];
+		return;
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	td.textureType = MTLTextureType3D;
+	td.pixelFormat = MTLPixelFormatASTC_4x4_LDR;
+	td.width = td.height = 8;
+	td.depth = 4;
+	td.mipmapLevelCount = 2;
+	td.usage = MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> tex = [g_device newTextureWithDescriptor:td];
+	if (!tex || tex.depth != 4 || tex.mipmapLevelCount != 2 || tex.textureType != MTLTextureType3D) {
+		[t fail:@"no 8x8x4 ASTC 4x4 LDR volume with two levels"];
+		return;
+	}
+
+	uint8_t blocks[18][16] = {0}, copy[18][16] = {0}, expected[18][4];
+	for (unsigned i = 0; i < 18; i++) {
+		/* ASTC LDR void-extent block and its four little-endian UNORM16 channels. */
+		const uint64_t tag = 0xfffffffffffffdfcULL;
+		memcpy(blocks[i], &tag, 8);
+		const unsigned bits = i < 16 ? i : (i == 16 ? 14 : 15);
+		for (unsigned c = 0; c < 4; c++) {
+			const uint8_t v = (bits & (1u << c)) ? 255 : 0;
+			blocks[i][8 + 2*c] = blocks[i][9 + 2*c] = expected[i][c] = v;
+		}
+	}
+	for (NSUInteger l = 0; l < 2; l++) {
+		MTLRegion r = MTLRegionMake3D(0,0,0,8 >> l,8 >> l,4 >> l);
+		const NSUInteger row = 32 >> l, image = 64 >> (2*l);
+		[tex replaceRegion:r mipmapLevel:l slice:0 withBytes:blocks[16*l] bytesPerRow:row bytesPerImage:image];
+		[tex getBytes:copy[16*l] bytesPerRow:row bytesPerImage:image fromRegion:r mipmapLevel:l slice:0];
+	}
+	if (memcmp(blocks, copy, sizeof blocks)) {
+		[t fail:@"ASTC volume block round-trip failed"];
+		return;
+	}
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	sd.normalizedCoordinates = YES;
+	sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+	sd.mipFilter = MTLSamplerMipFilterNearest;
+	id<MTLSamplerState> samp = [g_device newSamplerStateWithDescriptor:sd];
+	id<MTLBuffer> out = [g_device newBufferWithLength:sizeof expected options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+	if (!samp || !out.contents || !enc) {
+		[t fail:@"missing sampler, output or encoder"];
+		return;
+	}
+	memset(out.contents, 0x5a, sizeof expected);
+	[enc setComputePipelineState:ps];
+	[enc setTexture:tex atIndex:0];
+	[enc setSamplerState:samp atIndex:0];
+	[enc setBuffer:out offset:0 atIndex:0];
+	[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(18, 1, 1)];
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"volume sampling failed %@", problem];
+		return;
+	}
+	const uint8_t *got = out.contents;
+	for (unsigned i = 0; i < 18; i++) for (unsigned c = 0; c < 4; c++) {
+		if (got[i*4+c] != expected[i][c]) {
+			[t fail:@"ASTC mip %u index %u channel %u got %u expected %u",
+			    i >= 16, i, c, got[i*4+c], expected[i][c]];
+			return;
+		}
+	}
+	[t pass:@"ASTC 3D 8x8x4 and 4x4x2, raw bytes and all 18 samples matched"];
+}
+
+static void
+test_metal_int64_bits(MetalTest *t)
+{
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void check64(device const ulong *in [[buffer(0)]],\n"
+	    "                    device ulong *out [[buffer(1)]], uint tid [[thread_position_in_grid]]) {\n"
+	    "    uint j = 5 * tid, k = 11 * tid;\n"
+	    "    ulong x = in[j], y = in[j+1];\n"
+	    "    uint n = uint(in[j+2]), off = uint(in[j+3]), bits = uint(in[j+4]);\n"
+	    "    long sx = as_type<long>(x), sy = as_type<long>(y);\n"
+	    "    out[k] = reverse_bits(x);\n"
+	    "    out[k+1] = extract_bits(x, off, bits);\n"
+	    "    out[k+2] = as_type<ulong>(extract_bits(sx, off, bits));\n"
+	    "    out[k+3] = insert_bits(x, y, off, bits);\n"
+	    "    out[k+4] = absdiff(sx, sy);\n"
+	    "    out[k+5] = x * y;\n"
+	    "    out[k+6] = x << n;\n"
+	    "    out[k+7] = x >> n;\n"
+	    "    out[k+8] = as_type<ulong>(sx >> n);\n"
+	    "    out[k+9] = rotate(x, ulong(n));\n"
+	    "    out[k+10] = clz(y);\n"
+	    "}\n";
+	MTLCompileOptions *opts = [MTLCompileOptions new];
+	opts.languageVersion = MTLLanguageVersion2_4;
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:opts error:&error];
+	id<MTLFunction> fn = [lib newFunctionWithName:@"check64"];
+	if (!fn) {
+		[t fail:@"int64 MSL: %@", error.localizedDescription ?: @"missing check64"];
+		return;
+	}
+	id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithFunction:fn error:&error];
+	if (!pso) {
+		[t fail:@"int64 pipeline: %@", error.localizedDescription ?: @"no pipeline"];
+		return;
+	}
+	const uint64_t top = 1ull << 63;
+	const uint64_t data[][5] = {
+	    {top, top - 1, 0, 0, 64},
+	    {~0ull, 0, 1, 64, 0},
+	    {0x0123456789abcdefull, 0xfedcba9876543210ull, 31, 28, 12},
+	    {0x9800ffff80000000ull, 0x0000000100000003ull, 32, 31, 33},
+	    {0x8181818181818181ull, 0x9999999999999999ull, 33, 32, 32},
+	    {top + 1, top + 3, 63, 63, 1},
+	};
+	const NSUInteger count = sizeof(data) / sizeof(data[0]);
+	const NSUInteger bytes = 11 * sizeof(uint64_t) * count;
+	id<MTLBuffer> in = [g_device newBufferWithBytes:data length:sizeof(data) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!in || !out || !cb) {
+		[t fail:@"int64: missing input, output or command buffer"];
+		return;
+	}
+	memset(out.contents, 0xcd, bytes);
+	id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+	if (!e) {
+		[t fail:@"int64: no encoder"];
+		return;
+	}
+	[e setComputePipelineState:pso];
+	[e setBuffer:in offset:0 atIndex:0];
+	[e setBuffer:out offset:0 atIndex:1];
+	[e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(count,1,1)];
+	[e endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"int64: %@", problem];
+		return;
+	}
+	const uint64_t *got = out.contents;
+	for (unsigned j = 0; j < count; ++j) {
+		uint64_t x = data[j][0], y = data[j][1];
+		unsigned n = data[j][2], off = data[j][3], bits = data[j][4];
+		uint64_t reverse = 0;
+		for (unsigned i = 0; i < 64; ++i) reverse = (reverse << 1) | ((x >> i) & 1);
+		uint64_t mask = bits ? ~0ull >> (64 - bits) : 0;
+		uint64_t u = bits ? (x >> off) & mask : 0;
+		uint64_t s = bits && (u >> (bits - 1)) ? u | ~mask : u;
+		uint64_t ins = bits ? (x & ~(mask << off)) | ((y & mask) << off) : x;
+		uint64_t distance = (x ^ top) < (y ^ top) ? y - x : x - y;
+		uint64_t arithmetic = x & top ? ~(~x >> n) : x >> n;
+		uint64_t left = n ? (x << n) | (x >> (64 - n)) : x;
+		const uint64_t expect[] = {reverse, u, s, ins, distance, x * y, x << n, x >> n, arithmetic, left, y ? (uint64_t)__builtin_clzll(y) : 64u};
+		for (unsigned k = 0; k < 11; ++k) {
+			if (got[j * 11 + k] != expect[k]) {
+				[t fail:@"int64 case %u word %u: %016llx, want %016llx", j, k, got[j * 11 + k], expect[k]];
+				return;
+			}
+		}
+	}
+	[t pass:@"6 int64 cases: 66 words, including empty, full and cross-word fields and signed endpoints"];
+}
+
+static void
+test_metal_depth_resolve(MetalTest *t)
+{
+	enum { W = 73, H = 37 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:4]) {
+		[t fail:@"device declined 4x MSAA"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "vertex float4 dr_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }\n"
+	    "fragment half4 dr_f() { return half4(1); }\n"
+	    "kernel void dr_read(depth2d<float, access::read> d [[texture(0)]],\n"
+	    "    texture2d_ms<float, access::read> c [[texture(1)]], device uint2 *out [[buffer(0)]],\n"
+	    "    uint2 g [[thread_position_in_grid]]) {\n"
+	    "    if (g.x >= 73u || g.y >= 37u) return;\n"
+	    "    uint mask = uint(c.read(g, 0).x) | (uint(c.read(g, 1).x) << 1) |\n"
+	    "                (uint(c.read(g, 2).x) << 2) | (uint(c.read(g, 3).x) << 3);\n"
+	    "    out[g.y*73u + g.x] = uint2(as_type<uint>(d.read(g)), mask);\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> readFn = [lib newFunctionWithName:@"dr_read"];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"dr_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"dr_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	pd.rasterSampleCount = 4;
+	if (!pd.vertexFunction || !pd.fragmentFunction || !readFn) {
+		[t fail:@"D32 depth resolve library: %@", error.localizedDescription ?: @"missing function"];
+		return;
+	}
+	id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!draw) {
+		[t fail:@"D32 depth resolve render pipeline: %@", error.localizedDescription];
+		return;
+	}
+	id<MTLComputePipelineState> read = [g_device newComputePipelineStateWithFunction:readFn error:&error];
+	if (!read) {
+		[t fail:@"D32 depth and MS colour readback pipeline: %@", error.localizedDescription];
+		return;
+	}
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	ds.depthWriteEnabled = YES;
+	id<MTLDepthStencilState> depth = [g_device newDepthStencilStateWithDescriptor:ds];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:W height:H mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> resolved = [g_device newTextureWithDescriptor:td];
+	td.textureType = MTLTextureType2DMultisample;
+	td.sampleCount = 4;
+	td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	id<MTLTexture> color = [g_device newTextureWithDescriptor:td];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.pixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLTexture> ms = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:W * H * 8 options:MTLResourceStorageModeShared];
+	if (!depth || !queue || !out.contents || resolved.sampleCount != 1 || color.sampleCount != 4 || ms.sampleCount != 4) {
+		[t fail:@"D32 allocation, sample counts depth %lu colour %lu result %lu",
+		    (unsigned long)ms.sampleCount, (unsigned long)color.sampleCount, (unsigned long)resolved.sampleCount];
+		return;
+	}
+	unsigned distinguish = 0, edges = 0;
+	for (unsigned round = 0; round < 4; ++round) {
+		BOOL horizontal = round >= 2, swap = (round & 1) != 0;
+		float z = swap ? 0.75f : 0.25f;
+		float vertices[4][4] = {
+			{ -1, -1, z, 1 }, { horizontal ? 1 : 0, -1, z, 1 },
+			{ -1, horizontal ? 0 : 1, z, 1 }, { horizontal ? 1 : 0, horizontal ? 0 : 1, z, 1 }
+		};
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture = color;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		pass.depthAttachment.texture = ms;
+		pass.depthAttachment.resolveTexture = resolved;
+		pass.depthAttachment.loadAction = MTLLoadActionClear;
+		pass.depthAttachment.clearDepth = 1 - z;
+		pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+		pass.depthAttachment.storeAction = swap ? MTLStoreActionUnknown : MTLStoreActionMultisampleResolve;
+		memset(out.contents, 0xcd, out.length);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!re) {
+			[t fail:@"D32 sample-zero render encoder refused round %u", round];
+			return;
+		}
+		[re setRenderPipelineState:draw];
+		[re setDepthStencilState:depth];
+		[re setVertexBytes:vertices length:sizeof(vertices) atIndex:0];
+		[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		if (swap) [re setDepthStoreAction:MTLStoreActionStoreAndMultisampleResolve];
+		[re endEncoding];
+		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+		if (!ce) {
+			[t fail:@"D32 sample-zero readback encoder refused round %u", round];
+			return;
+		}
+		[ce setComputePipelineState:read];
+		[ce setTexture:resolved atIndex:0];
+		[ce setTexture:color atIndex:1];
+		[ce setBuffer:out offset:0 atIndex:0];
+		[ce dispatchThreadgroups:MTLSizeMake((W + 7) / 8, (H + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[ce endEncoding];
+		NSString *problem = nil;
+		if (!finish(cb, &problem)) {
+			[t fail:@"D32 sample-zero round %u: %@", round, problem];
+			return;
+		}
+		const uint32_t *p = out.contents;
+		for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+			unsigned i = (y * W + x) * 2;
+			unsigned bits = p[i], mask = p[i + 1];
+			BOOL edge = horizontal ? y == H / 2 : x == W / 2;
+			BOOL covered = horizontal ? y > H / 2 : x < W / 2;
+			if (mask > 15 || (edge ? __builtin_popcount(mask) != 2 : mask != (covered ? 15u : 0u))) {
+				[t fail:@"MS colour control round %u (%u,%u) mask %#x", round, x, y, mask];
+				return;
+			}
+			if (edge) {
+				++edges;
+				distinguish |= (mask & 1) ? mask ^ 15u : mask;
+			}
+			unsigned expected = ((mask & 1) != 0) != swap ? 0x3e800000u : 0x3f400000u;
+			if (bits != expected) {
+				[t fail:@"D32 sample-zero round %u (%u,%u) coverage %#x got %#x want %#x",
+				    round, x, y, mask, bits, expected];
+				return;
+			}
+		}
+	}
+	if (edges != 2 * (W + H) || distinguish != 14) {
+		[t fail:@"D32 edge control inconclusive, %u edges distinguished samples %#x", edges, distinguish];
+		return;
+	}
+	[t pass:@"D32F 4x to 1x Sample0, %u exact depths, %u mixed edges, immediate and late resolves", 4 * W * H, edges];
+}
+
+static void
+test_metal_depth_resolve_2x(MetalTest *t)
+{
+	enum { W = 73, H = 37 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:2]) {
+		[t fail:@"device declined 2x MSAA"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "vertex float4 dr2_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }\n"
+	    "fragment half4 dr2_f() { return half4(1); }\n"
+	    "kernel void dr2_read(depth2d<float, access::read> d [[texture(0)]],\n"
+	    "    texture2d_ms<float, access::read> c [[texture(1)]], device uint2 *out [[buffer(0)]],\n"
+	    "    uint2 g [[thread_position_in_grid]]) {\n"
+	    "    if (g.x >= 73u || g.y >= 37u) return;\n"
+	    "    uint mask = uint(c.read(g, 0).x) | (uint(c.read(g, 1).x) << 1);\n"
+	    "    out[g.y*73u + g.x] = uint2(as_type<uint>(d.read(g)), mask);\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> readFn = [lib newFunctionWithName:@"dr2_read"];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"dr2_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"dr2_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	pd.rasterSampleCount = 2;
+	if (!pd.vertexFunction || !pd.fragmentFunction || !readFn) {
+		[t fail:@"D32 depth resolve library: %@", error.localizedDescription ?: @"missing function"];
+		return;
+	}
+	id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!draw) {
+		[t fail:@"D32 depth resolve render pipeline: %@", error.localizedDescription];
+		return;
+	}
+	id<MTLComputePipelineState> read = [g_device newComputePipelineStateWithFunction:readFn error:&error];
+	if (!read) {
+		[t fail:@"D32 depth and MS colour readback pipeline: %@", error.localizedDescription];
+		return;
+	}
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	ds.depthWriteEnabled = YES;
+	id<MTLDepthStencilState> depth = [g_device newDepthStencilStateWithDescriptor:ds];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:W height:H mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> resolved = [g_device newTextureWithDescriptor:td];
+	td.textureType = MTLTextureType2DMultisample;
+	td.sampleCount = 2;
+	td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	id<MTLTexture> color = [g_device newTextureWithDescriptor:td];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.pixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLTexture> ms = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:W * H * 8 options:MTLResourceStorageModeShared];
+	if (!depth || !queue || !out.contents || resolved.sampleCount != 1 || color.sampleCount != 2 || ms.sampleCount != 2) {
+		[t fail:@"D32 allocation, sample counts depth %lu colour %lu result %lu",
+		    (unsigned long)ms.sampleCount, (unsigned long)color.sampleCount, (unsigned long)resolved.sampleCount];
+		return;
+	}
+	unsigned distinguish = 0, edges = 0;
+	for (unsigned round = 0; round < 4; ++round) {
+		BOOL horizontal = round >= 2, swap = (round & 1) != 0;
+		float z = swap ? 0.75f : 0.25f;
+		float vertices[4][4] = {
+			{ -1, -1, z, 1 }, { horizontal ? 1 : 0, -1, z, 1 },
+			{ -1, horizontal ? 0 : 1, z, 1 }, { horizontal ? 1 : 0, horizontal ? 0 : 1, z, 1 }
+		};
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture = color;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		pass.depthAttachment.texture = ms;
+		pass.depthAttachment.resolveTexture = resolved;
+		pass.depthAttachment.loadAction = MTLLoadActionClear;
+		pass.depthAttachment.clearDepth = 1 - z;
+		pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+		pass.depthAttachment.storeAction = swap ? MTLStoreActionUnknown : MTLStoreActionMultisampleResolve;
+		memset(out.contents, 0xcd, out.length);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!re) {
+			[t fail:@"D32 sample-zero render encoder refused round %u", round];
+			return;
+		}
+		[re setRenderPipelineState:draw];
+		[re setDepthStencilState:depth];
+		[re setVertexBytes:vertices length:sizeof(vertices) atIndex:0];
+		[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		if (swap) [re setDepthStoreAction:MTLStoreActionStoreAndMultisampleResolve];
+		[re endEncoding];
+		id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+		if (!ce) {
+			[t fail:@"D32 sample-zero readback encoder refused round %u", round];
+			return;
+		}
+		[ce setComputePipelineState:read];
+		[ce setTexture:resolved atIndex:0];
+		[ce setTexture:color atIndex:1];
+		[ce setBuffer:out offset:0 atIndex:0];
+		[ce dispatchThreadgroups:MTLSizeMake((W + 7) / 8, (H + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[ce endEncoding];
+		NSString *problem = nil;
+		if (!finish(cb, &problem)) {
+			[t fail:@"D32 sample-zero round %u: %@", round, problem];
+			return;
+		}
+		const uint32_t *p = out.contents;
+		for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+			unsigned i = (y * W + x) * 2;
+			unsigned bits = p[i], mask = p[i + 1];
+			BOOL edge = horizontal ? y == H / 2 : x == W / 2;
+			BOOL covered = horizontal ? y > H / 2 : x < W / 2;
+			if (mask > 3 || (edge ? __builtin_popcount(mask) != 1 : mask != (covered ? 3u : 0u))) {
+				[t fail:@"MS colour control round %u (%u,%u) mask %#x", round, x, y, mask];
+				return;
+			}
+			if (edge) {
+				++edges;
+				distinguish |= (mask & 1) ? mask ^ 3u : mask;
+			}
+			unsigned expected = ((mask & 1) != 0) != swap ? 0x3e800000u : 0x3f400000u;
+			if (bits != expected) {
+				[t fail:@"D32 sample-zero round %u (%u,%u) coverage %#x got %#x want %#x",
+				    round, x, y, mask, bits, expected];
+				return;
+			}
+		}
+	}
+	if (edges != 2 * (W + H) || distinguish != 2) {
+		[t fail:@"D32 edge control inconclusive, %u edges distinguished samples %#x", edges, distinguish];
+		return;
+	}
+	[t pass:@"D32F 2x to 1x Sample0, %u exact depths, %u mixed edges, immediate and late resolves", 4 * W * H, edges];
+}
+
+static void
+test_metal_depth_resolve_s8(MetalTest *t)
+{
+	enum { W = 73, H = 37 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	if (![g_device supportsTextureSampleCount:4] || ![g_device supportsTextureSampleCount:2]) {
+		[t fail:@"device declined 2x or 4x MSAA"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "vertex float4 drs_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }\n"
+	    "fragment half4 drs_f() { return half4(1); }\n"
+	    "kernel void drs_read(depth2d<float, access::read> d [[texture(0)]],\n"
+	    "    texture2d_ms<float, access::read> c [[texture(1)]], texture2d<uint, access::read> s [[texture(2)]],\n"
+	    "    device uint4 *out [[buffer(0)]], constant uint &n [[buffer(1)]],\n"
+	    "    uint2 g [[thread_position_in_grid]]) {\n"
+	    "    if (g.x >= 73u || g.y >= 37u) return;\n"
+	    "    uint mask = 0;\n"
+	    "    for (uint i=0; i<n; ++i) mask |= uint(c.read(g, i).x) << i;\n"
+	    "    out[g.y*73u + g.x] = uint4(as_type<uint>(d.read(g)), mask, s.read(g).r, n);\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> readFn = [lib newFunctionWithName:@"drs_read"];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"drs_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"drs_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+	if (!pd.vertexFunction || !pd.fragmentFunction || !readFn) {
+		[t fail:@"D32S8 depth resolve library: %@", error.localizedDescription ?: @"missing function"];
+		return;
+	}
+	for (unsigned samples = 2; samples <= 4; samples += 2) {
+		pd.rasterSampleCount = samples;
+		id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+		if (!draw) {
+			[t fail:@"D32S8 depth resolve render pipeline: %@", error.localizedDescription];
+			return;
+		}
+		id<MTLComputePipelineState> read = [g_device newComputePipelineStateWithFunction:readFn error:&error];
+		if (!read) {
+			[t fail:@"D32S8 depth and MS colour readback pipeline: %@", error.localizedDescription];
+			return;
+		}
+		MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+		ds.depthCompareFunction = MTLCompareFunctionAlways;
+		ds.depthWriteEnabled = YES;
+		id<MTLDepthStencilState> depth = [g_device newDepthStencilStateWithDescriptor:ds];
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+		    width:W height:H mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+		id<MTLTexture> resolved = [g_device newTextureWithDescriptor:td];
+		id<MTLTexture> stencil = [resolved newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.textureType = MTLTextureType2DMultisample;
+		td.sampleCount = samples;
+		td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+		id<MTLTexture> color = [g_device newTextureWithDescriptor:td];
+		td.usage = MTLTextureUsageRenderTarget;
+		td.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+		id<MTLTexture> ms = [g_device newTextureWithDescriptor:td];
+		id<MTLCommandQueue> queue = [g_device newCommandQueue];
+		id<MTLBuffer> out = [g_device newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
+		if (!depth || !queue || !stencil || !out.contents || resolved.sampleCount != 1 || color.sampleCount != samples || ms.sampleCount != samples) {
+			[t fail:@"D32S8 allocation, sample counts depth %lu colour %lu result %lu",
+			    (unsigned long)ms.sampleCount, (unsigned long)color.sampleCount, (unsigned long)resolved.sampleCount];
+			return;
+		}
+		unsigned distinguish = 0, edges = 0;
+		for (unsigned round = 0; round < 4; ++round) {
+			BOOL horizontal = round >= 2, swap = (round & 1) != 0;
+			float z = swap ? 0.75f : 0.25f;
+			float vertices[4][4] = {
+				{ -1, -1, z, 1 }, { horizontal ? 1 : 0, -1, z, 1 },
+				{ -1, horizontal ? 0 : 1, z, 1 }, { horizontal ? 1 : 0, horizontal ? 0 : 1, z, 1 }
+			};
+			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.colorAttachments[0].texture = color;
+			pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+			pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			unsigned tag = 0x42u + 0x11u * round + samples;
+			pass.stencilAttachment.texture = ms;
+			pass.stencilAttachment.loadAction = MTLLoadActionClear;
+			pass.stencilAttachment.clearStencil = tag ^ 0xffu;
+			pass.stencilAttachment.storeAction = MTLStoreActionStore;
+			pass.depthAttachment.texture = ms;
+			pass.depthAttachment.resolveTexture = resolved;
+			pass.depthAttachment.loadAction = MTLLoadActionClear;
+			pass.depthAttachment.clearDepth = 1 - z;
+			pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+			pass.depthAttachment.storeAction = swap ? MTLStoreActionUnknown : MTLStoreActionMultisampleResolve;
+			memset(out.contents, 0xcd, out.length);
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			MTLRenderPassDescriptor *prime = [MTLRenderPassDescriptor renderPassDescriptor];
+			prime.depthAttachment.texture = resolved;
+			prime.depthAttachment.loadAction = MTLLoadActionClear;
+			prime.depthAttachment.clearDepth = 0.125;
+			prime.depthAttachment.storeAction = MTLStoreActionStore;
+			prime.stencilAttachment.texture = resolved;
+			prime.stencilAttachment.loadAction = MTLLoadActionClear;
+			prime.stencilAttachment.clearStencil = tag;
+			prime.stencilAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> initPass = [cb renderCommandEncoderWithDescriptor:prime];
+			if (!initPass) {
+				[t fail:@"D32S8 target priming refused, %ux round %u", samples, round];
+				return;
+			}
+			[initPass endEncoding];
+			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+			if (!re) {
+				[t fail:@"D32S8 sample-zero render encoder refused round %u", round];
+				return;
+			}
+			[re setRenderPipelineState:draw];
+			[re setDepthStencilState:depth];
+			[re setVertexBytes:vertices length:sizeof(vertices) atIndex:0];
+			[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			if (swap) [re setDepthStoreAction:MTLStoreActionStoreAndMultisampleResolve];
+			[re endEncoding];
+			id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+			if (!ce) {
+				[t fail:@"D32S8 sample-zero readback encoder refused round %u", round];
+				return;
+			}
+			[ce setComputePipelineState:read];
+			[ce setTexture:resolved atIndex:0];
+			[ce setTexture:color atIndex:1];
+			[ce setTexture:stencil atIndex:2];
+			[ce setBytes:&samples length:sizeof(samples) atIndex:1];
+			[ce setBuffer:out offset:0 atIndex:0];
+			[ce dispatchThreadgroups:MTLSizeMake((W + 7) / 8, (H + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			[ce endEncoding];
+			NSString *problem = nil;
+			if (!finish(cb, &problem)) {
+				[t fail:@"D32S8 sample-zero round %u: %@", round, problem];
+				return;
+			}
+			const uint32_t *p = out.contents;
+			for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+				unsigned i = (y * W + x) * 4;
+				if (p[i + 2] != tag || p[i + 3] != samples) {
+					[t fail:@"D32S8 %ux round %u (%u,%u) expected S8 %#x got %#x sample cookie %u", samples, round, x, y, tag, p[i+2], p[i+3]];
+					return;
+				}
+				unsigned bits = p[i], mask = p[i + 1], all = (1u << samples) - 1;
+				BOOL edge = horizontal ? y == H / 2 : x == W / 2;
+				BOOL covered = horizontal ? y > H / 2 : x < W / 2;
+				if (mask > all || (edge ? (unsigned)__builtin_popcount(mask) != samples / 2 : mask != (covered ? all : 0u))) {
+					[t fail:@"MS colour control round %u (%u,%u) mask %#x", round, x, y, mask];
+					return;
+				}
+				if (edge) {
+					++edges;
+					distinguish |= (mask & 1) ? mask ^ all : mask;
+				}
+				unsigned expected = ((mask & 1) != 0) != swap ? 0x3e800000u : 0x3f400000u;
+				if (bits != expected) {
+					[t fail:@"D32S8 sample-zero round %u (%u,%u) coverage %#x got %#x want %#x",
+					    round, x, y, mask, bits, expected];
+					return;
+				}
+			}
+		}
+		if (edges != 2 * (W + H) || distinguish != (1u << samples) - 2) {
+			[t fail:@"D32S8 edge control inconclusive, %u edges distinguished samples %#x", edges, distinguish];
+			return;
+		}
+	}
+	[t pass:@"D32F_S8 2x/4x Sample0, %u exact depths and untouched S8, %u mixed edges, immediate and late resolves", 8 * W * H, 4 * (W + H)];
+}
+
+static void
+test_metal_depth_minmax_path(MetalTest *t)
+{
+	enum { W = 73, H = 37 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "vertex float4 dmm_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }\n"
+	    "struct DmmOut { float z [[depth(any)]]; };\n"
+	    "fragment DmmOut dmm_reduce(float4 pos [[position]], depth2d_ms<float, access::read> ms [[texture(0)]],\n"
+	    "                         constant uint2 &cfg [[buffer(0)]]) {\n"
+	    "    uint2 p = uint2(pos.xy);\n"
+	    "    float z = ms.read(p, 0);\n"
+	    "    for (uint j=1; j<cfg.x; ++j) {\n"
+	    "        float s = ms.read(p,j);\n"
+	    "        z = cfg.y ? max(z,s) : min(z,s);\n"
+	    "    }\n"
+	    "    return DmmOut{z};\n"
+	    "}\n"
+	    "kernel void dmm_read(depth2d_ms<float, access::read> ms [[texture(0)]],\n"
+	    "    depth2d<float, access::read> lo [[texture(1)]], depth2d<float, access::read> hi [[texture(2)]],\n"
+	    "    device float4 *out [[buffer(0)]], constant uint &n [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+	    "    if (p.x >= 73u || p.y >= 37u) return;\n"
+	    "    uint i = (p.y*73u + p.x)*2u;\n"
+	    "    float4 raw = float4(0);\n"
+	    "    for (uint j=0; j<n; ++j) raw[j] = ms.read(p,j);\n"
+	    "    out[i] = raw;\n"
+	    "    out[i+1] = float4(lo.read(p),hi.read(p),float(n),1.0);\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	id<MTLFunction> vs = [lib newFunctionWithName:@"dmm_v"];
+	id<MTLFunction> fs = [lib newFunctionWithName:@"dmm_reduce"];
+	id<MTLFunction> cs = [lib newFunctionWithName:@"dmm_read"];
+	if (!vs || !fs || !cs) {
+		[t fail:@"manual depth library: %@", error.localizedDescription ?: @"no function"];
+		return;
+	}
+	id<MTLComputePipelineState> read = [g_device newComputePipelineStateWithFunction:cs error:&error];
+	if (!read) {
+		[t fail:@"manual MS depth read pipeline: %@", error.localizedDescription];
+		return;
+	}
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = vs;
+	pd.fragmentFunction = fs;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	id<MTLRenderPipelineState> reduce = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!reduce) {
+		[t fail:@"manual fragment depth pipeline: %@", error.localizedDescription];
+		return;
+	}
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	ds.depthWriteEnabled = YES;
+	id<MTLDepthStencilState> depth = [g_device newDepthStencilStateWithDescriptor:ds];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:W height:H mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> lo = [g_device newTextureWithDescriptor:td], hi = [g_device newTextureWithDescriptor:td];
+	id<MTLBuffer> out = [g_device newBufferWithLength:W * H * 8 * sizeof(float) options:MTLResourceStorageModeShared];
+	if (!depth || !queue || !out.contents || lo.sampleCount != 1 || hi.sampleCount != 1) {
+		[t fail:@"manual depth allocation"];
+		return;
+	}
+	td.textureType = MTLTextureType2DMultisample;
+	pd.fragmentFunction = nil;
+	unsigned mixed = 0;
+	for (unsigned n = 2; n <= 4; n += 2) {
+		if (![g_device supportsTextureSampleCount:n]) {
+			[t fail:@"manual %ux MSAA unsupported", n];
+			return;
+		}
+		td.sampleCount = n;
+		pd.rasterSampleCount = n;
+		id<MTLTexture> ms = [g_device newTextureWithDescriptor:td];
+		id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+		if (ms.sampleCount != n || !draw) {
+			[t fail:@"manual %ux depth allocation or draw pipeline: %@", n, error.localizedDescription];
+			return;
+		}
+		for (unsigned flip = 0; flip < 2; ++flip) {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			memset(out.contents, 0xcd, out.length);
+			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.depthAttachment.texture = ms;
+			pass.depthAttachment.loadAction = MTLLoadActionClear;
+			pass.depthAttachment.clearDepth = 1;
+			pass.depthAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+			if (!re) {
+				[t fail:@"manual %ux source encoder", n];
+				return;
+			}
+			[re setRenderPipelineState:draw];
+			[re setDepthStencilState:depth];
+			float values[4];
+			for (unsigned q = 0; q < 4; ++q) {
+				float x = (q & 1) ? 0 : -1, y = (q & 2) ? -1 : 0;
+				float z = values[q] = (float)(2 * (flip ? 3 - q : q) + 1) / 8;
+				float v[4][4] = { {x,y,z,1}, {x+1,y,z,1}, {x,y+1,z,1}, {x+1,y+1,z,1} };
+				[re setVertexBytes:v length:sizeof(v) atIndex:0];
+				[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			}
+			[re endEncoding];
+			for (unsigned m = 0; m < 2; ++m) {
+				pass.depthAttachment.texture = m ? hi : lo;
+				re = [cb renderCommandEncoderWithDescriptor:pass];
+				if (!re) {
+					[t fail:@"manual reduction encoder %u", m];
+					return;
+				}
+				// A fixed vertex depth of zero must never appear in the result.
+				const float quad[4][4] = { {-1,-1,0,1}, {1,-1,0,1}, {-1,1,0,1}, {1,1,0,1} };
+				const uint32_t cfg[2] = { n, m };
+				[re setRenderPipelineState:reduce];
+				[re setDepthStencilState:depth];
+				[re setVertexBytes:quad length:sizeof(quad) atIndex:0];
+				[re setFragmentBytes:cfg length:sizeof(cfg) atIndex:0];
+				[re setFragmentTexture:ms atIndex:0];
+				[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+				[re endEncoding];
+			}
+			id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+			if (!ce) {
+				[t fail:@"manual depth read encoder"];
+				return;
+			}
+			[ce setComputePipelineState:read];
+			[ce setTexture:ms atIndex:0];
+			[ce setTexture:lo atIndex:1];
+			[ce setTexture:hi atIndex:2];
+			[ce setBuffer:out offset:0 atIndex:0];
+			[ce setBytes:&n length:sizeof(n) atIndex:1];
+			[ce dispatchThreadgroups:MTLSizeMake((W + 7) / 8, (H + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			[ce endEncoding];
+			NSString *why = nil;
+			if (!finish(cb, &why)) {
+				[t fail:@"manual %ux depth read: %@", n, why];
+				return;
+			}
+			const float *pixels = out.contents;
+			for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+				const float *p = pixels + 8 * (y * W + x);
+				unsigned right = 0, bottom = 0, seen = 0;
+				float minZ = 1, maxZ = 0;
+				for (unsigned i = 0; i < n; ++i) {
+					unsigned q = 0;
+					while (q < 4 && p[i] != values[q]) ++q;
+					if (q == 4) {
+						[t fail:@"manual %ux flip %u (%u,%u) raw sample %u %.9g", n, flip, x, y, i, p[i]];
+						return;
+					}
+					seen |= 1u << q;
+					right += q & 1u;
+					bottom += q >> 1;
+					if (p[i] < minZ) minZ = p[i];
+					if (p[i] > maxZ) maxZ = p[i];
+				}
+				if (right != (x < W/2 ? 0u : x == W/2 ? n/2 : n) ||
+				    bottom != (y < H/2 ? 0u : y == H/2 ? n/2 : n) ||
+				    (n == 4 && x == W/2 && y == H/2 && seen != 15) || p[6] != n || p[7] != 1) {
+					[t fail:@"manual %ux flip %u (%u,%u) raw quadrants %#x right %u bottom %u", n, flip, x, y, seen, right, bottom];
+					return;
+				}
+				if (p[4] != minZ || p[5] != maxZ) {
+					[t fail:@"manual %ux flip %u (%u,%u) raw %.3g..%.3g, fragment output %.9g..%.9g", n, flip, x, y, minZ, maxZ, p[4], p[5]];
+					return;
+				}
+				mixed += minZ != maxZ;
+			}
+		}
+	}
+	if (mixed != 4 * (W + H - 1)) {
+		[t fail:@"manual depth coverage mixed %u", mixed];
+		return;
+	}
+	[t pass:@"Manual MS depth reads + fragment depth min/max, %u pairs, %u mixed. Native resolve untested", 4 * W * H, mixed];
+}
+
+static void
+test_metal_render_barrier(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSString *src = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 pos [[position]]; float ok; };\n"
+	    "inline float4 p(uint i) { return float4(i==1?3.f:-1.f, i==2?3.f:-1.f, 0.f, 1.f); }\n"
+	    "vertex V writeVS(uint i [[vertex_id]], device uint *d [[buffer(0)]]) {\n"
+	    "    d[i] += i+1; return V{p(i), 1.f}; }\n"
+	    "vertex V readVS(uint i [[vertex_id]], device uint *d [[buffer(0)]]) {\n"
+	    "    d[4+i] = 3*d[i]; return V{p(i), 1.f}; }\n"
+	    "vertex V checkVS(uint i [[vertex_id]], device const uint *d [[buffer(0)]]) {\n"
+	    "    return V{p(i), (d[4+i]==3*(i+1) && d[8+i]==6) ? 1.f:0.f}; }\n"
+	    "fragment float4 redFS(V v [[stage_in]]) { return float4(v.ok,0.f,0.f,1.f); }\n"
+	    "fragment float4 writeFS(V v [[stage_in]], device uint *d [[buffer(0)]]) {\n"
+	    "    uint k = uint(v.pos.y)*16+uint(v.pos.x);\n"
+	    "    d[8+k] = d[0]+d[1]+d[2]; return float4(0.f,0.f,v.ok,1.f); }\n"
+	    "fragment float4 checkFS(V v [[stage_in]], device const uint *d [[buffer(0)]]) {\n"
+	    "    uint k = uint(v.pos.y)*16+uint(v.pos.x);\n"
+	    "    return (v.ok > 0.999f && d[8+k]==6) ? float4(0,1,0,1) : float4(1,0,0,1); }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
+	if (!lib) { [t fail:@"render barrier library %@", err]; return; }
+	NSArray *vs = @[@"writeVS", @"readVS", @"checkVS"];
+	NSArray *fs = @[@"redFS", @"writeFS", @"checkFS"];
+	id<MTLRenderPipelineState> pipelines[3];
+	for (NSUInteger n = 0; n < 3; n++) {
+		MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+		pd.vertexFunction = [lib newFunctionWithName:vs[n]];
+		pd.fragmentFunction = [lib newFunctionWithName:fs[n]];
+		pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		if (!pd.vertexFunction || !pd.fragmentFunction) { [t fail:@"missing %@ or %@", vs[n], fs[n]]; return; }
+		pipelines[n] = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
+		if (!pipelines[n]) { [t fail:@"pipeline %@ + %@ failed %@", vs[n], fs[n], err]; return; }
+	}
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:16 height:16 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> tex = [g_device newTextureWithDescriptor:td];
+	id<MTLBuffer> data = [g_device newBufferWithLength:(8+256)*4 options:MTLResourceStorageModeShared];
+	if (!data.contents || !tex) { [t fail:@"missing buffer or render target"]; return; }
+	memset(data.contents, 0, data.length);
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = tex;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+	if (!enc) { [t fail:@"no render encoder"]; return; }
+	const MTLRenderStages both = MTLRenderStageVertex | MTLRenderStageFragment;
+	id<MTLResource> buffers[] = {data};
+	for (NSUInteger n = 0; n < 3; n++) {
+		[enc setRenderPipelineState:pipelines[n]];
+		[enc setVertexBuffer:data offset:0 atIndex:0];
+		if (n) [enc setFragmentBuffer:data offset:0 atIndex:0];
+		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		if (n==0) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:both];
+		if (n==1) [enc memoryBarrierWithResources:buffers count:1 afterStages:both beforeStages:both];
+	}
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) { [t fail:@"render barrier completion %@", problem]; return; }
+	const uint32_t *d = data.contents;
+	const uint32_t header[8] = {1,2,3,0,3,6,9,0};
+	for (unsigned i=0; i<264; i++) {
+		uint32_t want = i<8 ? header[i] : 6;
+		if (d[i]!=want) { [t fail:@"render barrier word %u got %u expected %u", i, d[i], want]; return; }
+	}
+	uint32_t px[256] = {0};
+	[tex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0];
+	for (unsigned i=0; i<256; i++) if (px[i]!=0xff00ff00u) {
+		[t fail:@"render barrier pixel %u got %08x expected green", i, px[i]]; return;
+	}
+	[t pass:@"VS and FS device writes visible to following vertex and fragment stages, 264 words and 256 pixels"];
+}
+
+static void
+test_metal_icb_barrier(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void icbStep(device uint *d [[buffer(0)]], uint i [[thread_position_in_grid]]) { d[i] += 3u; }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&err];
+	MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+	pd.computeFunction = [lib newFunctionWithName:@"icbStep"];
+	if (!pd.computeFunction) { [t fail:@"missing icbStep %@", err]; return; }
+	pd.supportIndirectCommandBuffers = YES;
+	id<MTLComputePipelineState> ps = [g_device newComputePipelineStateWithDescriptor:pd
+	    options:MTLPipelineOptionNone reflection:NULL error:&err];
+	if (!ps) { [t fail:@"icbStep pipeline %@", err]; return; }
+	MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+	desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+	desc.inheritPipelineState = YES;
+	desc.inheritBuffers = NO;
+	desc.maxKernelBufferBindCount = 1;
+	id<MTLIndirectCommandBuffer> icb = [g_device newIndirectCommandBufferWithDescriptor:desc maxCommandCount:4 options:0];
+	id<MTLBuffer> out = [g_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	if (!icb || !out.contents) { [t fail:@"missing ICB or data"]; return; }
+	uint32_t *got = out.contents;
+	for (unsigned i=0; i<64; i++) got[i]=i;
+	[icb resetWithRange:NSMakeRange(0,4)];
+	for (NSUInteger n=0; n<4; n++) {
+		id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:n];
+		if (!cmd) { [t fail:@"missing ICB slot %lu", (unsigned long)n]; return; }
+		[cmd setKernelBuffer:out offset:0 atIndex:0];
+		[cmd setBarrier];
+		[cmd concurrentDispatchThreadgroups:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(16,1,1)];
+	}
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+	if (!enc) { [t fail:@"no compute encoder"]; return; }
+	[enc setComputePipelineState:ps];
+	[enc useResource:out usage:MTLResourceUsageRead|MTLResourceUsageWrite];
+	[enc executeCommandsInBuffer:icb withRange:NSMakeRange(0,4)];
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) { [t fail:@"compute ICB barrier completion %@", problem]; return; }
+	for (unsigned i=0; i<64; i++) if (got[i]!=i+12) {
+		[t fail:@"ICB barrier word %u got %u expected %u", i, got[i], i+12]; return;
+	}
+	[t pass:@"4 dependent ICB dispatches with setBarrier, 64 words increased by 12"];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -21861,6 +23285,18 @@ static const struct {
 	{ "metal.vertex.stride", test_metal_vertex_stride },
 	{ "metal.icb.compute", test_metal_icb_compute },
 	{ "metal.icb.render", test_metal_icb_render },
+	{ "metal.occlusion.reset", test_metal_occlusion_reset },
+	{ "metal.sampler.compare", test_metal_sampler_compare },
+	{ "metal.depth.gather", test_metal_depth_gather },
+	{ "metal.arrays.direct", test_metal_arrays_direct },
+	{ "metal.volume.astc", test_metal_volume_astc },
+	{ "metal.int64.bits", test_metal_int64_bits },
+	{ "metal.depth.resolve", test_metal_depth_resolve },
+	{ "metal.depth.resolve2", test_metal_depth_resolve_2x },
+	{ "metal.depth.resolve.s8", test_metal_depth_resolve_s8 },
+	{ "metal.depth.samples", test_metal_depth_minmax_path },
+	{ "metal.render.buffer.barrier", test_metal_render_barrier },
+	{ "metal.icb.compute.barrier", test_metal_icb_barrier },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },

@@ -227,6 +227,17 @@
     的绘制都不能有任何效果，范围外的命令不能执行。设备自报的芯片更老、又不提供这种缓冲时跳过。
   - 手机上（2026-12-28，iOS 27 移植版）：Metal 页 149 条里 144 条 PASS、0 条 FAIL、5 条 SKIP。`metal.vertex.stride` 第一轮是 FAIL，移植版和检查
     都错了：两边都把 `MTLBufferLayoutStrideDynamic` 当成 Metal 导出的符号去找，而它是头文件里的常量。
+- build 78（还没发布）：十二条应用从 A9 起就可以指望的能力：
+  - `metal.occlusion.reset`：两个 render encoder 把各自的片元数记进同一个 visibility result buffer。
+  - `metal.sampler.compare`：深度采样器的全部八种比较函数，由应用设置和写在着色器里的都测。
+  - `metal.depth.gather`：对深度纹理做 `gather_compare`，带偏移和边缘夹取。
+  - `metal.arrays.direct`：每个线程用自己的下标从数组里选纹理和采样器。
+  - `metal.volume.astc`：由 ASTC 块组成的 3D 纹理，连同各级 mip。
+  - `metal.int64.bits`：64 位整数的位域和位反转，包括跨越高低两半的情况。
+  - `metal.depth.resolve`、`metal.depth.resolve2`、`metal.depth.resolve.s8`：4 倍和 2 倍采样的深度附件解析到 sample 0，单独做一次，再带着必须保持不变的模板做一次。`metal.depth.samples` 手工读出各个采样（最小值和最大值）。
+  - `metal.render.buffer.barrier`：顶点函数和片元函数写进缓冲区的内容，由同一个 pass 里的下一次绘制读出。
+  - `metal.icb.compute.barrier`：间接命令缓冲里的四次 dispatch，每一次都接着上一次的结果算。
+  - 手机上（2026-12-28，iOS 27 移植版，开着默认关闭的 `metal_apple3=SystemCheck`）：Metal 页 161 条里 155 条 PASS、0 条 FAIL、6 条 SKIP。多出来的一条 SKIP 是 `metal.prog.overlap`：开着这个开关时，移植版不让两次会写缓冲区的绘制同时执行，这条检查就没有东西可看。iOS 16.5 移植版还没有跑过这些。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
