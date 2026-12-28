@@ -23130,6 +23130,240 @@ test_metal_icb_barrier(MetalTest *t)
 	[t pass:@"4 dependent ICB dispatches with setBarrier, 64 words increased by 12"];
 }
 
+/* Four 64 x 64 cells. R identifies the patch after the index lookup, G/B
+ * give the pixel coordinates reconstructed from the domain, and A checks
+ * subdivision. Quantize in the fragment stage so that every comparison is
+ * exact even when the hardware places its knots a little differently. */
+static NSString *const sc_patch_triangle = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct CP { float4 v [[attribute(0)]]; };\n"
+    "struct Out { float4 pos [[position]]; float4 data; };\n"
+    "[[patch(triangle,3)]] vertex Out tri_vs(patch_control_point<CP> cp [[stage_in]],\n"
+    "    float3 p [[position_in_patch]], uint pid [[patch_id]]) {\n"
+    "    float4 a=cp[0].v, b=cp[1].v, c=cp[2].v;\n"
+    "    Out o; o.pos=float4(p.x*a.xy+p.y*b.xy+p.z*c.xy,0,1);\n"
+    "    o.data=float4(48*(float(pid)+1),64*p.y+8*(b.z+c.w),64*p.z,4*p.y*(1-p.y));\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 tri_fs(Out i [[stage_in]]) {\n"
+    "    float4 d=i.data;\n"
+    "    float tag=d.w<0.10f ? 64 : (d.z<1 && d.w>0.69f ? 192 : 128);\n"
+    "    return float4(floor(d.x+0.5f),floor(d.y),floor(d.z),tag)/255.0f;\n"
+    "}\n";
+
+static NSString *const sc_patch_quad = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct CP { float4 v [[attribute(0)]]; };\n"
+    "struct Out { float4 pos [[position]]; float4 data; };\n"
+    "[[patch(quad,4)]] vertex Out quad_vs(patch_control_point<CP> cp [[stage_in]],\n"
+    "    float2 p [[position_in_patch]], uint pid [[patch_id]]) {\n"
+    "    float4 a=cp[0].v, b=cp[1].v, c=cp[2].v, d=cp[3].v;\n"
+    "    float u=p.x, v=p.y;\n"
+    "    Out o; o.pos=float4(mix(mix(a.xy,b.xy,u),mix(d.xy,c.xy,u),v),0,1);\n"
+    "    float k=min(u,1-u);\n"
+    "    float marker=k<0.001f ? 0 : (k>0.49f ? 4 : 1);\n"
+    "    o.data=float4(48*(float(pid)+1),64*u+8*(b.z+d.w),64*v,marker);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 quad_fs(Out i [[stage_in]]) {\n"
+    "    float4 d=i.data;\n"
+    "    float tag=d.w<0.10f ? 64 : (d.w>2 ? 192 : 128);\n"
+    "    return float4(floor(d.x+0.5f),floor(d.y),floor(d.z),tag)/255.0f;\n"
+    "}\n";
+
+/* Remapped draws ask for slots 1 and 2 (patches 3 and 1). Factor bits
+ * refer to slots, before remapping. The expected cell masks below are
+ * independent of that mapping. A per-instance row has a single record.
+ * All buffers have a 16-byte prefix. Row zero is a trap for baseInstance. */
+struct SCPatchRun {
+	MTLTessellationPartitionMode partition;
+	MTLTessellationFactorStepFunction step;
+	unsigned indexed, remap, instances, row1, row2;
+	uint16_t factor;
+	float scale;
+	unsigned visible, tag;
+};
+
+static void
+sc_patch_runs(MetalTest *t, BOOL quad, const struct SCPatchRun *rows, unsigned count)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSError *error = nil;
+	unsigned points = quad ? 4 : 3;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:(quad ? sc_patch_quad : sc_patch_triangle) options:nil error:&error];
+	id<MTLFunction> vs = [lib newFunctionWithName:(quad ? @"quad_vs" : @"tri_vs")];
+	id<MTLFunction> fs = [lib newFunctionWithName:(quad ? @"quad_fs" : @"tri_fs")];
+	if (!vs || !fs || vs.patchType != (quad ? MTLPatchTypeQuad : MTLPatchTypeTriangle) ||
+	    vs.patchControlPointCount != points) {
+		[t fail:@"patch library or signature %@", error]; return;
+	}
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat4;
+	vd.attributes[0].bufferIndex = 0;
+	vd.layouts[0].stride = 16;
+	vd.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+	vd.layouts[0].stepRate = 1;
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = vs;
+	pd.fragmentFunction = fs;
+	pd.vertexDescriptor = vd;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.tessellationFactorFormat = MTLTessellationFactorFormatHalf;
+	pd.tessellationFactorScaleEnabled = !quad;
+
+	// Indexed draws fetch the same control points in reverse physical
+	// order. Quad indices truncated to 16 bits would fetch only zeros.
+	unsigned high = quad ? 65536 : 0;
+	id<MTLBuffer> vertices = [g_device newBufferWithLength:(1+high+4*points)*16 options:MTLResourceStorageModeShared];
+	if (!vertices.contents) { [t fail:@"patch vertex buffer"]; return; }
+	memset(vertices.contents, 0, vertices.length);
+	float *data = vertices.contents;
+	float plain[13][4] = {{0}};
+	uint16_t triIndices[8+12] = {0};
+	uint32_t quadIndices[4+16] = {0};
+	for (unsigned k = 0; k < 4*points; ++k) {
+		unsigned slot = k / points, lane = k % points, at = high + 4*points-1-k;
+		float u = lane == 1 || (quad && lane == 2), v = lane >= 2;
+		float p[4] = {-1 + (slot + u) * 0.5f, -1 + v * 2, u, v};
+		memcpy(data+4*(1+at), p, sizeof(p));
+		if (quad) quadIndices[4+k] = at;
+		else {
+			triIndices[8+k] = (uint16_t)at;
+			memcpy(plain[1+k], p, sizeof(p));
+		}
+	}
+	uint32_t order[] = {0,0,0,0, 0,3,1,0};
+	id<MTLBuffer> forward = quad ? nil : [g_device newBufferWithBytes:plain length:sizeof(plain) options:0];
+	id<MTLBuffer> ci = quad ? [g_device newBufferWithBytes:quadIndices length:sizeof(quadIndices) options:0] :
+	    [g_device newBufferWithBytes:triIndices length:sizeof(triIndices) options:0];
+	id<MTLBuffer> pi = [g_device newBufferWithBytes:order length:sizeof(order) options:0];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:256 height:64 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+	if ((!quad && !forward) || !ci || !pi || !queue || !dst) { [t fail:@"patch allocation"]; return; }
+
+	id<MTLRenderPipelineState> ps = nil;
+	unsigned probes = 0;
+	for (unsigned r = 0; r < count; ++r) {
+		const struct SCPatchRun *row = &rows[r];
+		if (!r || row->partition != rows[r-1].partition || row->step != rows[r-1].step ||
+		    row->indexed != rows[r-1].indexed) {
+			pd.tessellationPartitionMode = row->partition;
+			pd.maxTessellationFactor = row->partition == MTLTessellationPartitionModeFractionalOdd ? 3 : 4;
+			pd.tessellationControlPointIndexType = !row->indexed ? MTLTessellationControlPointIndexTypeNone :
+			    quad ? MTLTessellationControlPointIndexTypeUInt32 : MTLTessellationControlPointIndexTypeUInt16;
+			pd.tessellationFactorStepFunction = row->step;
+			ps = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+			if (!ps) { [t fail:@"patch pipeline %u %@", r, error]; return; }
+		}
+
+		BOOL instanced = row->step != MTLTessellationFactorStepFunctionPerPatch;
+		unsigned records = row->step == MTLTessellationFactorStepFunctionPerInstance ? 1 : 4;
+		unsigned halves = quad ? 6 : 4;
+		uint16_t stream[8 + 3*32] = {0};
+		for (unsigned j = 0; j < (instanced ? 2u : 1u); ++j) {
+			unsigned mask = j ? row->row2 : row->row1;
+			for (unsigned k = 0; k < records; ++k) {
+				uint16_t *rec = stream + 8 + (instanced ? (1+j)*32 : 0) + halves*k;
+				for (unsigned a = 0; a < halves; ++a) rec[a] = row->factor;
+				if (!(mask & (1u<<k))) rec[quad ? 3 : (k+j)%3] = 0;  // one zero edge is sufficient
+			}
+		}
+		id<MTLBuffer> factors = [g_device newBufferWithBytes:stream length:sizeof(stream) options:0];
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture = dst;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!enc || !factors) { [t fail:@"patch run %u setup", r]; return; }
+		[enc setRenderPipelineState:ps];
+		[enc setVertexBuffer:(row->indexed ? vertices : forward) offset:16 atIndex:0];
+		[enc setTessellationFactorBuffer:factors offset:16 instanceStride:(instanced ? 64 : 0)];
+		if (!quad) [enc setTessellationFactorScale:row->scale];
+		if (row->indexed) {
+			[enc drawIndexedPatches:points patchStart:1 patchCount:2 patchIndexBuffer:pi patchIndexBufferOffset:16
+			    controlPointIndexBuffer:ci controlPointIndexBufferOffset:16
+			    instanceCount:row->instances baseInstance:(instanced ? 1 : 0)];
+		} else {
+			[enc drawPatches:points patchStart:(row->remap ? 1 : 0) patchCount:(row->remap ? 2 : 4)
+			    patchIndexBuffer:(row->remap ? pi : nil) patchIndexBufferOffset:(row->remap ? 16 : 0)
+			    instanceCount:1 baseInstance:0];
+		}
+		[enc endEncoding];
+		NSString *why = nil;
+		if (!finish(cb, &why)) { [t fail:@"patch run %u %@", r, why]; return; }
+
+		// Pixel centres have u=(x+.5)/64, v=(63.5-y)/64. A triangle covers u+v<1, hence x<y.
+		static const unsigned triXY[][2] = {{18,42},{26,48},{41,16},{15,63}};
+		static const unsigned quadXY[][2] = {{24,43},{37,15}};
+		for (unsigned s = 0; s < 4; ++s) for (unsigned j = 0; j < (quad ? 2u : 4u); ++j) {
+			unsigned x = quad ? quadXY[j][0] : triXY[j][0], y = quad ? quadXY[j][1] : triXY[j][1];
+			uint8_t got[4] = {0xcd,0xcd,0xcd,0xcd}, want[4] = {0};
+			[dst getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(64*s+x,y,1,1) mipmapLevel:0];
+			if ((row->visible & (1u<<s)) && (quad || x < y)) {
+				want[0] = 48*(s+1);
+				want[1] = 16+x;
+				want[2] = 63-y;
+				want[3] = !quad && j != 3 && row->tag == 192 ? 128 : row->tag;
+			}
+			if (memcmp(got, want, 4)) {
+				[t fail:@"patch run %u cell %u (%u,%u) got %u %u %u %u expected %u %u %u %u",
+				    r,s,x,y,got[0],got[1],got[2],got[3],want[0],want[1],want[2],want[3]]; return;
+			}
+			++probes;
+		}
+	}
+	[t pass:@"%@, integer and fractional, remap, instancing, holes, %u exact RGBA probes",
+	    quad ? @"quad UInt32" : @"triangle direct and UInt16, scale", probes];
+}
+
+static void
+test_metal_apple3_patch_triangle(MetalTest *t)
+{
+	// 4*u*(1-u) vanishes at factor one. At x=15.5 along the bottom
+	// edge, its interpolation is about .48 for two segments, .73 for four.
+	enum { Four = 0x4400 };
+	static const struct SCPatchRun runs[] = {
+		// partition, step, indexed, remap, instances, masks, factor, scale, visible cells, edge tag
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 0,0,1, 15,0, Four,1,15,192},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 0,0,1, 15,0, Four,.25f,15,64},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 0,0,1, 13,0, Four,.5f,13,128},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 0,1,1, 2,0, Four,1,8,192},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 0,1,1, 4,0, Four,.25f,2,64},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatchAndPerInstance, 1,1,1, 2,4, Four,1,8,192},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatchAndPerInstance, 1,1,2, 2,4, Four,1,10,192},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatchAndPerInstance, 1,1,2, 0,2, Four,.25f,8,64},
+		{MTLTessellationPartitionModeFractionalEven, MTLTessellationFactorStepFunctionPerPatch, 0,0,1, 15,0, Four,.25f,15,128}
+	};
+	sc_patch_runs(t, NO, runs, sizeof(runs)/sizeof(*runs));
+}
+
+static void
+test_metal_apple3_patch_quad(MetalTest *t)
+{
+	// Both probes are in the central third. Even one and 1.5 are split
+	// at u=.5. Odd one has no interior knot, odd 1.5 and 3 have two.
+	enum { One = 0x3c00, OneHalf = 0x3e00, Three = 0x4200 };
+	static const struct SCPatchRun runs[] = {
+		{MTLTessellationPartitionModeFractionalEven, MTLTessellationFactorStepFunctionPerInstance, 1,1,1, 1,0, One,1,10,192},
+		{MTLTessellationPartitionModeFractionalEven, MTLTessellationFactorStepFunctionPerInstance, 1,1,1, 0,1, One,1,0,0},
+		{MTLTessellationPartitionModeFractionalEven, MTLTessellationFactorStepFunctionPerInstance, 1,1,2, 0,1, OneHalf,1,10,192},
+		{MTLTessellationPartitionModeFractionalEven, MTLTessellationFactorStepFunctionPerInstance, 1,1,2, 1,0, One,1,10,192},
+		{MTLTessellationPartitionModeFractionalOdd, MTLTessellationFactorStepFunctionPerInstance, 1,1,1, 1,0, One,1,10,64},
+		{MTLTessellationPartitionModeFractionalOdd, MTLTessellationFactorStepFunctionPerInstance, 1,1,1, 1,0, Three,1,10,128},
+		{MTLTessellationPartitionModeFractionalOdd, MTLTessellationFactorStepFunctionPerInstance, 1,1,2, 0,1, OneHalf,1,10,128},
+		{MTLTessellationPartitionModeFractionalOdd, MTLTessellationFactorStepFunctionPerPatch, 1,1,1, 2,0, Three,1,8,128},
+		{MTLTessellationPartitionModeFractionalOdd, MTLTessellationFactorStepFunctionPerPatch, 1,1,1, 4,0, One,1,2,64},
+		{MTLTessellationPartitionModeInteger, MTLTessellationFactorStepFunctionPerPatch, 1,1,1, 6,0, OneHalf,1,10,192}
+	};
+	sc_patch_runs(t, YES, runs, sizeof(runs)/sizeof(*runs));
+}
+
 /* The port's texture entry point takes tightly packed rows. A snapshot at
  * creation misses later CPU writes. A mirror updated only at commit misses
  * the immediate CPU read. The GPU must also see an edit after that read,
@@ -23492,6 +23726,8 @@ static const struct {
 	{ "metal.icb.compute.barrier", test_metal_icb_barrier },
 	{ "metal.buffer.nocopy", test_metal_buffer_nocopy },
 	{ "metal.texture.nocopy", test_metal_texture_nocopy },
+	{ "metal.apple3.patch.triangle", test_metal_apple3_patch_triangle },
+	{ "metal.apple3.patch.quad", test_metal_apple3_patch_quad },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },
