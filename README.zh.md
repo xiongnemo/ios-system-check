@@ -257,6 +257,11 @@
   - `metal.binary.archive`：把管线放进归档、写出、重新打开、命中，以及归档里没有时按要求拒绝。
   - `metal.icb.compute.range`、`metal.icb.render.range`、`metal.icb.compute.encode`、`metal.icb.render.encode`：执行范围、甚至命令本身由 GPU 写入的间接命令缓冲。
   - 手机上（2026-12-29，iOS 27 移植版，给 SystemCheck 开着默认关闭的 `metal_apple3`、`metal_nocopy`、`metal_nocopy_tex`、`metal_xr`、`metal_archive`、`metal_icb_gpu`）：Metal 页 178 条里 173 条 PASS、0 条 FAIL、5 条 SKIP。
+- build 83（还没发布）：三条检查，排在 `metal.icb.render.encode` 后面：
+  - `metal.binary.archive.payload`：针对 iOS 27 移植版自己的驱动，它的归档里直接带着编译好的着色器。查文件里有一个计算阶段和两个渲染阶段；改动一位的文件要被拒绝；归档打开后删掉文件，里面的计算程序仍然能跑（逐个比对 32 个数）。
+  - `metal.icb.render.indexed`：由 GPU 写入的带索引绘制，16 位和 32 位索引、带偏移、负的基准顶点，执行范围固定或由 GPU 给出（比对 128 个像素）。
+  - `metal.xr.round`：四种扩展颜色格式每次写入都要取整：清屏、绘制、连续叠加八层、计算写入，再查 CPU 读到的字节。
+  - 手机上（2026-12-29，iOS 27 移植版，参数和 build 82 相同，只是用 `metal_xr_round=SystemCheck` 代替 `metal_xr`）：Metal 页 181 条里 176 条 PASS、0 条 FAIL、5 条 SKIP。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

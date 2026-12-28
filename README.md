@@ -329,6 +329,16 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     whose range, and whose commands, the GPU writes.
   - On the phone (2026-12-29, the iOS 27 port with `metal_apple3`, `metal_nocopy`, `metal_nocopy_tex`, `metal_xr`, `metal_archive` and
     `metal_icb_gpu` for SystemCheck, all off by default): 173 PASS, 0 FAIL, 5 SKIP of the Metal page's 178.
+- In build 83 (not released yet), three checks after `metal.icb.render.encode`:
+  - `metal.binary.archive.payload`: for the iOS 27 port's own driver, whose archives carry the compiled stages: one kernel and two
+    render stages are in the file, a file with one bit changed is refused, and a kernel out of an opened archive runs after the file
+    is gone (32 words compared).
+  - `metal.icb.render.indexed`: indexed draws written by the GPU, 16- and 32-bit indices, an offset, a negative base vertex, a fixed
+    range and one the GPU gives (128 pixels compared).
+  - `metal.xr.round`: the four extended colour formats rounded at every write: a clear, a draw, eight layers added up, a compute write,
+    and the bytes the processor reads.
+  - On the phone (2026-12-29, the iOS 27 port with the arguments of build 82 and `metal_xr_round=SystemCheck` in place of `metal_xr`):
+    176 PASS, 0 FAIL, 5 SKIP of the Metal page's 181.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,
