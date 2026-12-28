@@ -313,6 +313,12 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     factors must give: whole and fractional partitions, scaled factors, index buffers, instances, patches left out by a factor of 0.
   - On the phone (2026-12-29, the iOS 27 port with `metal_apple3=SystemCheck metal_nocopy=SystemCheck metal_nocopy_tex=SystemCheck`, all
     off by default): 160 PASS, 0 FAIL, 5 SKIP of the Metal page's 165.
+- In build 81 (not released yet), three checks after `metal.apple3.patch.quad`:
+  - `metal.depth.extrema`: a multisampled depth attachment resolved to its least and to its greatest sample by Metal's own
+    `depthResolveFilter`, 2 and 4 samples, 43,216 pixels compared with what the samples say.
+  - `metal.apple3.textures31`: textures at the places 0, 16 and 30 of both stages, all changed between two draws.
+  - `metal.apple3.textures.full`: all 31 places of both stages read by every draw, one of them changed at a time.
+  - On the phone (2026-12-29, the iOS 27 port with the three arguments of build 80): 163 PASS, 0 FAIL, 5 SKIP of the Metal page's 168.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

@@ -23555,6 +23555,311 @@ test_metal_buffer_nocopy(MetalTest *t)
 	[t pass:@"%d KB shared both ways in two rounds, deallocator once, made in %.0f us", kBytes / 1024, made * 1e6];
 }
 
+/* (build 81) No app shader computes an extremum. StoreAndMultisampleResolve lets
+ * the CPU compare the resolved texel with every stored source sample. */
+static void
+test_metal_depth_extrema(MetalTest *t)
+{
+	enum { W = 73, H = 37 };
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "vertex float4 sc_der_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }\n"
+	    "kernel void sc_der_read(depth2d_ms<float, access::read> src [[texture(0)]],\n"
+	    "    depth2d<float, access::read> dst [[texture(1)]], device uint4 *out [[buffer(0)]],\n"
+	    "    constant uint &n [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+	    "  if (p.x>=73u || p.y>=37u) return;\n"
+	    "  uint i=2*(p.y*73u+p.x);\n"
+	    "  float4 samples=float4(0);\n"
+	    "  for (uint j=0; j<n; ++j) samples[j]=src.read(p,j);\n"
+	    "  out[i]=as_type<uint4>(samples);\n"
+	    "  out[i+1]=uint4(as_type<uint>(dst.read(p)),p.x,p.y,n);\n"
+	    "}\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&err];
+	id<MTLFunction> vs = [lib newFunctionWithName:@"sc_der_v"];
+	id<MTLFunction> cs = [lib newFunctionWithName:@"sc_der_read"];
+	if (!vs || !cs) { [t fail:@"D32 extrema library %@", err]; return; }
+	id<MTLComputePipelineState> read = [g_device newComputePipelineStateWithFunction:cs error:&err];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = vs;
+	pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+	ds.depthCompareFunction = MTLCompareFunctionAlways;
+	ds.depthWriteEnabled = YES;
+	id<MTLDepthStencilState> depth = [g_device newDepthStencilStateWithDescriptor:ds];
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:W*H*8*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+	    width:W height:H mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+	if (!read || !depth || !q || !out.contents || dst.sampleCount != 1) {
+		[t fail:@"D32 extrema setup %@", err]; return;
+	}
+	td.textureType = MTLTextureType2DMultisample;
+	const uint32_t bits[] = {0x3e000000,0x3ec00000,0x3f200000,0x3f600000}; // odd eighths
+	unsigned checks = 0, mixed = 0;
+	for (unsigned n = 2; n <= 4; n += 2) {
+		if (![g_device supportsTextureSampleCount:n]) { [t fail:@"D32 extrema needs %ux", n]; return; }
+		pd.rasterSampleCount = n;
+		td.sampleCount = n;
+		id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
+		id<MTLTexture> ms = [g_device newTextureWithDescriptor:td];
+		if (!draw || ms.sampleCount != n) { [t fail:@"D32 extrema %ux setup %@", n, err]; return; }
+		for (unsigned high = 0; high < 2; ++high) {
+			unsigned differs = 0, chosen = 0;
+			for (unsigned k = 0; k < 4; ++k) {
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+				pass.depthAttachment.texture = ms;
+				pass.depthAttachment.resolveTexture = dst;
+				pass.depthAttachment.loadAction = MTLLoadActionClear;
+				pass.depthAttachment.clearDepth = 1;
+				pass.depthAttachment.depthResolveFilter = high ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterMin;
+				pass.depthAttachment.storeAction = (k & 1) ? MTLStoreActionUnknown : MTLStoreActionStoreAndMultisampleResolve;
+				memset(out.contents, 0xcd, out.length);
+				id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+				if (!re) { [t fail:@"D32 extrema %ux high=%u encoder", n, high]; return; }
+				[re setRenderPipelineState:draw];
+				[re setDepthStencilState:depth];
+				// The centre row and column each have half the samples on either side.
+				// XOR permutes the four depths so every sample can determine a result.
+				for (unsigned cell = 0; cell < 4; ++cell) {
+					float x = (cell & 1) ? 0 : -1, y = (cell & 2) ? -1 : 0;
+					float z = (float)(2*(cell ^ k)+1)/8;
+					const float v[4][4] = {{x,y,z,1},{x+1,y,z,1},{x,y+1,z,1},{x+1,y+1,z,1}};
+					[re setVertexBytes:v length:sizeof(v) atIndex:0];
+					[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+				}
+				if (k & 1) [re setDepthStoreAction:MTLStoreActionStoreAndMultisampleResolve];
+				[re endEncoding];
+				id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+				if (!ce) { [t fail:@"D32 extrema read encoder"]; return; }
+				[ce setComputePipelineState:read];
+				[ce setTexture:ms atIndex:0];
+				[ce setTexture:dst atIndex:1];
+				[ce setBuffer:out offset:0 atIndex:0];
+				[ce setBytes:&n length:sizeof(n) atIndex:1];
+				[ce dispatchThreadgroups:MTLSizeMake((W+7)/8,(H+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+				[ce endEncoding];
+				NSString *why = nil;
+				if (!finish(cb, &why)) { [t fail:@"D32 extrema %ux high=%u k=%u %@", n, high, k, why]; return; }
+				const uint32_t *pixels = out.contents;
+				for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+					const uint32_t *p = pixels + (y*W+x)*8;
+					unsigned seen = 0, right = 0, bottom = 0;
+					uint32_t lo = p[0], hi = p[0];
+					for (unsigned i = 0; i < n; ++i) {
+						unsigned d = 0;
+						while (d < 4 && p[i] != bits[d]) ++d;
+						if (d == 4) { [t fail:@"D32 extrema %ux (%u,%u) sample %u=%#x", n,x,y,i,p[i]]; return; }
+						unsigned c = d ^ k;
+						seen |= 1u << c;
+						right += c & 1;
+						bottom += c >> 1;
+						if (p[i] < lo) lo = p[i];
+						if (p[i] > hi) hi = p[i];
+					}
+					if (right != (x<W/2 ? 0u : x==W/2 ? n/2 : n) ||
+					    bottom != (y<H/2 ? 0u : y==H/2 ? n/2 : n) ||
+					    (n==4 && x==W/2 && y==H/2 && seen!=15) || p[5]!=x || p[6]!=y || p[7]!=n) {
+						[t fail:@"D32 extrema %ux (%u,%u) invalid source or readback", n,x,y]; return;
+					}
+					uint32_t want = high ? hi : lo;
+					if (p[4] != want) {
+						[t fail:@"D32 extrema %ux high=%u k=%u (%u,%u) got %#x need %#x, Sample0 %#x",
+						    n, high, k, x, y, p[4], want, p[0]]; return;
+					}
+					++checks;
+					if (lo != hi) ++mixed;
+					differs += p[0] != want;
+					if (x==W/2 && y==H/2)
+						for (unsigned i = 0; i < n; ++i) if (p[i] == want) chosen |= 1u << i;
+				}
+			}
+			if (!differs || chosen != (1u << n)-1) {
+				[t fail:@"D32 extrema %ux high=%u insufficient separation %#x", n, high, chosen]; return;
+			}
+		}
+	}
+	if (checks != W*H*16 || mixed != (W+H-1)*16) { [t fail:@"D32 extrema count %u/%u", checks, mixed]; return; }
+	[t pass:@"D32F 2x/4x Min and Max, %u exact results, %u mixed, source retained, immediate and late", checks, mixed];
+}
+
+/* (build 81) Run with metal_apple3=SystemCheck. Uses the same slots for different
+ * textures in both stages. Changes every binding between draws. */
+static void
+test_metal_apple3_textures31(MetalTest *t)
+{
+	enum { W = 16, H = 8 };
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct V { float4 p [[position]]; float3 t; };\n"
+	    "vertex V sc_t31_v(uint i [[vertex_id]], texture2d<float, access::read> a [[texture(0)]],\n"
+	    "    texture2d<float, access::read> b [[texture(16)]], texture2d<float, access::read> c [[texture(30)]]) {\n"
+	    "  V o; o.p=float4(i==1u?3.f:-1.f, i==2u?3.f:-1.f, 0.f, 1.f);\n"
+	    "  o.t=float3(a.read(uint2(0)).r,b.read(uint2(0)).r,c.read(uint2(0)).r); return o;\n"
+	    "}\n"
+	    "fragment float4 sc_t31_f(V in [[stage_in]], texture2d<float, access::read> a [[texture(0)]],\n"
+	    "    texture2d<float, access::read> b [[texture(16)]], texture2d<float> c [[texture(30)]],\n"
+	    "    sampler sm [[sampler(15)]]) {\n"
+	    "  float3 t=float3(a.read(uint2(0)).r,b.read(uint2(0)).r,c.sample(sm,float2(1.25f,0.5f)).r);\n"
+	    "  return float4(in.t+2.f*t,1.f);\n"
+	    "}\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&err];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"sc_t31_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"sc_t31_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (!pd.vertexFunction || !pd.fragmentFunction) { [t fail:@"high-slot library %@", err]; return; }
+	id<MTLRenderPipelineState> draw = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
+	if (!draw) { [t fail:@"high-slot pipeline %@", err]; return; }
+	id<MTLCommandQueue> q = [g_device newCommandQueue];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:2 height:1 mipmapped:NO];
+	td.usage = MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> src[6];
+	for (unsigned j = 0; j < 6; ++j) {
+		const uint8_t bytes[8] = { (uint8_t)(1u<<j),0,0,255, 121,0,0,255 };
+		src[j] = [g_device newTextureWithDescriptor:td];
+		if (!src[j]) { [t fail:@"high-slot input %u", j]; return; }
+		[src[j] replaceRegion:MTLRegionMake2D(0,0,2,1) mipmapLevel:0 withBytes:bytes bytesPerRow:sizeof(bytes)];
+	}
+	td.width = W;
+	td.height = H;
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+	MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+	sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+	sd.sAddressMode = MTLSamplerAddressModeRepeat;
+	id<MTLSamplerState> sm = [g_device newSamplerStateWithDescriptor:sd];
+	if (!q || !dst || !sm) { [t fail:@"high-slot setup"]; return; }
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = dst;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!re) { [t fail:@"high-slot encoder"]; return; }
+	[re setRenderPipelineState:draw];
+	[re setFragmentSamplerState:sm atIndex:15];
+	const unsigned slots[3] = {0, 16, 30};
+	for (unsigned half = 0; half < 2; ++half) {
+		[re setScissorRect:(MTLScissorRect){half*(W/2),0,W/2,H}];
+		for (unsigned j = 0; j < 3; ++j) {
+			[re setVertexTexture:src[(j+half)%3] atIndex:slots[j]];
+			[re setFragmentTexture:src[3+(j+2*half)%3] atIndex:slots[j]];
+		}
+		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[re endEncoding];
+	NSString *why = nil;
+	if (!finish(cb, &why)) { [t fail:@"high-slot draw %@", why]; return; }
+	const uint8_t wanted[2][4] = {{17,34,68,255},{66,20,33,255}};
+	uint8_t bytes[H][W][4] = {};
+	[dst getBytes:bytes bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+	for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+		const uint8_t *p = bytes[y][x];
+		if (memcmp(p,wanted[x>=W/2],4)) {
+			[t fail:@"high-slot (%u,%u) = %u %u %u %u", x,y,p[0],p[1],p[2],p[3]]; return;
+		}
+	}
+	[t pass:@"VS + FS texture slots 0/16/30, sampler 15, both draws, %u exact pixels", W*H];
+}
+
+/* (build 81) Use metal_apple3=SystemCheck. Separate resources, independent of the
+ * MSL array reflection test. Every stage reads every slot on each draw. */
+static void
+test_metal_apple3_textures_full(MetalTest *t)
+{
+	enum { W = 16, H = 8, N = 31 };
+	if (!g_device) { [t skip:@"no device"]; return; }
+	NSMutableString *source = [NSMutableString stringWithString:
+	    @"#include <metal_stdlib>\nusing namespace metal;\n"
+	     "struct V { float4 p [[position]]; float good; };\n"];
+	for (unsigned frag = 0; frag < 2; ++frag) {
+		[source appendString:frag ? @"fragment float4 sc_31all_f(V v [[stage_in]]"
+		    : @"vertex V sc_31all_v(uint id [[vertex_id]]"];
+		for (unsigned j = 0; j < N; ++j) {
+			[source appendFormat:@", texture2d<float, access::read> t%u [[texture(%u)]]", j, j];
+		}
+		[source appendString:@") {\nfloat e = 0.f;\n"];
+		for (unsigned j = 0; j < N; ++j) {
+			const unsigned src = frag ? N-1-j : j;
+			[source appendFormat:@"e += abs(t%u.read(uint2(0)).r*255.f - %u.f);\n", j, 1+7*src];
+		}
+		[source appendString:@"float good = (e < 0.5f) ? 1.f : 0.f;\n"];
+		if (frag) {
+			[source appendString:@"return float4(v.good, good, 1.f, 1.f); }\n"];
+		} else {
+			[source appendString:@"V o; o.p = float4(id==1u?3.f:-1.f,id==2u?3.f:-1.f,0.f,1.f);"
+			                      " o.good = good; return o; }\n"];
+		}
+	}
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"sc_31all_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"sc_31all_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (!pd.vertexFunction || !pd.fragmentFunction) { [t fail:@"all-slots library %@",error]; return; }
+	id<MTLRenderPipelineState> pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!pipeline) { [t fail:@"all-slots pipeline %@",error]; return; }
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:1 height:1 mipmapped:NO];
+	td.storageMode = MTLStorageModeShared;
+	td.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> src[N];
+	for (unsigned j = 0; j < N; ++j) {
+		src[j] = [g_device newTextureWithDescriptor:td];
+		if (!src[j]) { [t fail:@"all-slots input %u",j]; return; }
+		const uint8_t pixel[4] = {(uint8_t)(1+7*j),0,0,255};
+		[src[j] replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:pixel bytesPerRow:4];
+	}
+	td.width = W;
+	td.height = H;
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> dst = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	if (!dst || !cb) { [t fail:@"all-slots setup"]; return; }
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = dst;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!re) { [t fail:@"all-slots encoder"]; return; }
+	[re setRenderPipelineState:pipeline];
+	for (unsigned j = 0; j < N; ++j) {
+		[re setVertexTexture:src[j] atIndex:j];
+		[re setFragmentTexture:src[N-1-j] atIndex:j];
+	}
+	for (unsigned k = 0; k < 4; ++k) {
+		[re setVertexTexture:src[(k&1)?7:30] atIndex:30];
+		[re setFragmentTexture:src[(k&2)?7:14] atIndex:16];
+		[re setScissorRect:(MTLScissorRect){k*(W/4),0,W/4,H}];
+		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[re endEncoding];
+	NSString *why = nil;
+	if (!finish(cb,&why)) { [t fail:@"all-slots draw %@",why]; return; }
+	uint8_t bytes[H][W][4] = {};
+	[dst getBytes:bytes bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+	const uint8_t expected[4][4] = {{255,255,255,255},{0,255,255,255},{255,0,255,255},{0,0,255,255}};
+	for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+		uint8_t *p = bytes[y][x];
+		if (memcmp(p,expected[x/(W/4)],4)) {
+			[t fail:@"all-slots (%u,%u) = %u %u %u %u",x,y,p[0],p[1],p[2],p[3]]; return;
+		}
+	}
+	[t pass:@"31 active textures per stage, VS 30 and FS 16 changed independently, %u exact pixels",W*H];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -23728,6 +24033,9 @@ static const struct {
 	{ "metal.texture.nocopy", test_metal_texture_nocopy },
 	{ "metal.apple3.patch.triangle", test_metal_apple3_patch_triangle },
 	{ "metal.apple3.patch.quad", test_metal_apple3_patch_quad },
+	{ "metal.depth.extrema", test_metal_depth_extrema },
+	{ "metal.apple3.textures31", test_metal_apple3_textures31 },
+	{ "metal.apple3.textures.full", test_metal_apple3_textures_full },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },

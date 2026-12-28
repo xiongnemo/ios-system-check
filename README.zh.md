@@ -245,6 +245,11 @@
   - `metal.texture.nocopy`：直接用应用自己的内存做贴图。CPU 写、GPU 读，再反过来；提交前写入和两个方向的拷贝都查；内存在最后一次使用之后只释放一次。
   - `metal.apple3.patch.triangle`、`metal.apple3.patch.quad`：曲面细分的三角形和四边形，把像素和细分系数应有的结果逐个对比：整数和小数划分、系数缩放、索引、实例，以及系数为 0 而被略去的面片。
   - 手机上（2026-12-29，iOS 27 移植版，开着默认关闭的 `metal_apple3=SystemCheck metal_nocopy=SystemCheck metal_nocopy_tex=SystemCheck`）：Metal 页 165 条里 160 条 PASS、0 条 FAIL、5 条 SKIP。
+- build 81（还没发布）：三条检查，排在 `metal.apple3.patch.quad` 后面：
+  - `metal.depth.extrema`：用 Metal 自己的 `depthResolveFilter`，把多重采样的深度附件解析成最小和最大的采样，2 倍和 4 倍各一次，43,216 个像素逐个和采样比对。
+  - `metal.apple3.textures31`：两个阶段都在 0、16、30 号位置绑定贴图，两次绘制之间全部换掉。
+  - `metal.apple3.textures.full`：两个阶段各 31 个位置，每次绘制全部读一遍，每次只换其中一个。
+  - 手机上（2026-12-29，iOS 27 移植版，参数和 build 80 相同）：Metal 页 168 条里 163 条 PASS、0 条 FAIL、5 条 SKIP。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
