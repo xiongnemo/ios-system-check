@@ -5,6 +5,10 @@ Every `static NSString *const NAME = @"..." "...";` of the .m files whose text i
 its C string literals joined, the comments between them skipped -- written to OUT/FILE.NAME.metal and compiled for
 iOS 16 (-std=metal3.0, the language an iOS 16 device compiles such a source in). A source that does not compile here
 would fail on the phone too, and the Pixels tab's one source takes the whole tab with it. Exit 1 if any fails.
+
+In a .m file, /* mslcheck: std=metal4.0 ios=26.0 */ right before a source has that one compiled so (the test asks for a
+newer language, or is left out on an older system), and /* mslcheck: A + B */ anywhere compiles two of them put together,
+as a test does with stringByAppendingString:.
     python3 -I mslcheck.py [OUT]        (macOS with Xcode; OUT defaults to build/msl)
 """
 import os
@@ -14,6 +18,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 START = re.compile(r'static\s+NSString\s*\*\s*const\s+(\w+)\s*=\s*@')
+LANGUAGE = re.compile(r'/\* mslcheck: std=(\S+) ios=(\S+) \*/\s*$')
+TOGETHER = re.compile(r'/\* mslcheck: (\w+(?: \+ \w+)+) \*/')
 ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '"': '"', "'": "'", '\\': '\\'}
 
 
@@ -53,21 +59,35 @@ def main():
             continue
         with open(os.path.join(HERE, name), encoding='utf-8') as f:
             text = f.read()
+        pieces, todo = {}, []
         for m in START.finditer(text):
             source = literals(text, m.end())
-            if source is None or 'metal_stdlib' not in source:
+            if source is None:
                 continue
+            pieces[m.group(1)] = source
+            if 'metal_stdlib' in source:
+                asked = LANGUAGE.search(text, max(0, m.start() - 80), m.start())
+                todo.append((m.group(1), source, *(asked.groups() if asked else ('metal3.0', '16.0'))))
+        for m in TOGETHER.finditer(text):
+            names = m.group(1).split(' + ')
+            for piece in names:             # (a piece alone need not be a whole source)
+                todo = [entry for entry in todo if entry[0] != piece]
+            if any(piece not in pieces for piece in names):
+                print('mslcheck: %s %s: FAILED, no such source' % (name, m.group(1)))
+                failed += 1
+                continue
+            todo.append(('.'.join(names), ''.join(pieces[piece] for piece in names), 'metal3.0', '16.0'))
+        for title, source, std, ios in todo:
             count += 1
-            path = os.path.join(out, '%s.%s.metal' % (name[:-2], m.group(1)))
+            path = os.path.join(out, '%s.%s.metal' % (name[:-2], title))
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(source)
-            r = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metal', '-std=metal3.0', '-mios-version-min=16.0', '-c',
+            r = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metal', '-std=' + std, '-mios-version-min=' + ios, '-c',
                                 path, '-o', path[:-len('.metal')] + '.air'], capture_output=True, text=True)
-            print('mslcheck: %s %s: %s' % (name, m.group(1), 'ok' if r.returncode == 0 else 'FAILED'))
+            print('mslcheck: %s %s: %s' % (name, title, 'ok' if r.returncode == 0 else 'FAILED'))
             if r.stderr.strip():
                 print(r.stderr.rstrip())
-            failed += r.returncode != 0
-    print('mslcheck: %d sources, %d failed' % (count, failed))
+            failed += r.returncode != 0    print('mslcheck: %d sources, %d failed' % (count, failed))
     return 1 if failed or count == 0 else 0
 
 

@@ -14787,6 +14787,7 @@ static NSString *const kLanguageQuadSource = @
 "    out[i] = uint4(quad, lane, quads, quad_sum(1u));\n"
 "}\n";
 
+/* mslcheck: std=metal4.0 ios=26.0 */
 static NSString *const kLanguageGlobalSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -21570,11 +21571,11 @@ static NSString *const kSC82ArraySet =
     @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct SC82Set {\n"
-    "  sampler sm[2] [[id(2)]];\n"
-    "  texturecube<float> sky[2] [[id(6)]];\n"
-    "  texture3d<float> fog[2] [[id(10)]];\n"
-    "  depth2d<float> shadow[2] [[id(15)]];\n"
-    "  texturecube<float, access::read> faces[2] [[id(25)]];\n"
+    "  array<sampler, 2> sm [[id(2)]];\n"
+    "  array<texturecube<float>, 2> sky [[id(6)]];\n"
+    "  array<texture3d<float>, 2> fog [[id(10)]];\n"
+    "  array<depth2d<float>, 2> shadow [[id(15)]];\n"
+    "  array<texturecube<float, access::read>, 2> faces [[id(25)]];\n"
     "};\n"
     "kernel void sc82_set(constant SC82Set &r [[buffer(4)]],\n"
     "    device uint4 *out [[buffer(0)]], uint lane [[thread_position_in_grid]]) {\n"
@@ -22189,8 +22190,8 @@ static NSString *const sc82_icb_groups =
     "    cmd.concurrent_dispatch_threadgroups(uint3(s+1u,1,1),uint3(1));\n"
     "}\n"
     "kernel void run82(device uint *out [[buffer(0)]], uint x [[thread_position_in_grid]],\n"
-    "                  uint3 n [[threadgroups_per_grid]]) {\n"
-    "    if (n.x>=1u && n.x<=6u && x<n.x) out[8u*(n.x-1u)+x]=0x82000000u+16u*n.x+x;\n"
+    "                  uint n [[threadgroups_per_grid]]) {\n"
+    "    if (n>=1u && n<=6u && x<n) out[8u*(n-1u)+x]=0x82000000u+16u*n+x;\n"
     "}\n";
 static NSString *const sc82_icb_triangles =
     @"    render_command cmd(set.commands,s);\n"
@@ -22204,6 +22205,8 @@ static NSString *const sc82_icb_triangles =
     "}\n"
     "fragment float4 frag82(V82 v [[stage_in]]) { return v.color; }\n";
 
+/* mslcheck: sc82_icb_begin + sc82_icb_groups */
+/* mslcheck: sc82_icb_begin + sc82_icb_triangles */
 static void
 sc82_icb_encode(MetalTest *t, BOOL render)
 {
