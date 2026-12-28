@@ -319,6 +319,16 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
   - `metal.apple3.textures31`: textures at the places 0, 16 and 30 of both stages, all changed between two draws.
   - `metal.apple3.textures.full`: all 31 places of both stages read by every draw, one of them changed at a time.
   - On the phone (2026-12-29, the iOS 27 port with the three arguments of build 80): 163 PASS, 0 FAIL, 5 SKIP of the Metal page's 168.
+- In build 82 (not released yet), ten checks after `metal.apple3.textures.full`:
+  - `metal.xr.packed`: the four extended colour formats, values below 0 and above 1, sRGB, the bytes the processor reads, paired views.
+  - `metal.apple3.arrays.dimensions`, `metal.apple3.arrays.argument`: arrays of cubes, volumes and depth textures with an index of the
+    moment, bound directly and through an argument buffer.
+  - `metal.apple3.patch.resources`, `metal.apple3.patch.msaa`: patches whose second stage reads a texture and constants; 2 and 4 samples.
+  - `metal.binary.archive`: pipelines put into an archive, written out, opened again, found, and refused when they are not in it.
+  - `metal.icb.compute.range`, `metal.icb.render.range`, `metal.icb.compute.encode`, `metal.icb.render.encode`: indirect command buffers
+    whose range, and whose commands, the GPU writes.
+  - On the phone (2026-12-29, the iOS 27 port with `metal_apple3`, `metal_nocopy`, `metal_nocopy_tex`, `metal_xr`, `metal_archive` and
+    `metal_icb_gpu` for SystemCheck, all off by default): 173 PASS, 0 FAIL, 5 SKIP of the Metal page's 178.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

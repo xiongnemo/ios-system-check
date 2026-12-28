@@ -250,6 +250,13 @@
   - `metal.apple3.textures31`：两个阶段都在 0、16、30 号位置绑定贴图，两次绘制之间全部换掉。
   - `metal.apple3.textures.full`：两个阶段各 31 个位置，每次绘制全部读一遍，每次只换其中一个。
   - 手机上（2026-12-29，iOS 27 移植版，参数和 build 80 相同）：Metal 页 168 条里 163 条 PASS、0 条 FAIL、5 条 SKIP。
+- build 82（还没发布）：十条检查，排在 `metal.apple3.textures.full` 后面：
+  - `metal.xr.packed`：四种扩展颜色格式，小于 0 和大于 1 的值、sRGB、CPU 读到的字节、成对的视图。
+  - `metal.apple3.arrays.dimensions`、`metal.apple3.arrays.argument`：立方体、3D、深度贴图的数组，下标在运行时才定，直接绑定和放进参数缓冲区各一次。
+  - `metal.apple3.patch.resources`、`metal.apple3.patch.msaa`：曲面细分的第二阶段读取贴图和常量；2 倍和 4 倍采样。
+  - `metal.binary.archive`：把管线放进归档、写出、重新打开、命中，以及归档里没有时按要求拒绝。
+  - `metal.icb.compute.range`、`metal.icb.render.range`、`metal.icb.compute.encode`、`metal.icb.render.encode`：执行范围、甚至命令本身由 GPU 写入的间接命令缓冲。
+  - 手机上（2026-12-29，iOS 27 移植版，给 SystemCheck 开着默认关闭的 `metal_apple3`、`metal_nocopy`、`metal_nocopy_tex`、`metal_xr`、`metal_archive`、`metal_icb_gpu`）：Metal 页 178 条里 173 条 PASS、0 条 FAIL、5 条 SKIP。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
