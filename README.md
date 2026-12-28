@@ -301,6 +301,11 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
   - On the phone (2026-12-28, the iOS 27 port with `metal_apple3=SystemCheck`, off by default): 155 PASS, 0 FAIL, 6 SKIP of the Metal
     page's 161. The sixth SKIP is `metal.prog.overlap`: with that switch the port lets no two draws that write a buffer run at once,
     so the check has nothing to look at. The iOS 16.5 port has not run them yet.
+- In build 79 (not released yet), one check after `metal.prog.overlap`: `metal.buffer.nocopy`, a buffer made over the application's own
+  memory (`newBufferWithBytesNoCopy:`). What the processor writes after the buffer was made is what the GPU reads, what the GPU writes
+  is there for the processor when the command buffer has completed, two rounds of 256 KB, and the deallocator is called once.
+  - On the phone (2026-12-28, the iOS 27 port with `metal_apple3=SystemCheck metal_nocopy=SystemCheck`, both off by default): 157 PASS,
+    0 FAIL, 5 SKIP of the Metal page's 162. `metal.prog.overlap` has something to look at again with that switch, and passes.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

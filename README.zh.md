@@ -238,6 +238,9 @@
   - `metal.render.buffer.barrier`：顶点函数和片元函数写进缓冲区的内容，由同一个 pass 里的下一次绘制读出。
   - `metal.icb.compute.barrier`：间接命令缓冲里的四次 dispatch，每一次都接着上一次的结果算。
   - 手机上（2026-12-28，iOS 27 移植版，开着默认关闭的 `metal_apple3=SystemCheck`）：Metal 页 161 条里 155 条 PASS、0 条 FAIL、6 条 SKIP。多出来的一条 SKIP 是 `metal.prog.overlap`：开着这个开关时，移植版不让两次会写缓冲区的绘制同时执行，这条检查就没有东西可看。iOS 16.5 移植版还没有跑过这些。
+- build 79（还没发布）：一条检查，排在 `metal.prog.overlap` 后面：`metal.buffer.nocopy`，直接用应用自己的内存做缓冲区（`newBufferWithBytesNoCopy:`）。
+  缓冲区建好以后 CPU 再写的内容，GPU 要能读到；GPU 写的内容，命令缓冲区完成后 CPU 要能看到。256 KB，来回两轮，释放回调只调用一次。
+  - 手机上（2026-12-28，iOS 27 移植版，开着默认关闭的 `metal_apple3=SystemCheck metal_nocopy=SystemCheck`）：Metal 页 162 条里 157 条 PASS、0 条 FAIL、5 条 SKIP。开着这个开关时 `metal.prog.overlap` 又有东西可看了，结果是 PASS。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

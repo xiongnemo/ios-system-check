@@ -21,6 +21,8 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -23128,6 +23130,66 @@ test_metal_icb_barrier(MetalTest *t)
 	[t pass:@"4 dependent ICB dispatches with setBarrier, 64 words increased by 12"];
 }
 
+/* (build 79) -newBufferWithBytesNoCopy:: the buffer is the program's own memory. What the program writes after making it the GPU must
+ * see, what the GPU writes the program must see in its own memory, and the deallocator runs once, when nobody uses it any more. A driver
+ * that copies the bytes passes none of the three. */
+static void
+test_metal_buffer_nocopy(MetalTest *t)
+{
+	if (!g_device) { [t skip:@"no device"]; return; }
+	enum { kBytes = 16 * 16384, kWords = kBytes / 4 };
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void nocopyStep(device uint *d [[buffer(0)]], uint i [[thread_position_in_grid]]) { d[i] = d[i] * 3u + 1u; }\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&err];
+	id<MTLFunction> fn = [lib newFunctionWithName:@"nocopyStep"];
+	id<MTLComputePipelineState> ps = fn ? [g_device newComputePipelineStateWithFunction:fn error:&err] : nil;
+	if (!ps) { [t fail:@"nocopyStep pipeline %@", err]; return; }
+	uint32_t *mine = mmap(NULL, kBytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (mine == MAP_FAILED) { [t fail:@"no memory for the test"]; return; }
+	__block _Atomic int released = 0;
+	NSString *problem = nil;
+	double made = 0;
+
+	@autoreleasepool {
+		memset(mine, 0, kBytes);
+		CFTimeInterval began = CACurrentMediaTime();
+		id<MTLBuffer> b = [g_device newBufferWithBytesNoCopy:mine length:kBytes options:MTLResourceStorageModeShared
+		    deallocator:^(void *p, NSUInteger n) { released += p == mine && n == kBytes ? 1 : 100; }];
+		made = CACurrentMediaTime() - began;
+		id<MTLCommandQueue> q = [g_device newCommandQueue];
+		if (!b) {
+			problem = @"nil for whole pages of the program's memory";
+		} else if (b.contents != mine) {
+			problem = [NSString stringWithFormat:@"contents is %p, not the program's memory %p: a copy", b.contents, mine];
+		}
+		for (unsigned round = 0; round < 2 && !problem; round++) {
+			for (unsigned i = 0; i < kWords; i++) mine[i] = i + round * 1000;       /* after the buffer was made */
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			[enc setComputePipelineState:ps];
+			[enc setBuffer:b offset:0 atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake(kWords / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[enc endEncoding];
+			NSString *why = nil;
+			if (!finish(cb, &why)) { problem = [NSString stringWithFormat:@"round %u: %@", round, why]; break; }
+			for (unsigned i = 0; i < kWords; i++) if (mine[i] != (i + round * 1000) * 3 + 1) {
+				problem = [NSString stringWithFormat:@"round %u, word %u of the program's memory is %u, expected %u", round, i,
+				    mine[i], (i + round * 1000) * 3 + 1];
+				break;
+			}
+		}
+		if (!problem && released) problem = @"the deallocator ran while the buffer was in use";
+	}
+	for (int i = 0; i < 100 && !released; i++) usleep(10000);
+	int times = released;
+	if (times == 1) munmap(mine, kBytes);           /* (else somebody may still use it: left alone) */
+	if (problem) { [t fail:@"%@", problem]; return; }
+	if (times != 1) { [t fail:@"the deallocator ran %d times after the buffer went, expected once", times]; return; }
+	[t pass:@"%d KB shared both ways in two rounds, deallocator once, made in %.0f us", kBytes / 1024, made * 1e6];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -23297,6 +23359,7 @@ static const struct {
 	{ "metal.depth.samples", test_metal_depth_minmax_path },
 	{ "metal.render.buffer.barrier", test_metal_render_barrier },
 	{ "metal.icb.compute.barrier", test_metal_icb_barrier },
+	{ "metal.buffer.nocopy", test_metal_buffer_nocopy },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },
