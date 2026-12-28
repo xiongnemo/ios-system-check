@@ -69,7 +69,7 @@ def main():
                 continue
             piece = PIECE.search(text, max(0, m.start() - 80), m.start())
             if piece:
-                source = source.replace('%@', piece.group(1))
+                source = source.replace('%@', piece.group(1)).replace('%%', '%')    # as stringWithFormat: makes it
             pieces[m.group(1)] = source
             if 'metal_stdlib' in source:
                 asked = LANGUAGE.search(text, max(0, m.start() - 80), m.start())
@@ -80,7 +80,7 @@ def main():
             if source and 'metal_stdlib' in source and '%' not in source.replace('%%', ''):
                 asked = LANGUAGE.search(text, max(0, m.start() - 80), m.start())
                 line = text.count('\n', 0, m.end()) + 1
-                todo.append(('%s.%d' % (m.group(1), line), source, *(asked.groups() if asked else ('metal3.0', '16.0'))))
+                todo.append(('%s.%d' % (m.group(1), line), source.replace('%%', '%'), *(asked.groups() if asked else ('metal3.0', '16.0'))))
         for m in TOGETHER.finditer(text):
             names = m.group(1).split(' + ')
             for piece in names:             # (a piece alone need not be a whole source)
