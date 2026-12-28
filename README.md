@@ -339,6 +339,20 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
     and the bytes the processor reads.
   - On the phone (2026-12-29, the iOS 27 port with the arguments of build 82 and `metal_xr_round=SystemCheck` in place of `metal_xr`):
     176 PASS, 0 FAIL, 5 SKIP of the Metal page's 181.
+- In build 84 (not released yet), thirteen checks after `metal.xr.round`:
+  - `metal.depth.transient.mip`: a multisampled depth attachment without memory of its own, resolved into the second level of a texture;
+    2 and 4 samples, first sample, least and greatest; the levels beside it stay as they were.
+  - `metal.apple3.patch.sparse32`, `metal.apple3.patch.perpatch`: patches of 32 control points and factors up to 16, attributes of two and
+    three floats at places far apart, values that belong to a whole patch.
+  - `metal.xr.mrt.resolve`: extended colours beside an ordinary one in one pass, each with its own mask and blending; 1, 2 and 4 samples.
+  - `metal.icb.compute.slots`, `metal.icb.render.slots`: commands written by the GPU that each have resources of their own, reset and
+    used again.
+  - `metal.int64.wide`: 64-bit products with their upper halves, quotients, remainders, carries and shifts, signed and unsigned.
+  - `metal.limit.width16384`, `metal.limit.height16384`, `metal.limit.shared16384`, `metal.limit.threads512`, `metal.limit.fragment60`,
+    `metal.limit.color32`: textures of 16384 on a side, 16 KB of threadgroup memory, 512 threads in a group, 60 numbers into a fragment
+    function, 32 bytes of colour a sample.
+  - On the phone (2026-12-29, the iOS 27 port as it is by default, no argument for any of it): 189 PASS, 0 FAIL, 5 SKIP of the Metal
+    page's 194.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

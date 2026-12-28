@@ -262,6 +262,14 @@
   - `metal.icb.render.indexed`：由 GPU 写入的带索引绘制，16 位和 32 位索引、带偏移、负的基准顶点，执行范围固定或由 GPU 给出（比对 128 个像素）。
   - `metal.xr.round`：四种扩展颜色格式每次写入都要取整：清屏、绘制、连续叠加八层、计算写入，再查 CPU 读到的字节。
   - 手机上（2026-12-29，iOS 27 移植版，参数和 build 82 相同，只是用 `metal_xr_round=SystemCheck` 代替 `metal_xr`）：Metal 页 181 条里 176 条 PASS、0 条 FAIL、5 条 SKIP。
+- build 84（还没发布）：十三条检查，排在 `metal.xr.round` 后面：
+  - `metal.depth.transient.mip`：自己不占内存的多重采样深度附件，解析到贴图的第二级；2 倍和 4 倍采样，分别取第一个、最小和最大的采样；相邻的级别不能被改动。
+  - `metal.apple3.patch.sparse32`、`metal.apple3.patch.perpatch`：32 个控制点、系数最大 16 的曲面细分，两个和三个浮点数的属性放在相隔很远的位置，还有整个面片共用的数值。
+  - `metal.xr.mrt.resolve`：同一趟里扩展颜色和普通颜色一起画，各有自己的写入掩码和混合；1、2、4 倍采样。
+  - `metal.icb.compute.slots`、`metal.icb.render.slots`：由 GPU 写入的命令，每条有自己的资源，重置后再用。
+  - `metal.int64.wide`：64 位乘法（含高半部分）、除法、余数、进位和移位，有符号和无符号都查。
+  - `metal.limit.width16384`、`metal.limit.height16384`、`metal.limit.shared16384`、`metal.limit.threads512`、`metal.limit.fragment60`、`metal.limit.color32`：边长 16384 的贴图、16 KB 线程组内存、每组 512 个线程、片元函数的 60 个输入数值、每个采样 32 字节的颜色。
+  - 手机上（2026-12-29，iOS 27 移植版的默认状态，没有为这些写任何参数）：Metal 页 194 条里 189 条 PASS、0 条 FAIL、5 条 SKIP。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的
