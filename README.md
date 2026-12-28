@@ -277,6 +277,16 @@ K40 / POCO F3 / Xiaomi Mi 11X -- in one app with eleven tabs. It has been tried 
   - On the phone (2026-12-28, the iOS 27 port): 140 PASS, 0 FAIL, 5 SKIP of the Metal page's 145. Its first run said FAIL for
     `metal.ints.more`, `metal.copy.struct` and `metal.global.texture`: two errors of the port, corrected since, and one of
     the check's.
+- In build 77 (not released yet), four checks of what an application may count on from an A9 or an A11 on, after the ones above:
+  - `metal.signed.base`: an indexed draw whose `baseVertex` is negative (indices 3, 4, 5 with -3).
+  - `metal.vertex.stride`: a vertex layout whose stride is given while encoding (iOS 17, else SKIP): two strides in one pass,
+    through each of the four calls that set it.
+  - `metal.icb.compute` and `metal.icb.render`: indirect command buffers the CPU writes. A part of the buffer is executed
+    twice, one command is reset in between; an empty slot and a draw with `instanceCount` 0 must do nothing, and the commands
+    outside the range must not run. SKIP on a device that answers for an older chip and makes no such buffer.
+  - On the phone (2026-12-28, the iOS 27 port): 144 PASS, 0 FAIL, 5 SKIP of the Metal page's 149. `metal.vertex.stride` said
+    FAIL at first, and the port and the check were both wrong: they looked for `MTLBufferLayoutStrideDynamic` as a symbol of
+    Metal, and it is a constant of its headers.
 - The **Scene** tab's Run (or `systemcheck://scene/run`, optionally
   `?seconds=N&scale=S&cbs=6|2|1&view=NAME&resolve=opaque`) draws 1 s of warm-up,
   then N seconds (30) measured. Time in the scene is the frame number / 60 and the seeds and the camera path are fixed,

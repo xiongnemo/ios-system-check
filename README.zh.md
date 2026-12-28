@@ -220,6 +220,13 @@
   - `metal.global.texture`：在函数外面绑定的纹理（Metal 4，iOS 26 起；更早的系统跳过）。
   - 手机上（2026-12-28，iOS 27 移植版）：Metal 页 145 条里 140 条 PASS、0 条 FAIL、5 条 SKIP。第一轮时 `metal.ints.more`、`metal.copy.struct`、
     `metal.global.texture` 是 FAIL：前两条是移植版的错误，已经改好；最后一条是检查自己写得不对。
+- build 77（还没发布）：四条应用从 A9 或 A11 起就可以指望的能力，排在上面几条后面：
+  - `metal.signed.base`：`baseVertex` 为负数的索引绘制（索引 3、4、5 加上 -3）。
+  - `metal.vertex.stride`：编码时才给出步长的顶点布局（iOS 17 起；更早的系统跳过）。一个 pass 里用两种步长，四个设置步长的调用都走一遍。
+  - `metal.icb.compute` 和 `metal.icb.render`：由 CPU 写好的间接命令缓冲。执行其中一段两次，中间重置一条；空位和 `instanceCount` 为 0
+    的绘制都不能有任何效果，范围外的命令不能执行。设备自报的芯片更老、又不提供这种缓冲时跳过。
+  - 手机上（2026-12-28，iOS 27 移植版）：Metal 页 149 条里 144 条 PASS、0 条 FAIL、5 条 SKIP。`metal.vertex.stride` 第一轮是 FAIL，移植版和检查
+    都错了：两边都把 `MTLBufferLayoutStrideDynamic` 当成 Metal 导出的符号去找，而它是头文件里的常量。
 - **Scene** 页的 Run（或 `systemcheck://scene/run`，可带 `?seconds=N&scale=S&cbs=6|2|1&view=名字&resolve=opaque`）
   先预热 1 秒，再计时 N 秒（默认
   30）。场景里的时间是帧号 / 60，随机种子和相机路径固定，所以第 K 帧每次都是同一张画面。测量：fps；相邻两次呈现之间的

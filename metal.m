@@ -21213,6 +21213,497 @@ test_metal_mem_room(MetalTest *t)
 	    "0x5a) completed", ROOM_BUFFERS, ROOM_MB, ROOM_BUFFERS * ROOM_MB, elapsed, slowest * 1000];
 }
 
+/*
+ *   metal.signed.base     an indexed draw whose base vertex is negative
+ *   metal.vertex.stride   the vertex layout's stride given with each binding (iOS 17)
+ */
+static void
+test_metal_signed_base(MetalTest *t)
+{
+	/* Each of the 4 rows must contain four RGBA8 pixels FF 00 00 FF.
+	 * Only the effective IDs 0,1,2 form the oversized triangle. An unadjusted
+	 * index or an underflow goes to its centre, never outside a lookup table. */
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct Out { float4 p [[position]]; };\n"
+	    "vertex Out sb_v(uint v [[vertex_id]]) {\n"
+	    "    Out o;\n"
+	    "    float2 xy = v == 0u ? float2(-1,-1) : v == 1u ? float2(3,-1) :\n"
+	    "                v == 2u ? float2(-1,3) : float2(0,0);\n"
+	    "    o.p = float4(xy, 0, 1);\n"
+	    "    return o;\n"
+	    "}\n"
+	    "fragment float4 sb_f() { return float4(1,0,0,1); }\n";
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	if (lib == nil) {
+		[t fail:@"signed base MSL: %@", error.localizedDescription ?: @"no library"];
+		return;
+	}
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	id<MTLFunction> vf = [lib newFunctionWithName:@"sb_v"];
+	id<MTLFunction> ff = [lib newFunctionWithName:@"sb_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (!vf || !ff) {
+		[t fail:@"signed base MSL missing sb_v or sb_f"];
+		return;
+	}
+	pd.vertexFunction = vf;
+	pd.fragmentFunction = ff;
+	error = nil;
+	id<MTLRenderPipelineState> pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (pipeline == nil) {
+		[t fail:@"signed base pipeline: %@", error.localizedDescription ?: @"refused without error"];
+		return;
+	}
+	const uint16_t indices[] = { 3, 4, 5 };
+	id<MTLBuffer> ib = [g_device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:4 height:4 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> rt = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!ib || !rt || !cb) {
+		[t fail:@"signed base: missing %@", !ib ? @"index buffer" : !rt ? @"4x4 target" : @"command buffer"];
+		return;
+	}
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = rt;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!enc) {
+		[t fail:@"signed base: no render encoder"];
+		return;
+	}
+	[enc setRenderPipelineState:pipeline];
+	[enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+	    indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:-3 baseInstance:0];
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"indexed ushort 3,4,5 baseVertex -3: %@", problem];
+		return;
+	}
+	uint8_t pixels[4][4][4];
+	memset(pixels, 0xcd, sizeof(pixels));
+	[rt getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+	for (unsigned y = 0; y < 4; ++y) {
+		for (unsigned x = 0; x < 4; ++x) {
+			const uint8_t *p = pixels[y][x];
+			if (p[0] != 255 || p[1] || p[2] || p[3] != 255) {
+				[t fail:@"baseVertex -3 at (%u,%u): %02x %02x %02x %02x, expected ff 00 00 ff",
+				    x, y, p[0], p[1], p[2], p[3]];
+				return;
+			}
+		}
+	}
+	[t pass:@"ushort 3,4,5 + baseVertex -3 gave vertex IDs 0,1,2 and 16 red pixels"];
+}
+
+static void
+test_metal_vertex_stride(MetalTest *t)
+{
+	/* Every RGBA8 row must be FF 00 00 FF | FF 00 00 FF | 00 FF 00 FF | 00 FF 00 FF.
+	 * The halves use one pipeline, one pass and two guarded ranges of one buffer.
+	 * Blue marks a missed pixel, magenta a bad normalized alpha (including padding). */
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	/* MTLBufferLayoutStrideDynamic, which this SDK predates. It is a constant of Metal's headers, not a symbol of Metal. */
+	const NSUInteger dynamicStride = NSUIntegerMax;
+	SEL bind = sel_registerName("setVertexBuffer:offset:attributeStride:atIndex:");
+	typedef void (*BindVertexStride)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger);
+	if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 17, 0, 0 }]) {
+		[t skip:@"dynamic vertex stride needs iOS 17"];
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct In { float2 xy [[attribute(0)]]; float4 c [[attribute(1)]]; };\n"
+	    "struct Out { float4 p [[position]]; float4 c; };\n"
+	    "vertex Out vs_v(In i [[stage_in]]) {\n"
+	    "    Out o;\n"
+	    "    o.p = float4(i.xy, 0, 1);\n"
+	    "    o.c = i.c.a == 1.0f ? i.c : float4(1,0,1,1);\n"
+	    "    return o;\n"
+	    "}\n"
+	    "fragment float4 vs_f(Out i [[stage_in]]) { return i.c; }\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	if (!lib) {
+		[t fail:@"dynamic stride MSL: %@", error.localizedDescription ?: @"no library"];
+		return;
+	}
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat2;
+	vd.attributes[0].bufferIndex = 0;
+	vd.attributes[0].offset = 0;
+	vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+	vd.attributes[1].bufferIndex = 0;
+	vd.attributes[1].offset = 8;
+	vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+	vd.layouts[0].stepRate = 1;
+	vd.layouts[0].stride = dynamicStride;
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	id<MTLFunction> vf = [lib newFunctionWithName:@"vs_v"];
+	id<MTLFunction> ff = [lib newFunctionWithName:@"vs_f"];
+	pd.vertexDescriptor = vd;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (!vf || !ff) {
+		[t fail:@"dynamic stride MSL missing vs_v or vs_f"];
+		return;
+	}
+	pd.vertexFunction = vf;
+	pd.fragmentFunction = ff;
+	error = nil;
+	id<MTLRenderPipelineState> pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!pipeline) {
+		[t fail:@"dynamic layout pipeline: %@", error.localizedDescription ?: @"refused without error"];
+		return;
+	}
+	const float xy[3][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+	const uint8_t rgba[2][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 } };
+	const NSUInteger stride[2] = { 12, 16 };
+	uint8_t bytes[2][64];
+	memset(bytes, 0x42, sizeof(bytes)); /* Both ranges fit even a stale 16-byte stride. */
+	for (unsigned half = 0; half < 2; ++half) {
+		for (unsigned v = 0; v < 3; ++v) {
+			uint8_t *row = bytes[half] + v * stride[half];
+			memcpy(row, xy[v], sizeof(xy[v]));
+			memcpy(row + 8, rgba[half], 4);
+		}
+	}
+	id<MTLBuffer> vb = [g_device newBufferWithBytes:bytes length:sizeof(bytes) options:MTLResourceStorageModeShared];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:4 height:4 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	td.storageMode = MTLStorageModeShared;
+	id<MTLTexture> rt = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandBuffer> cb = [[g_device newCommandQueue] commandBuffer];
+	if (!vb || !rt || !cb) {
+		[t fail:@"dynamic stride: missing %@", !vb ? @"vertex buffer" : !rt ? @"4x4 target" : @"command buffer"];
+		return;
+	}
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = rt;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+	if (!enc) {
+		[t fail:@"dynamic stride: no render encoder"];
+		return;
+	}
+	SEL offset = sel_registerName("setVertexBufferOffset:attributeStride:atIndex:");
+	SEL binds = sel_registerName("setVertexBuffers:offsets:attributeStrides:withRange:");
+	SEL data = sel_registerName("setVertexBytes:length:attributeStride:atIndex:");
+	SEL entries[] = {bind, offset, binds, data};
+	typedef void (*Move)(id, SEL, NSUInteger, NSUInteger, NSUInteger);
+	typedef void (*Range)(id, SEL, const id<MTLBuffer> __unsafe_unretained *, const NSUInteger *, const NSUInteger *, NSRange);
+	typedef void (*Bytes)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger);
+	for (unsigned i = 0; i < 4; i++) {
+		if (![enc respondsToSelector:entries[i]]) {
+			[enc endEncoding];
+			[t fail:@"encoder missing %@", NSStringFromSelector(entries[i])];
+			return;
+		}
+	}
+	[enc setRenderPipelineState:pipeline];
+	/* Each quadrant has its own bind. An ordinary offset move that forgets
+	 * to change the stride would give the top right quadrant stale values. */
+	id<MTLBuffer> __unsafe_unretained one[1] = {vb};
+	const NSUInteger zero[] = {0};
+	for (unsigned part = 0; part < 4; ++part) {
+		[enc setScissorRect:(MTLScissorRect){ 2 * (part & 1), 2 * (part >> 1), 2, 2 }];
+		switch (part) {
+		case 0: ((BindVertexStride)objc_msgSend)(enc, bind, vb, 0, stride[0], 0); break;
+		case 1: ((Move)objc_msgSend)(enc, offset, sizeof(bytes[0]), stride[1], 0); break;
+		case 2: ((Range)objc_msgSend)(enc, binds, one, zero, stride, NSMakeRange(0, 1)); break;
+		case 3: ((Bytes)objc_msgSend)(enc, data, bytes[1], sizeof(bytes[1]), stride[1], 0); break;
+		}
+		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[enc endEncoding];
+	NSString *problem = nil;
+	if (!finish(cb, &problem)) {
+		[t fail:@"dynamic stride 12 then 16: %@", problem];
+		return;
+	}
+	uint8_t pixels[4][4][4];
+	memset(pixels, 0xcd, sizeof(pixels));
+	[rt getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+	for (unsigned y = 0; y < 4; ++y) {
+		for (unsigned x = 0; x < 4; ++x) {
+			const uint8_t *p = pixels[y][x], *expected = rgba[x / 2];
+			if (memcmp(p, expected, 4)) {
+				[t fail:@"stride %lu at (%u,%u): %02x %02x %02x %02x, expected %02x %02x 00 ff",
+				    (unsigned long)stride[x / 2], x, y, p[0], p[1], p[2], p[3], expected[0], expected[1]];
+				return;
+			}
+		}
+	}
+	[t pass:@"one dynamic layout and pass: stride 12 left red, stride 16 right green, all 16 pixels"];
+}
+
+/*
+ * Indirect command buffers, written by the CPU. Execute slots [1,5) twice. Slots 0 and 5 hold live guard commands outside
+ * the range. After the first completion only slot 3 is reset, the output is cleared and the same buffer is replayed: slots
+ * 1 and 4 must survive both the empty slot 2 and the partial reset. A device that does not promise them says so by its
+ * family (Apple3 for draws, Apple4 for dispatches).
+ */
+static BOOL
+icb_made(MetalTest *t, id icb, MTLGPUFamily family, NSString *chip)
+{
+	if (icb != nil) {
+		return YES;
+	}
+	if ([g_device supportsFamily:family]) {
+		[t fail:@"no indirect command buffer from a device of the %@'s family", chip];
+	} else {
+		[t skip:@"indirect command buffers begin with the %@, and this device answers for an older one", chip];
+	}
+	return NO;
+}
+
+static void
+test_metal_icb_compute(MetalTest *t)
+{
+	/* Six disjoint 256-byte blocks. Slot s launches (s+1) groups of 2.
+	 * For i in 0..(2*(s+1)-1), bytes at s*256 + 4*i on little-endian iOS
+	 * must be [i,00,34,12]. All other bytes, including tails, stay A5.
+	 * Active word counts before reset: 0,4,0,8,10,0. After: 0,4,0,0,10,0.
+	 * No dispatch depends on another dispatch's writes. */
+	enum { Slots = 6, Block = 256 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+	/* iPhoneOS16.5.sdk names the threadgroups bit ConcurrentDispatch.
+	 * ConcurrentDispatchThreads is a different operation. */
+	desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+	desc.inheritPipelineState = YES;
+	desc.inheritBuffers = NO;
+	desc.maxKernelBufferBindCount = 1;
+	id<MTLIndirectCommandBuffer> icb = [g_device newIndirectCommandBufferWithDescriptor:desc
+	    maxCommandCount:Slots options:0];
+	if (!icb_made(t, icb, MTLGPUFamilyApple4, @"A11")) {
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "kernel void icb_c(device uint *out [[buffer(0)]], uint x [[thread_position_in_grid]]) {\n"
+	    "    out[x] = 0x12340000u + x;\n"
+	    "}\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
+	pd.computeFunction = [lib newFunctionWithName:@"icb_c"];
+	pd.supportIndirectCommandBuffers = YES;
+	if (!pd.computeFunction) {
+		[t fail:@"compute ICB shader icb_c: %@", error.localizedDescription ?: @"missing function"];
+		return;
+	}
+	error = nil;
+	id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithDescriptor:pd
+	    options:MTLPipelineOptionNone reflection:NULL error:&error];
+	if (!pso) {
+		[t fail:@"compute ICB pipeline: %@", error.localizedDescription ?: @"refused without error"];
+		return;
+	}
+	if (!pso.supportIndirectCommandBuffers) {
+		[t fail:@"compute pipeline did not retain supportIndirectCommandBuffers=YES"];
+		return;
+	}
+	id<MTLBuffer> output = [g_device newBufferWithLength:Slots * Block options:MTLResourceStorageModeShared];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	if (!output.contents || !queue) {
+		[t fail:@"compute ICB: missing %@", !output.contents ? @"output" : @"queue"];
+		return;
+	}
+	[icb resetWithRange:NSMakeRange(0, Slots)];
+	for (unsigned s = 0; s < Slots; ++s) {
+		if (s == 2) continue;
+		id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:s];
+		if (!cmd) {
+			[t fail:@"compute ICB missing command %u", s];
+			return;
+		}
+		[cmd setKernelBuffer:output offset:s * Block atIndex:0];
+		[cmd concurrentDispatchThreadgroups:MTLSizeMake(s + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(2, 1, 1)];
+	}
+	for (unsigned round = 0; round < 2; ++round) {
+		if (round) [icb resetWithRange:NSMakeRange(3, 1)];
+		memset(output.contents, 0xa5, Slots * Block);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+		if (!enc) {
+			[t fail:@"compute ICB round %u: no command buffer or encoder", round + 1];
+			return;
+		}
+		[enc setComputePipelineState:pso];
+		[enc useResource:output usage:MTLResourceUsageWrite];
+		[enc executeCommandsInBuffer:icb withRange:NSMakeRange(1, 4)];
+		[enc endEncoding];
+		NSString *problem = nil;
+		if (!finish(cb, &problem)) {
+			[t fail:@"compute ICB round %u: %@", round + 1, problem];
+			return;
+		}
+		const uint32_t *words = output.contents;
+		for (unsigned s = 0; s < Slots; ++s) {
+			BOOL live = s == 1 || s == 4 || (s == 3 && !round);
+			for (unsigned i = 0; i < Block / sizeof(uint32_t); ++i) {
+				uint32_t want = live && i < 2 * (s + 1) ? 0x12340000u + i : 0xa5a5a5a5u;
+				uint32_t got = words[s * (Block / sizeof(uint32_t)) + i];
+				if (got != want) {
+					[t fail:@"compute ICB round %u slot %u word %u: %08x, expected %08x",
+					    round + 1, s, i, got, want];
+					return;
+				}
+			}
+		}
+	}
+	[t pass:@"ICB [1,5) wrote 4/8/10 words in slots 1/3/4, then 4/0/10 after reset. All guards intact"];
+}
+
+static void
+test_metal_icb_render(MetalTest *t)
+{
+	/* RGBA8, eight columns by four rows. Each row must be
+	 *   blue red blue green  yellow blue blue blue
+	 *   blue red blue blue   yellow blue blue blue  (after reset).
+	 * B=00 00 FF FF, R=FF 00 00 FF, G=00 FF 00 FF, Y=FF FF 00 FF.
+	 * A guard draw is magenta, and so is slot 2, whose instanceCount 0 must draw nothing. The column comes from [[instance_id]],
+	 * the colour from the buffer offset encoded on the individual command. */
+	enum { Slots = 6, Block = 256, W = 8, H = 4 };
+	if (!g_device) {
+		[t skip:@"no device"];
+		return;
+	}
+	MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+	desc.commandTypes = MTLIndirectCommandTypeDraw;
+	desc.inheritPipelineState = YES;
+	desc.inheritBuffers = NO;
+	desc.maxVertexBufferBindCount = 1;
+	desc.maxFragmentBufferBindCount = 0;
+	id<MTLIndirectCommandBuffer> icb = [g_device newIndirectCommandBufferWithDescriptor:desc
+	    maxCommandCount:Slots options:0];
+	if (!icb_made(t, icb, MTLGPUFamilyApple3, @"A9")) {
+		return;
+	}
+	NSString *source = @"#include <metal_stdlib>\n"
+	    "using namespace metal;\n"
+	    "struct ICBOut { float4 pos [[position]]; float4 color; };\n"
+	    "vertex ICBOut icb_v(uint v [[vertex_id]], uint s [[instance_id]],\n"
+	    "                    constant float4 &col [[buffer(0)]]) {\n"
+	    "    float right = (v == 1u || v == 4u || v == 5u) ? 1.0f : 0.0f;\n"
+	    "    float y = (v == 0u || v == 1u || v == 4u) ? -1.0f : 1.0f;\n"
+	    "    ICBOut o;\n"
+	    "    o.pos = float4((float(s) + right) * 0.25f - 1.0f, y, 0.0f, 1.0f);\n"
+	    "    o.color = col;\n"
+	    "    return o;\n"
+	    "}\n"
+	    "fragment float4 icb_f(ICBOut i [[stage_in]]) { return i.color; }\n";
+	NSError *error = nil;
+	id<MTLLibrary> lib = [g_device newLibraryWithSource:source options:nil error:&error];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"icb_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"icb_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	pd.supportIndirectCommandBuffers = YES;
+	if (!pd.vertexFunction || !pd.fragmentFunction) {
+		[t fail:@"render ICB shaders icb_v/icb_f: %@", error.localizedDescription ?: @"missing function"];
+		return;
+	}
+	error = nil;
+	id<MTLRenderPipelineState> pso = [g_device newRenderPipelineStateWithDescriptor:pd error:&error];
+	if (!pso) {
+		[t fail:@"render ICB pipeline: %@", error.localizedDescription ?: @"refused without error"];
+		return;
+	}
+	if (!pso.supportIndirectCommandBuffers) {
+		[t fail:@"render pipeline did not retain supportIndirectCommandBuffers=YES"];
+		return;
+	}
+	id<MTLBuffer> colors = [g_device newBufferWithLength:Slots * Block options:MTLResourceStorageModeShared];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:W height:H mipmapped:NO];
+	td.storageMode = MTLStorageModeShared;
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> target = [g_device newTextureWithDescriptor:td];
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	if (!colors.contents || !target || !queue) {
+		[t fail:@"render ICB: missing %@", !colors.contents ? @"colors" :
+		    !target ? @"RGBA8 target" : @"queue"];
+		return;
+	}
+	const float palette[Slots][4] = {
+		{1,0,1,1}, {1,0,0,1}, {1,0,1,1}, {0,1,0,1}, {1,1,0,1}, {1,0,1,1},
+	};
+	memset(colors.contents, 0, Slots * Block);
+	[icb resetWithRange:NSMakeRange(0, Slots)];
+	for (unsigned s = 0; s < Slots; ++s) {
+		memcpy((uint8_t *)colors.contents + s * Block, palette[s], sizeof(palette[s]));
+		id<MTLIndirectRenderCommand> cmd = [icb indirectRenderCommandAtIndex:s];
+		if (!cmd) {
+			[t fail:@"render ICB missing command %u", s];
+			return;
+		}
+		[cmd setVertexBuffer:colors offset:s * Block atIndex:0];
+		[cmd drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6
+		    instanceCount:s == 2 ? 0 : 1 baseInstance:s];
+	}
+	const uint8_t blue[4] = {0, 0, 255, 255}, red[4] = {255, 0, 0, 255};
+	const uint8_t green[4] = {0, 255, 0, 255}, yellow[4] = {255, 255, 0, 255};
+	for (unsigned round = 0; round < 2; ++round) {
+		if (round) [icb resetWithRange:NSMakeRange(3, 1)];
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture = target;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!enc) {
+			[t fail:@"render ICB round %u: no command buffer or encoder", round + 1];
+			return;
+		}
+		[enc setRenderPipelineState:pso];
+		[enc useResource:colors usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+		[enc executeCommandsInBuffer:icb withRange:NSMakeRange(1, 4)];
+		[enc endEncoding];
+		NSString *problem = nil;
+		if (!finish(cb, &problem)) {
+			[t fail:@"render ICB round %u: %@", round + 1, problem];
+			return;
+		}
+		uint8_t pixels[H][W][4];
+		memset(pixels, 0xcd, sizeof(pixels));
+		[target getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+		for (unsigned y = 0; y < H; ++y) {
+			for (unsigned x = 0; x < W; ++x) {
+				const uint8_t *p = pixels[y][x];
+				const uint8_t *want = x == 1 ? red : x == 3 && !round ? green : x == 4 ? yellow : blue;
+				if (memcmp(p, want, 4)) {
+					[t fail:@"render ICB round %u (%u,%u): %02x %02x %02x %02x, expected %02x %02x %02x %02x",
+					    round + 1, x, y, p[0], p[1], p[2], p[3], want[0], want[1], want[2], want[3]];
+					return;
+				}
+			}
+		}
+	}
+	[t pass:@"ICB [1,5) drew columns 1/3/4 by baseInstance, then 1/4 after reset. All 64 pixels matched"];
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -21366,6 +21857,10 @@ static const struct {
 	{ "metal.quad.index", test_metal_quad_index },
 	{ "metal.copy.struct", test_metal_copy_struct },
 	{ "metal.global.texture", test_metal_global_texture },
+	{ "metal.signed.base", test_metal_signed_base },
+	{ "metal.vertex.stride", test_metal_vertex_stride },
+	{ "metal.icb.compute", test_metal_icb_compute },
+	{ "metal.icb.render", test_metal_icb_render },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
 	{ "metal.mem.room", test_metal_mem_room },
