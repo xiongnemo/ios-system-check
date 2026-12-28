@@ -87,7 +87,8 @@ def main():
             print('mslcheck: %s %s: %s' % (name, title, 'ok' if r.returncode == 0 else 'FAILED'))
             if r.stderr.strip():
                 print(r.stderr.rstrip())
-            failed += r.returncode != 0    print('mslcheck: %d sources, %d failed' % (count, failed))
+            failed += r.returncode != 0
+    print('mslcheck: %d sources, %d failed' % (count, failed))
     return 1 if failed or count == 0 else 0
 
 
