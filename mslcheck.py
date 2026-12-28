@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """The Metal sources this app compiles on the phone (newLibraryWithSource:), checked by Xcode's Metal compiler first.
 
-Every `static NSString *const NAME = @"..." "...";` of the .m files whose text includes <metal_stdlib> is taken out --
+Every `static NSString *const NAME = @"..." "...";` of the .m files whose text includes <metal_stdlib>, and every such string inside
+a function that is a whole source (one that starts with #include and has no % in it), is taken out --
 its C string literals joined, the comments between them skipped -- written to OUT/FILE.NAME.metal and compiled for
 iOS 16 (-std=metal3.0, the language an iOS 16 device compiles such a source in). A source that does not compile here
 would fail on the phone too, and the Pixels tab's one source takes the whole tab with it. Exit 1 if any fails.
 
 In a .m file, /* mslcheck: std=metal4.0 ios=26.0 */ right before a source has that one compiled so (the test asks for a
 newer language, or is left out on an older system), and /* mslcheck: A + B */ anywhere compiles two of them put together,
-as a test does with stringByAppendingString:.
+as a test does with stringByAppendingString:. /* mslcheck: %@=uint */ before a source is what its %@ stands for.
     python3 -I mslcheck.py [OUT]        (macOS with Xcode; OUT defaults to build/msl)
 """
 import os
@@ -18,7 +19,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 START = re.compile(r'static\s+NSString\s*\*\s*const\s+(\w+)\s*=\s*@')
+INSIDE = re.compile(r'\n\t+(?:static )?NSString \*(?:const )?(\w+)\s*=\s*@(?=\s*"#include)')
 LANGUAGE = re.compile(r'/\* mslcheck: std=(\S+) ios=(\S+) \*/\s*$')
+PIECE = re.compile(r'/\* mslcheck: %@=(\w+) \*/\s*$')
 TOGETHER = re.compile(r'/\* mslcheck: (\w+(?: \+ \w+)+) \*/')
 ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '"': '"', "'": "'", '\\': '\\'}
 
@@ -64,10 +67,20 @@ def main():
             source = literals(text, m.end())
             if source is None:
                 continue
+            piece = PIECE.search(text, max(0, m.start() - 80), m.start())
+            if piece:
+                source = source.replace('%@', piece.group(1))
             pieces[m.group(1)] = source
             if 'metal_stdlib' in source:
                 asked = LANGUAGE.search(text, max(0, m.start() - 80), m.start())
                 todo.append((m.group(1), source, *(asked.groups() if asked else ('metal3.0', '16.0'))))
+        # (a source written inside a function: known by its line, and only when it is whole)
+        for m in INSIDE.finditer(text):
+            source = literals(text, m.end())
+            if source and 'metal_stdlib' in source and '%' not in source.replace('%%', ''):
+                asked = LANGUAGE.search(text, max(0, m.start() - 80), m.start())
+                line = text.count('\n', 0, m.end()) + 1
+                todo.append(('%s.%d' % (m.group(1), line), source, *(asked.groups() if asked else ('metal3.0', '16.0'))))
         for m in TOGETHER.finditer(text):
             names = m.group(1).split(' + ')
             for piece in names:             # (a piece alone need not be a whole source)
