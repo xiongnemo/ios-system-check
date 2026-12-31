@@ -10,6 +10,7 @@
 //     systemcheck://ir/flash                                     (the IR tab's Test flash: one 38 kHz frame, ~15 ms)
 //     systemcheck://effects/still[?scene=NAME][&hold=SECONDS]    (the Effects scenarios frozen, for screenshots)
 //     systemcheck://metal/stress[?seconds=N]                     (the Metal tab's Stress button: ~30 s of heavy frames)
+//     systemcheck://metal/only?tests=NAME[,NAME...]              (those alone; "metal.bounds.*": all that begin so)
 //     systemcheck://metal/skinning                               (metal.compute.skinning.frame alone: may hang the GPU)
 //     systemcheck://scene/run[?seconds=N][&scale=S][&cbs=6|2|1][&view=NAME][&resolve=opaque][&lut=off]...
 //                                                                (the Scene tab's Run: 30 s at 0.6 by default)
@@ -392,6 +393,8 @@ query_value(NSURL *url, NSString *name)
 				effects_still(query_value(url, @"scene"), query_value(url, @"hold").doubleValue);
 			} else if ([url.path isEqualToString:@"/stress"] && [tabs[i].name isEqualToString:@"metal"]) {
 				metal_stress(query_value(url, @"seconds").doubleValue);
+			} else if ([url.path isEqualToString:@"/only"] && [tabs[i].name isEqualToString:@"metal"]) {
+				metal_only(query_value(url, @"tests"));
 			} else if ([url.path isEqualToString:@"/skinning"] && [tabs[i].name isEqualToString:@"metal"]) {
 				metal_skinning();
 			} else if ([url.path isEqualToString:@"/flash"] && [tabs[i].name isEqualToString:@"ir"]) {

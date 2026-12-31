@@ -26163,6 +26163,44 @@ static const struct {
 };
 #define TEST_COUNT      (sizeof(g_tests) / sizeof(g_tests[0]))
 
+/*
+ * What begins with a newer GPU than the one a device answers for: skipped there, not failed (build 85: the checks that
+ * builds 75 to 84 added for a driver of Apple3's family failed on one of Apple2's, which refuses them and says so). By
+ * the start of a test's name; Apple's feature set tables: XR formats, sides of 16,384, 64-bit integers, comparing
+ * samplers, arrays of textures, tessellation and indirect commands come with the A9.
+ */
+static const char *const g_apple3_tests[] = {
+	"metal.apple3.", "metal.icb.", "metal.xr.", "metal.int64.", "metal.limit.width", "metal.limit.height", "metal.depth.gather",
+	"metal.sampler.compare", "metal.arrays.direct",
+};
+
+static BOOL
+test_is_for_newer(const char *ident)
+{
+	if (g_device == nil || ![g_device respondsToSelector:@selector(supportsFamily:)] ||
+	    [g_device supportsFamily:MTLGPUFamilyApple3]) {
+		return NO;
+	}
+	for (size_t i = 0; i < sizeof(g_apple3_tests) / sizeof(g_apple3_tests[0]); i++) {
+		if (strncmp(ident, g_apple3_tests[i], strlen(g_apple3_tests[i])) == 0) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+/* whether the names asked for take in this test: each a whole name, or the start of one ending in "*" */
+static BOOL
+test_is_named(const char *ident, NSArray<NSString *> *names)
+{
+	for (NSString *name in names) {
+		if ([name hasSuffix:@"*"] ? [@(ident) hasPrefix:[name substringToIndex:name.length - 1]] : [name isEqualToString:@(ident)]) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
 #pragma mark a crash: written down on the way out
 
 static volatile sig_atomic_t g_running = -1;   /* the test running now, by index; -1: none */
@@ -26227,6 +26265,7 @@ uncaught(NSException *exception)
 	NSMutableSet<NSString *> *_marked;
 	NSString *_summary;
 	BOOL _ran, _runWhenShown, _stressWhenShown, _skinningWhenShown;
+	NSArray<NSString *> *_onlyWhenShown;
 	CGFloat _laidOut;               /* the width the header was laid out for */
 }
 
@@ -26300,6 +26339,11 @@ uncaught(NSException *exception)
 	} else if (_stressWhenShown) {
 		_stressWhenShown = NO;
 		[self stressButton];
+	} else if (_onlyWhenShown != nil) {
+		NSArray<NSString *> *names = _onlyWhenShown;
+
+		_onlyWhenShown = nil;
+		[self runOnly:names];
 	} else if (_skinningWhenShown) {
 		_skinningWhenShown = NO;
 		[self skinningRun];
@@ -26339,6 +26383,21 @@ uncaught(NSException *exception)
 	    @"gpu.dropped" ]];
 	g_stress = NO;
 	g_stress_seconds = STRESS_SECONDS;
+}
+
+/* systemcheck://metal/only?tests=NAME[,NAME...]: these alone, whatever the marks and the family say. The device's own
+ * tests go first: the others stand on what they find. */
+- (void)onlyWhenShown:(NSArray<NSString *> *)names
+{
+	NSArray<NSString *> *first = @[ @"metal.adddevice", @"metal.device", @"metal.register", @"metal.lib" ];
+
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (self.viewIfLoaded.window != nil) {
+			[self runOnly:[first arrayByAddingObjectsFromArray:names]];
+		} else {
+			self->_onlyWhenShown = [first arrayByAddingObjectsFromArray:names];
+		}
+	});
 }
 
 /* systemcheck://metal/skinning: metal.register, then metal.compute.skinning.frame alone (as Stress, once shown) */
@@ -26433,7 +26492,7 @@ uncaught(NSException *exception)
 	say(@"run: %zu tests%@", only != nil ? (size_t)only.count : TEST_COUNT, crashedLast != nil ? [NSString
 	    stringWithFormat:@" (%@ took the last launch down: marked, skipped until Run again)", crashedLast] : @"");
 	for (size_t i = 0; i < TEST_COUNT; i++) {
-		if (only != nil && ![only containsObject:@(g_tests[i].ident)]) {
+		if (only != nil && !test_is_named(g_tests[i].ident, only)) {
 			continue;
 		}
 		MetalTest *t = [[MetalTest alloc] initWithIdent:g_tests[i].ident];
@@ -26441,6 +26500,8 @@ uncaught(NSException *exception)
 		[_tests addObject:t];
 		if (only == nil && [_marked containsObject:@(t.ident)]) {
 			[t verdict:ST_CRASHED detail:@"took the application down at an earlier launch (Run again to try it)"];
+		} else if (only == nil && test_is_for_newer(t.ident)) {
+			[t skip:@"begins with the A9 (Apple3), and this device answers for an older one"];
 		} else {
 			record("running", t.ident, @"");
 			g_running = (sig_atomic_t)i;
@@ -26473,6 +26534,24 @@ uncaught(NSException *exception)
 		counts[t.status]++;
 		record("result", t.ident, [NSString stringWithFormat:@"%s\t%@", status_c[t.status], t.detail]);
 		say(@"%s %s %@", t.ident, status_c[t.status], t.detail);
+	}
+	/* (what the last test gave back is looked at once more, a moment later: nothing comes after it that would) */
+	{
+		char heap[400];
+		unsigned long looks, blocks, not_made;
+		unsigned damaged;
+
+		usleep(300000);
+		damaged = heapwatch_end(heap, sizeof(heap));
+		heapwatch_count(&looks, &blocks, &not_made);
+		if (damaged != 0) {
+			counts[ST_FAIL]++;
+			record("result", "metal.heap.late", [NSString stringWithFormat:@"FAIL\tafter the last test, %u places: %s", damaged, heap]);
+			say(@"metal.heap.late FAIL after the last test, %u places: %s", damaged, heap);
+		}
+		record("note", "metal.heap.late", [NSString stringWithFormat:@"the heap looked at %lu times, %lu blocks, %lu not made", looks,
+		    blocks, not_made]);
+		say(@"the heap looked at %lu times, %lu blocks, %lu not made", looks, blocks, not_made);
 	}
 	_summary = [NSString stringWithFormat:@"done %d pass, %d fail, %d crashed, %d skipped (%lu tests, %.1f s)",
 	    counts[ST_PASS], counts[ST_FAIL], counts[ST_CRASHED], counts[ST_SKIP], (unsigned long)_tests.count,
@@ -26560,4 +26639,14 @@ void
 metal_skinning(void)
 {
 	[(MetalController *)metal_controller() skinningWhenShown];
+}
+
+void
+metal_only(NSString *names)
+{
+	NSArray<NSString *> *list = [names componentsSeparatedByString:@","];
+
+	if (names.length != 0) {
+		[(MetalController *)metal_controller() onlyWhenShown:list];
+	}
 }

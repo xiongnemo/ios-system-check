@@ -22,6 +22,7 @@ void gpu_run(void);
 void metal_run(void);
 /* systemcheck://metal/stress[?seconds=N]: the Metal tab's Stress button (~30 s; N s asked for, at most 1800 -- 0: 30) */
 void metal_stress(double seconds);
+void metal_only(NSString *names);                /* systemcheck://metal/only?tests=NAME[,NAME...]: those alone */
 void metal_skinning(void);                      /* systemcheck://metal/skinning: metal.compute.skinning.frame alone */
 void video_run(void);
 void gps_run(void);                             /* a DEMO sky: made-up satellites, to check the drawing */

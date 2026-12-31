@@ -17,6 +17,10 @@ void heapwatch_start(void);
  */
 unsigned heapwatch_end(char *text, size_t size);
 
+/* What the watch has done since the start of the process: looks, blocks looked at, blocks malloc would not give (a watch
+ * that looked at nothing has found nothing) */
+void heapwatch_count(unsigned long *looks, unsigned long *blocks, unsigned long *not_made);
+
 /* Whether the watch sees a write: one block of its own written over by it, looked for, and put right. */
 int heapwatch_selftest(char *text, size_t size);
 

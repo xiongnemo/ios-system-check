@@ -24,6 +24,8 @@ static const struct {
 static uint64_t *g_kept[CLASSES][MOST];         /* there while the watched thing runs */
 static uint64_t *g_late[CLASSES][MOST];         /* taken after it: what it had given back, held until the next end */
 
+static unsigned long g_looks, g_blocks, g_not_made;
+
 static uint64_t
 pattern(const uint64_t *at)
 {
@@ -49,6 +51,7 @@ differs(const uint64_t *block, size_t bytes, const char *when, char *text, size_
 	if (block == NULL) {
 		return 0;
 	}
+	g_blocks++;
 	for (size_t i = 0; i < bytes; i++) {
 		uint64_t want = pattern(block + i / 8);
 
@@ -103,6 +106,8 @@ heapwatch_start(void)
 		for (size_t i = 0; i < classes[c].count; i++) {
 			if ((g_kept[c][i] = malloc(classes[c].bytes)) != NULL) {
 				fill(g_kept[c][i], classes[c].bytes);
+			} else {
+				g_not_made++;
 			}
 			between[i] = malloc(classes[c].bytes);
 		}
@@ -120,6 +125,7 @@ heapwatch_end(char *text, size_t size)
 	if (size != 0) {
 		text[0] = 0;
 	}
+	g_looks++;
 	found = look(g_kept, "while the test ran", text, size, found);
 	found = look(g_late, "after it had been given back (by this test or the one before)", text, size, found);
 	if (!malloc_zone_check(NULL)) {
@@ -134,10 +140,20 @@ heapwatch_end(char *text, size_t size)
 		for (size_t i = 0; i < classes[c].count; i++) {
 			if ((g_late[c][i] = malloc(classes[c].bytes)) != NULL) {
 				fill(g_late[c][i], classes[c].bytes);
+			} else {
+				g_not_made++;
 			}
 		}
 	}
 	return found;
+}
+
+void
+heapwatch_count(unsigned long *looks, unsigned long *blocks, unsigned long *not_made)
+{
+	*looks = g_looks;
+	*blocks = g_blocks;
+	*not_made = g_not_made;
 }
 
 int
