@@ -310,6 +310,26 @@ static NSString *const kBoundsViews =
     "	return a.sample(s, float2(0.5)) * 0.5 + b.sample(s, float2(0.5)) * 0.5;\n"
     "}\n";
 
+static NSString *const kBoundsLayers =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "constexpr sampler near_(coord::normalized, address::clamp_to_edge, filter::nearest, mip_filter::nearest);\n"
+    "kernel void bounds_array(texture2d_array<float> t [[texture(0)]], constant uint2 *which [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+    "    uint i [[thread_position_in_grid]]) {\n"
+    "	out[i] = t.sample(near_, float2(0.5), which[i].y, level(float(which[i].x)));\n"
+    "}\n"
+    "kernel void bounds_cube(texturecube<float> t [[texture(0)]], constant uint2 *which [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+    "    uint i [[thread_position_in_grid]]) {\n"
+    "	const float side = which[i].y % 2 == 0 ? 1.0f : -1.0f;\n"
+    "	const uint axis = which[i].y / 2;\n"
+    "	out[i] = t.sample(near_, float3(axis == 0 ? side : 0.0f, axis == 1 ? side : 0.0f, axis == 2 ? side : 0.0f), level(float(which[i].x)));\n"
+    "}\n"
+    "kernel void bounds_volume(texture3d<float> t [[texture(0)]], constant uint2 *which [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+    "    uint i [[thread_position_in_grid]]) {\n"
+    "	const float planes = float(max(1u, t.get_depth(0) >> which[i].x));\n"
+    "	out[i] = t.sample(near_, float3(0.5, 0.5, (float(which[i].y) + 0.5f) / planes), level(float(which[i].x)));\n"
+    "}\n";
+
 static id<MTLFunction>
 bounds_function(MetalTest *t, NSString *source, NSString *name)
 {
@@ -1240,5 +1260,219 @@ test_bounds_views(MetalTest *t)
 	} else {
 		[t pass:@"%u textures let go of between multisampled ones, %lu small blocks looked at after them, none written over",
 		    (unsigned)ROUNDS, looked];
+	}
+}
+
+/* a colour of its own for every level and slice, of the sixteen steps an ETC2 block keeps; and one block that is that colour */
+static void
+bounds_colour(unsigned level, unsigned slice, uint8_t step[3])
+{
+	step[0] = (uint8_t)(1 + (level * 5 + slice) % 14);
+	step[1] = (uint8_t)(1 + (level + slice * 3) % 14);
+	step[2] = (uint8_t)(1 + (level * 3 + slice * 2 + 7) % 14);
+}
+
+static void
+bounds_block(MTLPixelFormat format, const uint8_t step[3], uint8_t block[16])
+{
+	if (format == MTLPixelFormatETC2_RGB8) {
+		/* (two halves of one colour in four bits a channel, table 0, every pixel its first entry: two more) */
+		const uint8_t etc[8] = { (uint8_t)(step[0] * 17), (uint8_t)(step[1] * 17), (uint8_t)(step[2] * 17) };
+
+		memcpy(block, etc, 8);
+	} else if (format == MTLPixelFormatRGBA8Unorm) {
+		const uint8_t plain[4] = { (uint8_t)(step[0] * 17), (uint8_t)(step[1] * 17), (uint8_t)(step[2] * 17), 255 };
+
+		memcpy(block, plain, 4);
+	} else {
+		/* (an ASTC void-extent block: one colour in sixteen bits a channel, whatever the block's size) */
+		static const uint8_t start[8] = { 0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+		memcpy(block, start, 8);
+		for (unsigned c = 0; c < 4; c++) {
+			block[8 + 2 * c] = block[9 + 2 * c] = c < 3 ? (uint8_t)(step[c] * 17) : 255;
+		}
+	}
+}
+
+/* nil, or what the GPU sampled wrongly of a texture whose every level and slice has a colour of its own */
+static NSString *
+bounds_layers(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pipe, const struct bounds_format *f, MTLTextureType type, unsigned *looked)
+{
+	enum { LEVELS = 5, MOST = LEVELS * 8 };
+	MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+	id<MTLTexture> texture;
+	id<MTLCommandBuffer> buffer;
+	id<MTLComputeCommandEncoder> e;
+	id<MTLBuffer> out = [g_device newBufferWithLength:MOST * 16 options:MTLResourceStorageModeShared];
+	simd_uint2 which[MOST];
+	unsigned count = 0;
+	NSString *problem = nil;
+
+	d.textureType = type;
+	d.pixelFormat = f->format;
+	d.width = 40;
+	d.height = type == MTLTextureTypeCube ? 40 : 24;
+	d.depth = type == MTLTextureType3D ? 8 : 1;
+	d.arrayLength = type == MTLTextureType2DArray ? 5 : 1;
+	d.mipmapLevelCount = LEVELS;
+	d.usage = MTLTextureUsageShaderRead;
+	d.storageMode = MTLStorageModeShared;
+	if ((texture = [g_device newTextureWithDescriptor:d]) == nil || texture.mipmapLevelCount != LEVELS) {
+		return texture == nil ? @"no texture" : [NSString stringWithFormat:@"%lu levels, %d asked for", (unsigned long)texture.mipmapLevelCount, LEVELS];
+	}
+	for (unsigned level = 0; level < LEVELS; level++) {
+		NSUInteger w = MAX(d.width >> level, 1), h = MAX(d.height >> level, 1);
+		NSUInteger across = (w + f->width - 1) / f->width, down = (h + f->height - 1) / f->height;
+		unsigned slices = type == MTLTextureTypeCube ? 6 : type == MTLTextureType2DArray ? 5 : (unsigned)MAX(d.depth >> level, 1);
+
+		for (unsigned slice = 0; slice < slices; slice++) {
+			NSMutableData *bytes = [NSMutableData dataWithLength:across * down * f->bytes];
+			uint8_t step[3], block[16] = { 0 };
+			BOOL volume = type == MTLTextureType3D;
+
+			bounds_colour(level, slice, step);
+			bounds_block(f->format, step, block);
+			for (NSUInteger i = 0; i < across * down; i++) {
+				memcpy((uint8_t *)bytes.mutableBytes + i * f->bytes, block, f->bytes);
+			}
+			[texture replaceRegion:MTLRegionMake3D(0, 0, volume ? slice : 0, w, h, 1) mipmapLevel:level slice:volume ? 0 : slice
+			    withBytes:bytes.bytes bytesPerRow:across * f->bytes bytesPerImage:volume ? bytes.length : 0];
+			which[count++] = simd_make_uint2(level, slice);
+		}
+	}
+	buffer = [queue commandBuffer];
+	e = [buffer computeCommandEncoder];
+	[e setComputePipelineState:pipe];
+	[e setTexture:texture atIndex:0];
+	[e setBytes:which length:count * sizeof(which[0]) atIndex:0];
+	[e setBuffer:out offset:0 atIndex:1];
+	[e dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[e endEncoding];
+	if (!finish(buffer, &problem)) {
+		return problem;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		const simd_float4 got = ((const simd_float4 *)out.contents)[i];
+		uint8_t step[3];
+
+		bounds_colour(which[i].x, which[i].y, step);
+		for (unsigned c = 0; c < 3; c++) {
+			float want = step[c] * 17 + (f->format == MTLPixelFormatETC2_RGB8 ? 2 : 0);
+
+			if (fabsf(got[c] * 255 - want) > 2) {
+				return [NSString stringWithFormat:@"level %u, slice %u: %.0f %.0f %.0f, %u %u %u wanted", which[i].x, which[i].y,
+				    got[0] * 255, got[1] * 255, got[2] * 255, step[0] * 17, step[1] * 17, step[2] * 17];
+			}
+		}
+		(*looked)++;
+	}
+	return nil;
+}
+
+/* The levels the GPU makes of a volume: eight planes of one grey each, every plane below the average of two */
+static NSString *
+bounds_volume_levels(id<MTLCommandQueue> queue)
+{
+	static const uint8_t grey[8] = { 16, 48, 80, 240, 200, 120, 8, 24 };
+	MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+	id<MTLTexture> texture;
+	id<MTLCommandBuffer> buffer = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> e = [buffer blitCommandEncoder];
+	float want[8];
+	NSString *problem = nil;
+
+	d.textureType = MTLTextureType3D;
+	d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.width = d.height = 16;
+	d.depth = 8;
+	d.mipmapLevelCount = 4;
+	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	d.storageMode = MTLStorageModeShared;
+	if ((texture = [g_device newTextureWithDescriptor:d]) == nil) {
+		[e endEncoding];
+		return @"no texture";
+	}
+	for (unsigned z = 0; z < 8; z++) {
+		uint8_t plane[16 * 16 * 4];
+
+		memset(plane, grey[z], sizeof(plane));
+		want[z] = grey[z];
+		[texture replaceRegion:MTLRegionMake3D(0, 0, z, 16, 16, 1) mipmapLevel:0 slice:0 withBytes:plane bytesPerRow:64 bytesPerImage:sizeof(plane)];
+	}
+	[e generateMipmapsForTexture:texture];
+	[e endEncoding];
+	if (!finish(buffer, &problem)) {
+		return problem;
+	}
+	for (unsigned level = 1; level < 4; level++) {
+		for (unsigned z = 0; z < 8u >> level; z++) {
+			NSUInteger side = 16 >> level;
+			uint8_t got[8 * 8 * 4];
+
+			want[z] = (want[2 * z] + want[2 * z + 1]) / 2;
+			[texture getBytes:got bytesPerRow:side * 4 bytesPerImage:side * side * 4 fromRegion:MTLRegionMake3D(0, 0, z, side, side, 1)
+			    mipmapLevel:level slice:0];
+			for (NSUInteger i = 0; i < side * side * 4; i++) {
+				if (fabsf(got[i] - want[z]) > level + 1) {
+					return [NSString stringWithFormat:@"level %u, plane %u, byte %lu: %u, %.1f wanted", level, z, (unsigned long)i,
+					    got[i], want[z]];
+				}
+			}
+		}
+	}
+	return nil;
+}
+
+/* What a shader samples of each level of each slice: compressed arrays and cubes, volumes with levels */
+static void
+test_bounds_layers(MetalTest *t)
+{
+	static const struct { MTLTextureType type; __unsafe_unretained NSString *name, *kernel; } types[] = {
+		{ MTLTextureType2DArray, @"array", @"bounds_array" }, { MTLTextureTypeCube, @"cube", @"bounds_cube" },
+		{ MTLTextureType3D, @"volume", @"bounds_volume" } };
+	static const MTLPixelFormat formats[] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatETC2_RGB8, MTLPixelFormatASTC_4x4_LDR,
+		MTLPixelFormatASTC_8x5_LDR, MTLPixelFormatASTC_12x12_LDR };
+	id<MTLCommandQueue> queue;
+	unsigned looked = 0, bad = 0;
+	NSString *problem;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (size_t k = 0; k < sizeof(types) / sizeof(types[0]); k++) {
+		id<MTLComputePipelineState> pipe = bounds_compute(t, kBoundsLayers, types[k].kernel);
+
+		if (pipe == nil) {
+			return;
+		}
+		for (size_t i = 0; i < sizeof(bounds_formats) / sizeof(bounds_formats[0]); i++) {
+			BOOL asked = NO;
+
+			for (size_t n = 0; n < sizeof(formats) / sizeof(formats[0]); n++) {
+				asked = asked || formats[n] == bounds_formats[i].format;
+			}
+			/* (no volume of a compressed format before Apple3) */
+			if (!asked || (types[k].type == MTLTextureType3D && bounds_formats[i].width > 1)) {
+				continue;
+			}
+			@autoreleasepool {
+				if ((problem = bounds_layers(queue, pipe, &bounds_formats[i], types[k].type, &looked)) != nil) {
+					bad++;
+					[t note:@"%s %@: %@", bounds_formats[i].name, types[k].name, problem];
+				}
+			}
+		}
+	}
+	if ((problem = bounds_volume_levels(queue)) != nil) {
+		bad++;
+		[t note:@"the levels made of a volume: %@", problem];
+	}
+	if (bad != 0) {
+		[t fail:@"%u textures sampled wrongly", bad];
+	} else {
+		[t pass:@"%u levels of slices sampled, each its own colour; a volume's levels made by the GPU", looked];
 	}
 }
