@@ -9310,10 +9310,11 @@ test_metal_depth_clamp(MetalTest *t)
 }
 
 /*
- * metal.refused.skip: a draw the driver refuses (a `device` buffer bound at offset 4: this GPU fetches those in
- * multiples of 64) and a good one after it, in one command buffer. Apple's driver runs the rest of a frame whatever is
- * wrong in one draw; this one failed the whole buffer -- now the refused draw is left out (boot-arg metal_strict=1:
- * the old way) and the pass's clear still made.
+ * metal.refused.skip: a draw a driver may refuse (a `device` buffer bound at offset 4: the K40 port's fetched those in
+ * multiples of 64 alone until 2027-01-01) and a good one after it, in one command buffer. Apple's driver runs the rest of
+ * a frame whatever is wrong in one draw; the port's failed the whole buffer -- then the refused draw was left out
+ * (boot-arg metal_strict=1: the old way) and the pass's clear still made. Build 85: a driver that does the draw is right
+ * too: the buffer is full of one number, so what it draws is known.
  */
 static void
 test_metal_refused_skip(MetalTest *t)
@@ -9341,7 +9342,11 @@ test_metal_refused_skip(MetalTest *t)
 	id<MTLBuffer> data = [g_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
 	MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
 	const float z = 0.5f, blue[4] = { 0, 0, 1, 1 };
+	BOOL done;
 
+	for (unsigned i = 0; i < 64; i++) {
+		((float *)data.contents)[i] = 0.5f;
+	}
 	d.colorAttachments[0].texture = colour;
 	d.colorAttachments[0].loadAction = MTLLoadActionClear;
 	d.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
@@ -9371,20 +9376,27 @@ test_metal_refused_skip(MetalTest *t)
 	unsigned char px[16 * 16 * 4];
 
 	[colour getBytes:px bytesPerRow:16 * 4 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+	/* (all of the right half the one or the other, never some of each) */
+	done = !px_near(px + 15 * 4, 0, 0, 255, 255, 1);
 	for (unsigned y = 0; y < 16; y++) {
 		for (unsigned x = 0; x < 16; x++) {
 			const unsigned char *q = px + (y * 16 + x) * 4;
 			BOOL left = x < 8;
 
-			if (left ? !px_near(q, 255, 0, 0, 255, 1) : !px_near(q, 0, 0, 255, 255, 1)) {
+			if (left ? !px_near(q, 255, 0, 0, 255, 1) : done ? !px_near(q, 128, 128, 128, 128, 2) :
+			    !px_near(q, 0, 0, 255, 255, 1)) {
 				[t fail:@"pixel (%u,%u) %u %u %u %u: the left half should be the good draw's blue, the right the "
-				    "first pass's red clear", x, y, q[0], q[1], q[2], q[3]];
+				    "first pass's red clear, or the first draw's grey", x, y, q[0], q[1], q[2], q[3]];
 				return;
 			}
 		}
 	}
-	[t pass:@"the refused draw was left out, its pass still cleared, the good draw after it drawn, the buffer "
-	    "completed"];
+	if (done) {
+		[t pass:@"the draw with a buffer at offset 4 was made, and the good draw after it"];
+	} else {
+		[t pass:@"the refused draw was left out, its pass still cleared, the good draw after it drawn, the buffer "
+		    "completed"];
+	}
 }
 
 /*
@@ -26181,6 +26193,8 @@ static const struct {
 static const char *const g_apple3_tests[] = {
 	"metal.apple3.", "metal.icb.", "metal.xr.", "metal.int64.", "metal.limit.width", "metal.limit.height", "metal.depth.gather",
 	"metal.sampler.compare", "metal.arrays.direct",
+	/* (what a multisampled depth texture is resolved to is chosen from the A9 on as well) */
+	"metal.depth.resolve", "metal.depth.extrema",
 };
 
 static BOOL
