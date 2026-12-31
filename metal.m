@@ -34,6 +34,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #import "check.h"
+#include "heapwatch.h"
 
 /* IOKit's calls, declared here: the iPhoneOS SDK has IOKit's library but not its headers */
 #define IO_OBJECT_NULL  ((io_object_t)0)
@@ -25832,6 +25833,93 @@ sc84_limit_render(MetalTest *t, BOOL mrt)
 static void test_metal_fragment60(MetalTest *t) { sc84_limit_render(t,NO); }
 static void test_metal_color32(MetalTest *t)    { sc84_limit_render(t,YES); }
 
+/* what the watch over the heap (every test runs under it, see run) would say, shown on a block of its own */
+static void
+test_metal_heap_watch(MetalTest *t)
+{
+	char text[400] = "";
+
+	if (heapwatch_selftest(text, sizeof(text))) {
+		[t pass:@"a write past a small block is seen: %s", text];
+	} else {
+		[t fail:@"the watch did not see its own write: %s", text];
+	}
+}
+
+/* (metal.bounds.*: a part of this file, kept beside it) */
+#include "metal_bounds.m"
+
+/*
+ * What a driver says of its own small blocks, where it keeps count (the K40 ports' drivers with boot-arg
+ * metal_heap_check=1; no other has the call): the guards around them looked at now, the zones, how many calls it refused
+ * and how many it knows it answered without doing them. A block written over earlier in this run is found here too.
+ */
+typedef struct {
+	uint32_t version, size, flags, reserved;
+	uint64_t allocs, frees, live, peak_live, scans, blocks_checked, bypassed, guard_errors, zone_checks, zone_errors,
+	    refusals, silent, first_site, first_call;
+} HMHeapV1;
+_Static_assert(sizeof(HMHeapV1) == 128, "the driver's record");
+
+@protocol HMHeapInspection
+- (int)hmHeapSnapshotV1:(void *)out length:(uint32_t)bytes options:(uint32_t)options;
+@end
+
+static void
+test_metal_heap_driver(MetalTest *t)
+{
+	HMHeapV1 s[3];
+	id<MTLCommandQueue> queue;
+
+	if (g_device == nil || ![g_device respondsToSelector:@selector(hmHeapSnapshotV1:length:options:)]) {
+		[t skip:@"%@", g_device == nil ? @"no device" : @"this driver keeps no count of its small blocks"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	/* (the same small work three times: what is alive after the second must be alive after the third, and no more) */
+	for (unsigned k = 0; k < 3; k++) {
+		int error;
+
+		for (unsigned i = 0; i < 64; i++) {
+			@autoreleasepool {
+				id<MTLBuffer> b = [g_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+				id<MTLCommandBuffer> buffer = [queue commandBuffer];
+				id<MTLBlitCommandEncoder> e = [buffer blitCommandEncoder];
+
+				[e fillBuffer:b range:NSMakeRange(0, 64) value:1];
+				[e endEncoding];
+				[buffer commit];
+				[buffer waitUntilCompleted];
+			}
+		}
+		memset(&s[k], 0, sizeof(s[k]));
+		error = [(id<HMHeapInspection>)g_device hmHeapSnapshotV1:&s[k] length:sizeof(s[k]) options:1];
+		if (error != 0 || s[k].version != 1 || s[k].size != sizeof(s[k]) || s[k].reserved != 0) {
+			[t fail:@"the snapshot: error %d, version %u, %u bytes", error, s[k].version, s[k].size];
+			return;
+		}
+	}
+	if (s[2].flags == 0) {
+		[t skip:@"the driver's count is off (boot-arg metal_heap_check=1)"];
+		return;
+	}
+	[t note:@"flags %#x: %llu made, %llu given back, %llu alive (at most %llu); %llu looks at %llu blocks, %llu left out; "
+	    "zones %llu times; %llu calls refused, %llu answered without being done", s[2].flags, s[2].allocs, s[2].frees, s[2].live,
+	    s[2].peak_live, s[2].scans, s[2].blocks_checked, s[2].bypassed, s[2].zone_checks, s[2].refusals, s[2].silent];
+	if (s[2].guard_errors != 0 || s[2].zone_errors != 0) {
+		[t fail:@"%llu blocks of the driver's written over, %llu zones damaged; first seen for the block made at site %llu, by "
+		    "call %llu", s[2].guard_errors, s[2].zone_errors, s[2].first_site, s[2].first_call];
+	} else if (!(s[2].flags & 1) || s[2].scans <= s[0].scans || s[2].blocks_checked <= s[0].blocks_checked) {
+		[t fail:@"nothing was looked at: that no fault was found says nothing"];
+	} else if (s[1].live > s[0].live && s[2].live > s[1].live) {
+		[t fail:@"%llu, %llu, %llu blocks alive after the same work: it keeps some each time", s[0].live, s[1].live,
+		    s[2].live];
+	} else {
+		[t pass:@"%llu blocks looked at, none written over; %llu alive after the same work twice", s[2].blocks_checked,
+		    s[2].live];
+	}
+}
+
 static const struct {
 	const char *ident;
 	void (*run)(MetalTest *);
@@ -26036,6 +26124,18 @@ static const struct {
 	{ "metal.apple3.textures.full", test_metal_apple3_textures_full },
 	/* (build 67: Apple Maps' big allocations -- 32 buffers of 48 MB and its 4x depth texture, made and checked one by
 	 * one, all let go before the next case) */
+	/* (build 85: every call at its limits, under the watch over the heap) */
+	{ "metal.heap.watch", test_metal_heap_watch },
+	{ "metal.bounds.bytes", test_bounds_bytes },
+	{ "metal.bounds.slots", test_bounds_slots },
+	{ "metal.bounds.vertex", test_bounds_vertex },
+	{ "metal.bounds.targets", test_bounds_targets },
+	{ "metal.bounds.regions", test_bounds_regions },
+	{ "metal.bounds.blits", test_bounds_blits },
+	{ "metal.bounds.draws", test_bounds_draws },
+	{ "metal.bounds.labels", test_bounds_labels },
+	{ "metal.bounds.churn", test_bounds_churn },
+	{ "metal.heap.driver", test_metal_heap_driver },
 	{ "metal.mem.room", test_metal_mem_room },
 	{ "metal.gputime", test_metal_gputime },
 	/* (build 58: 1,400 distinct float literals a shader -- on a driver whose program state is a fixed 4 KB it takes the
@@ -26344,12 +26444,20 @@ uncaught(NSException *exception)
 			 * where the GPU's memory counts in the app's footprint, metal.mem.room began at 970 MB and its 23rd 48 MB
 			 * buffer did not fit in one app's GPU address space)
 			 */
+			/* (build 85: blocks of a known pattern lie between what the test and the driver allocate: heapwatch.h) */
+			heapwatch_start();
 			@try {
 				@autoreleasepool {
 					g_tests[i].run(t);
 				}
 			} @catch (NSException *exception) {
 				[t fail:@"exception %@: %@ (%@)", exception.name, exception.reason, check_backtrace(exception)];
+			}
+			char heap[400];
+			unsigned damaged = heapwatch_end(heap, sizeof(heap));
+
+			if (damaged != 0) {
+				[t fail:@"THE HEAP WAS WRITTEN OVER, %u places: %s", damaged, heap];
 			}
 			g_running = -1;
 		}
