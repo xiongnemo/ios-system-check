@@ -301,6 +301,15 @@ static NSString *const kBoundsDraws =
     "}\n"
     "fragment uint bounds_df(DOut in [[stage_in]]) { return in.value; }\n";
 
+static NSString *const kBoundsViews =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "vertex float4 bounds_vv(uint id [[vertex_id]]) { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); }\n"
+    "fragment float4 bounds_vf(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
+    "	constexpr sampler s(coord::normalized, filter::nearest);\n"
+    "	return a.sample(s, float2(0.5)) * 0.5 + b.sample(s, float2(0.5)) * 0.5;\n"
+    "}\n";
+
 static id<MTLFunction>
 bounds_function(MetalTest *t, NSString *source, NSString *name)
 {
@@ -1086,5 +1095,150 @@ test_bounds_churn(MetalTest *t)
 		[t fail:@"%@", first];
 	} else {
 		[t pass:@"%u objects made and let go by %d threads, each one's copies right", atomic_load(&made), THREADS];
+	}
+}
+
+/* a pass over the whole of target that samples the two textures */
+static BOOL
+bounds_sampled(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipe, id<MTLTexture> target, id<MTLTexture> a,
+    id<MTLTexture> b, NSString **problem)
+{
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	id<MTLCommandBuffer> buffer = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e;
+
+	pass.colorAttachments[0].texture = target;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	e = [buffer renderCommandEncoderWithDescriptor:pass];
+	[e setRenderPipelineState:pipe];
+	[e setFragmentTexture:a atIndex:0];
+	[e setFragmentTexture:b atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	return finish(buffer, problem);
+}
+
+/*
+ * Textures let go of while the driver has just made others: one is sampled, a multisampled one is made (which a driver
+ * may clear by a draw of its own, the sampled ones put aside meanwhile), the sampled one goes, small blocks are taken
+ * where its records were, another is sampled and one more multisampled one made. A driver that still counts on the
+ * first one's record writes into one of the blocks. The K40 port's did (2027-01-01): one less in the first word of 192
+ * bytes, and a game closed by the allocator 14 seconds after its Start.
+ */
+static void
+test_bounds_views(MetalTest *t)
+{
+	enum { ROUNDS = 60, EACH = 200, SMALLEST = 96, LARGEST = 256, STEP = 16, SIZES = (LARGEST - SMALLEST) / STEP + 1 };
+	static uint8_t *blocks[SIZES][EACH];
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	id<MTLCommandQueue> queue;
+	id<MTLRenderPipelineState> pipe;
+	id<MTLTexture> target, kept;
+	NSError *error = nil;
+	NSString *problem = nil;
+	unsigned long looked = 0;
+	unsigned wrong = 0;
+	NSString *first = nil;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	p.vertexFunction = bounds_function(t, kBoundsViews, @"bounds_vv");
+	p.fragmentFunction = bounds_function(t, kBoundsViews, @"bounds_vf");
+	if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+		return;
+	}
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		[t fail:@"the pipeline: %@", error.localizedDescription];
+		return;
+	}
+	target = bounds_texture(MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageRenderTarget);
+	kept = bounds_texture(MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead);
+	{
+		uint8_t white[64];
+
+		memset(white, 255, sizeof(white));
+		[kept replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:white bytesPerRow:16];
+	}
+	for (unsigned round = 0; round < ROUNDS && wrong == 0; round++) {
+		MTLTextureDescriptor *many = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+		    round % 2 ? MTLPixelFormatDepth32Float : MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+		uint8_t grey = (uint8_t)(round * 4 + 3), texels[64], got[8 * 8 * 4];
+		int want = (int)lrintf((grey + 255) / 2.0f);
+		id<MTLTexture> made;
+
+		many.textureType = MTLTextureType2DMultisample;
+		many.sampleCount = 4;
+		many.storageMode = MTLStorageModePrivate;
+		many.usage = MTLTextureUsageRenderTarget;
+		memset(texels, grey, sizeof(texels));
+		@autoreleasepool {
+			id<MTLTexture> goes = bounds_texture(MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead);
+
+			[goes replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:texels bytesPerRow:16];
+			if (!bounds_sampled(queue, pipe, target, goes, kept, &problem)) {
+				[t fail:@"round %u: %@", round, problem];
+				return;
+			}
+			made = [g_device newTextureWithDescriptor:many];
+			goes = nil;
+		}
+		[target getBytes:got bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+		if (abs((int)got[0] - want) > 1) {
+			[t fail:@"round %u: a pixel of %u, %d wanted", round, got[0], want];
+			return;
+		}
+		for (unsigned size = 0; size < SIZES; size++) {
+			for (unsigned i = 0; i < EACH; i++) {
+				blocks[size][i] = malloc(SMALLEST + size * STEP);
+				if (blocks[size][i] != NULL) {
+					memset(blocks[size][i], 0xa5, SMALLEST + size * STEP);
+				}
+			}
+		}
+		@autoreleasepool {
+			BOOL drawn = bounds_sampled(queue, pipe, target, kept, kept, &problem);
+
+			made = [g_device newTextureWithDescriptor:many];
+			for (unsigned size = 0; size < SIZES; size++) {
+				for (unsigned i = 0; i < EACH; i++) {
+					uint8_t *b = blocks[size][i];
+					unsigned bytes = SMALLEST + size * STEP;
+
+					for (unsigned k = 0; b != NULL && k < bytes; k++) {
+						if (b[k] != 0xa5) {
+							uint32_t word;
+
+							memcpy(&word, b + (k & ~3u), sizeof(word));
+							wrong++;
+							if (first == nil) {
+								first = [NSString stringWithFormat:@"round %u: a block of %u bytes has %08x at %u, a5a5a5a5 "
+								    "written", round, bytes, word, k & ~3u];
+							}
+							break;
+						}
+					}
+					looked += b != NULL;
+					free(b);
+				}
+			}
+			if (!drawn) {
+				[t fail:@"round %u, the second pass: %@", round, problem];
+				return;
+			}
+		}
+		made = nil;
+	}
+	if (wrong != 0) {
+		[t fail:@"%u small blocks written over after a sampled texture was let go; %@", wrong, first];
+	} else if (looked == 0) {
+		[t fail:@"no block was looked at"];
+	} else {
+		[t pass:@"%u textures let go of between multisampled ones, %lu small blocks looked at after them, none written over",
+		    (unsigned)ROUNDS, looked];
 	}
 }
