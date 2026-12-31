@@ -773,7 +773,7 @@ test_bounds_regions(MetalTest *t)
 			@autoreleasepool {
 				problem = bounds_region(&bounds_formats[i], types[k], &seed, &levels);
 			}
-			if (problem != nil && bad++ < 6) {
+			if (problem != nil && bad++ < 40) {
 				[t note:@"%@", problem];
 			}
 		}
