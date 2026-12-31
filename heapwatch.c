@@ -38,7 +38,8 @@ fill(uint64_t *block, size_t bytes)
 	}
 }
 
-/* 1 when the block is not as it was filled; the first time in a look, described */
+/* 1 when the block is not as it was filled; the first time in a look, described: where in it, and up to sixteen of the
+ * bytes put there (a pointer, a length or a colour says who wrote them; the heap is this application's alone) */
 static unsigned
 differs(const uint64_t *block, size_t bytes, const char *when, char *text, size_t size, unsigned found)
 {
@@ -60,8 +61,7 @@ differs(const uint64_t *block, size_t bytes, const char *when, char *text, size_
 		return 0;
 	}
 	if (found == 0 && size != 0) {
-		int n = snprintf(text, size, "a block of %zu bytes at %p was written over %s, bytes %zu to %zu:", bytes, (const void *)block,
-		    when, first, last);
+		int n = snprintf(text, size, "a block of %zu bytes was written over %s, bytes %zu to %zu:", bytes, when, first, last);
 
 		for (size_t i = first; i < bytes && i < first + 16 && n > 0 && (size_t)n < size; i++) {
 			n += snprintf(text + n, size - (size_t)n, " %02x", p[i]);
