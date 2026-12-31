@@ -25899,6 +25899,12 @@ test_metal_heap_driver(MetalTest *t)
 				[e endEncoding];
 				[buffer commit];
 				[buffer waitUntilCompleted];
+				/* (work that was not done would leave nothing to look at, and pass) */
+				if (queue == nil || b == nil || e == nil || buffer.status != MTLCommandBufferStatusCompleted ||
+				    ((uint8_t *)b.contents)[63] != 1) {
+					[t fail:@"the work to be watched was not done: round %u, %u, status %ld", k, i, (long)buffer.status];
+					return;
+				}
 			}
 		}
 		memset(&s[k], 0, sizeof(s[k]));
@@ -25918,8 +25924,11 @@ test_metal_heap_driver(MetalTest *t)
 	if (s[2].guard_errors != 0 || s[2].zone_errors != 0) {
 		[t fail:@"%llu blocks of the driver's written over, %llu zones damaged; first seen for the block made at site %llu, by "
 		    "call %llu", s[2].guard_errors, s[2].zone_errors, s[2].first_site, s[2].first_call];
-	} else if (!(s[2].flags & 1) || s[2].scans <= s[0].scans || s[2].blocks_checked <= s[0].blocks_checked) {
-		[t fail:@"nothing was looked at: that no fault was found says nothing"];
+	} else if (!(s[2].flags & 1) || s[2].scans <= s[0].scans || s[2].blocks_checked <= s[0].blocks_checked ||
+	    s[2].allocs <= s[0].allocs || ((s[2].flags & 2) && s[2].zone_checks <= s[0].zone_checks)) {
+		[t fail:@"not everything was looked at: that no fault was found says nothing"];
+	} else if (s[2].bypassed != s[0].bypassed) {
+		[t fail:@"%llu blocks of this work were left out of the watch", s[2].bypassed - s[0].bypassed];
 	} else if (s[1].live > s[0].live && s[2].live > s[1].live) {
 		[t fail:@"%llu, %llu, %llu blocks alive after the same work: it keeps some each time", s[0].live, s[1].live,
 		    s[2].live];
