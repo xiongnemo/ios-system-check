@@ -8679,6 +8679,16 @@ api_owner(Class c, SEL s)
 	return Nil;
 }
 
+/* whether a class is a driver's of the K40 ports: iOS 16.5's (Alioth...) or iOS 27's (Arcturus..., HakiosRefl...); build
+ * 84 and before knew the first alone, and said "0 the driver's" on 27 */
+static BOOL
+api_driver_class(Class c)
+{
+	const char *name = c != Nil ? class_getName(c) : "";
+
+	return strncmp(name, "Alioth", 6) == 0 || strncmp(name, "Arcturus", 8) == 0 || strncmp(name, "HakiosRefl", 10) == 0;
+}
+
 /* names, in notes of at most 900 characters each */
 static void
 api_list(MetalTest *t, const char *protocol, NSString *what, NSArray<NSString *> *names)
@@ -8700,8 +8710,7 @@ api_list(MetalTest *t, const char *protocol, NSString *what, NSArray<NSString *>
 
 /*
  * One object against its protocol: each method it does not respond to (an application that sends one stops with
- * "unrecognized selector"), and each it answers from Metal's own classes rather than the driver's (the driver's
- * classes are named Alioth...): Metal's base classes answer some with nothing at all (nil, 0) -- the list to read
+ * "unrecognized selector"), and each it answers from Metal's own classes rather than the driver's: Metal's base classes answer some with nothing at all (nil, 0) -- the list to read
  * when a real application misbehaves. counts: protocols, methods, missing, Metal's.
  */
 static void
@@ -8723,7 +8732,7 @@ api_census(MetalTest *t, id object, Protocol *p, unsigned counts[4])
 
 		if (![object respondsToSelector:s]) {
 			[missing addObject:name];
-		} else if ((owner = api_owner(object_getClass(object), s)) != Nil && strncmp(class_getName(owner), "Alioth", 6) == 0) {
+		} else if ((owner = api_owner(object_getClass(object), s)) != Nil && api_driver_class(owner)) {
 			own++;
 		} else {
 			[base addObject:name];
