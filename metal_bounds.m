@@ -330,6 +330,12 @@ static NSString *const kBoundsLayers =
     "	out[i] = t.sample(near_, float3(0.5, 0.5, (float(which[i].y) + 0.5f) / planes), level(float(which[i].x)));\n"
     "}\n";
 
+static NSString *const kBoundsLate =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "vertex float4 bounds_lv(uint id [[vertex_id]]) { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); }\n"
+    "fragment float4 bounds_lf(constant float4 &colour [[buffer(0)]]) { return colour; }\n";
+
 static id<MTLFunction>
 bounds_function(MetalTest *t, NSString *source, NSString *name)
 {
@@ -1474,5 +1480,104 @@ test_bounds_layers(MetalTest *t)
 		[t fail:@"%u textures sampled wrongly", bad];
 	} else {
 		[t pass:@"%u levels of slices sampled, each its own colour; a volume's levels made by the GPU", looked];
+	}
+}
+
+/*
+ * A store action given during the pass (the descriptor says MTLStoreActionUnknown and names a resolve texture): the
+ * resolve it asks for is done, from one encoder and from a parallel one whose sub-encoders are finished by then.
+ */
+static void
+test_bounds_late(MetalTest *t)
+{
+	static const struct { MTLStoreAction action; BOOL parallel; const char *name; } ways[] = {
+		{ MTLStoreActionMultisampleResolve, NO, "a resolve" },
+		{ MTLStoreActionStoreAndMultisampleResolve, NO, "a store and a resolve" },
+		{ MTLStoreActionMultisampleResolve, YES, "a resolve of a parallel pass" },
+	};
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	id<MTLCommandQueue> queue;
+	id<MTLRenderPipelineState> pipe;
+	NSError *error = nil;
+	unsigned bad = 0;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	p.vertexFunction = bounds_function(t, kBoundsLate, @"bounds_lv");
+	p.fragmentFunction = bounds_function(t, kBoundsLate, @"bounds_lf");
+	if (p.vertexFunction == nil || p.fragmentFunction == nil) {
+		return;
+	}
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	p.rasterSampleCount = 4;
+	if ((pipe = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		[t fail:@"the pipeline: %@", error.localizedDescription];
+		return;
+	}
+	for (size_t i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		@autoreleasepool {
+			const simd_float4 colour = simd_make_float4(0.2f + 0.2f * i, 0.6f, 1.0f - 0.2f * i, 1);
+			MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			    width:40 height:24 mipmapped:NO];
+			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			id<MTLTexture> to = bounds_texture(MTLPixelFormatRGBA8Unorm, 40, 24, MTLTextureUsageRenderTarget);
+			id<MTLCommandBuffer> buffer = [queue commandBuffer];
+			id<MTLParallelRenderCommandEncoder> parallel = nil;
+			id<MTLRenderCommandEncoder> e;
+			NSString *problem = nil;
+			uint8_t got[40 * 24 * 4], start[40 * 24 * 4];
+
+			memset(start, 0x33, sizeof(start));
+			[to replaceRegion:MTLRegionMake2D(0, 0, 40, 24) mipmapLevel:0 withBytes:start bytesPerRow:160];
+			d.textureType = MTLTextureType2DMultisample;
+			d.sampleCount = 4;
+			d.storageMode = MTLStorageModePrivate;
+			d.usage = MTLTextureUsageRenderTarget;
+			pass.colorAttachments[0].texture = [g_device newTextureWithDescriptor:d];
+			pass.colorAttachments[0].resolveTexture = to;
+			pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+			pass.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+			if (ways[i].parallel) {
+				parallel = [buffer parallelRenderCommandEncoderWithDescriptor:pass];
+				e = [parallel renderCommandEncoder];
+			} else {
+				e = [buffer renderCommandEncoderWithDescriptor:pass];
+			}
+			[e setRenderPipelineState:pipe];
+			[e setFragmentBytes:&colour length:sizeof(colour) atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			if (parallel == nil) {
+				[e setColorStoreAction:ways[i].action atIndex:0];
+			}
+			[e endEncoding];
+			if (parallel != nil) {
+				[parallel setColorStoreAction:ways[i].action atIndex:0];
+				[parallel endEncoding];
+			}
+			if (!finish(buffer, &problem)) {
+				bad++;
+				[t note:@"%s: %@", ways[i].name, problem];
+				continue;
+			}
+			[to getBytes:got bytesPerRow:160 fromRegion:MTLRegionMake2D(0, 0, 40, 24) mipmapLevel:0];
+			for (unsigned k = 0; k < sizeof(got); k++) {
+				int want = (int)lrintf(colour[k % 4] * 255);
+
+				if (abs((int)got[k] - want) > 1) {
+					bad++;
+					[t note:@"%s: byte %u of the resolve texture is %u, %d wanted%s", ways[i].name, k, got[k], want,
+					    got[k] == 0x33 ? " (nothing was written)" : ""];
+					break;
+				}
+			}
+		}
+	}
+	if (bad != 0) {
+		[t fail:@"%u of 3 store actions given during the pass not carried out", bad];
+	} else {
+		[t pass:@"3 resolves asked for during the pass, each done"];
 	}
 }
