@@ -336,6 +336,15 @@ static NSString *const kBoundsLate =
     "vertex float4 bounds_lv(uint id [[vertex_id]]) { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); }\n"
     "fragment float4 bounds_lf(constant float4 &colour [[buffer(0)]]) { return colour; }\n";
 
+static NSString *const kBoundsMixed =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void bounds_mixed(texture2d<float, access::write> to [[texture(0)]], texture2d<float> low [[texture(1)]], texture2d<float> high [[texture(30)]],\n"
+    "    sampler s [[sampler(0)]], device float2 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+    "	out[i] = float2(low.sample(s, float2(1.25f, 0.5f), level(0)).x, high.sample(s, float2(1.25f, 0.5f), level(0)).x);\n"
+    "	to.write(float4(out[i], 0, 1), uint2(i, 0));\n"
+    "}\n";
+
 static id<MTLFunction>
 bounds_function(MetalTest *t, NSString *source, NSString *name)
 {
@@ -1580,4 +1589,60 @@ test_bounds_late(MetalTest *t)
 	} else {
 		[t pass:@"3 resolves asked for during the pass, each done"];
 	}
+}
+
+/*
+ * A kernel that writes one texture and samples others up to the last slot, through a sampler that holds the edge. What is
+ * counted for the samplers is not what is counted for the textures and images together: that many do not fit the GPU's
+ * field on the K40, and the sampler was then a zeroed one, which repeats.
+ */
+static void
+test_bounds_mixed(MetalTest *t)
+{
+	const uint8_t row[2][4] = { { 10, 60, 160, 250 }, { 30, 90, 120, 200 } };
+	id<MTLComputePipelineState> pipe;
+	id<MTLTexture> to, from[2];
+	id<MTLBuffer> out;
+	id<MTLCommandBuffer> buffer;
+	id<MTLComputeCommandEncoder> e;
+	NSString *problem = nil;
+	uint8_t wrote[4] = { 0 };
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((pipe = bounds_compute(t, kBoundsMixed, @"bounds_mixed")) == nil) {
+		return;
+	}
+	to = bounds_texture(MTLPixelFormatRGBA8Unorm, 1, 1, MTLTextureUsageShaderWrite);
+	out = [g_device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	for (unsigned i = 0; i < 2; i++) {
+		from[i] = bounds_texture(MTLPixelFormatR8Unorm, 4, 1, MTLTextureUsageShaderRead);
+		[from[i] replaceRegion:MTLRegionMake2D(0, 0, 4, 1) mipmapLevel:0 withBytes:row[i] bytesPerRow:4];
+	}
+	buffer = [[g_device newCommandQueue] commandBuffer];
+	e = [buffer computeCommandEncoder];
+	[e setComputePipelineState:pipe];
+	[e setTexture:to atIndex:0];
+	[e setTexture:from[0] atIndex:1];
+	[e setTexture:from[1] atIndex:30];
+	[e setSamplerState:[g_device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]] atIndex:0];
+	[e setBuffer:out offset:0 atIndex:0];
+	[e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[e endEncoding];
+	if (!finish(buffer, &problem)) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	[to getBytes:wrote bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+	for (unsigned i = 0; i < 2; i++) {
+		float value = ((const float *)out.contents)[i] * 255;
+
+		if (fabsf(value - row[i][3]) > 1 || abs((int)wrote[i] - row[i][3]) > 1) {
+			[t fail:@"the texture at %u reads %.0f past its edge, %u wanted; %u written", i ? 30 : 1, value, row[i][3], wrote[i]];
+			return;
+		}
+	}
+	[t pass:@"textures 1 and 30 sampled past their edge beside an image at 0: the edge's texel each"];
 }

@@ -26168,6 +26168,7 @@ static const struct {
 	{ "metal.bounds.views", test_bounds_views },
 	{ "metal.bounds.layers", test_bounds_layers },
 	{ "metal.bounds.late", test_bounds_late },
+	{ "metal.bounds.mixed", test_bounds_mixed },
 	{ "metal.heap.driver", test_metal_heap_driver },
 	{ "metal.mem.room", test_metal_mem_room },
 	{ "metal.gputime", test_metal_gputime },
