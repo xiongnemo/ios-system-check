@@ -1042,6 +1042,93 @@ test_read_only(MetalTest *t)
 		    "of output", places, RO_ROUNDS];
 	}
 }
+/*
+ * Numbers of two and one byte written into device buffers that begin anywhere: each changes its own bytes and no other, also
+ * where several threads write into one word at the same moment, and a number read and written back in one statement.
+ */
+static NSString *const kWriteNarrow =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void narrow_write(device ushort *h [[buffer(0)]], device uchar *b [[buffer(1)]], constant uint4 &c [[buffer(2)]],\n"
+    "    uint n [[thread_position_in_grid]]) {\n"
+    "    if (n < c.x) h[n] = ushort(n * 40503u ^ c.z);\n"
+    "    if (n < c.y) b[n] = uchar(n * 151u ^ (c.z >> 3));\n"
+    "}\n"
+    "kernel void narrow_add(device ushort *h [[buffer(0)]], device uchar *b [[buffer(1)]], constant uint4 &c [[buffer(2)]],\n"
+    "    uint n [[thread_position_in_grid]]) {\n"
+    "    if (n < c.x) h[n] += ushort(c.w);\n"
+    "    if (n < c.y) b[n] += uchar(c.w);\n"
+    "}\n";
+
+static void
+test_write_narrow(MetalTest *t)
+{
+	enum { NARROW_BYTES = 640 };
+	static uint8_t want[2][NARROW_BYTES];
+	id<MTLComputePipelineState> write, add;
+	id<MTLBuffer> buffers[2];
+	id<MTLCommandQueue> queue;
+	uint32_t seed = 31;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((write = bounds_compute(t, kWriteNarrow, @"narrow_write")) == nil || (add = bounds_compute(t, kWriteNarrow, @"narrow_add")) == nil) {
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned place = 0; place < 16; place++) {
+		/* (they end at the buffer's last byte once, and inside a word most times) */
+		const NSUInteger offsets[2] = { 2 * place, place };
+		const uint32_t c[4] = { place == 7 ? (NARROW_BYTES - 14) / 2 : 200 + place, place == 7 ? NARROW_BYTES - 7 : 330 + place, bounds_random(&seed), 77 + place };
+		NSString *problem = nil;
+
+		for (unsigned i = 0; i < 2; i++) {
+			buffers[i] = [g_device newBufferWithLength:NARROW_BYTES options:MTLResourceStorageModeShared];
+			for (unsigned n = 0; n < NARROW_BYTES; n++) {
+				want[i][n] = ((uint8_t *)buffers[i].contents)[n] = (uint8_t)bounds_random(&seed);
+			}
+		}
+		for (uint32_t n = 0; n < c[0]; n++) {
+			uint16_t v = (uint16_t)((n * 40503u ^ c[2]) + c[3]);
+
+			memcpy(want[0] + offsets[0] + 2 * n, &v, 2);
+		}
+		for (uint32_t n = 0; n < c[1]; n++) {
+			want[1][offsets[1] + n] = (uint8_t)((n * 151u ^ c[2] >> 3) + c[3]);
+		}
+		id<MTLCommandBuffer> commands = [queue commandBuffer];
+		for (unsigned pass = 0; pass < 2; pass++) {
+			id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+
+			[e setComputePipelineState:pass ? add : write];
+			[e setBuffer:buffers[0] offset:offsets[0] atIndex:0];
+			[e setBuffer:buffers[1] offset:offsets[1] atIndex:1];
+			[e setBytes:c length:sizeof(c) atIndex:2];
+			[e dispatchThreadgroups:MTLSizeMake(NARROW_BYTES / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[e endEncoding];
+		}
+		if (!finish(commands, &problem)) {
+			[t fail:@"ushorts at %lu and uchars at %lu: %@", (unsigned long)offsets[0], (unsigned long)offsets[1], problem];
+			return;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			const uint8_t *got = buffers[i].contents;
+
+			for (unsigned n = 0; n < NARROW_BYTES; n++) {
+				if (got[n] != want[i][n]) {
+					BOOL inside = n >= offsets[i] && n < offsets[i] + (i ? c[1] : 2 * c[0]);
+
+					[t fail:@"%@ at %lu: byte %u, %@, is %u, not %u", i ? @"uchars" : @"ushorts", (unsigned long)offsets[i], n,
+					    inside ? @"written" : @"a neighbour", got[n], want[i][n]];
+					return;
+				}
+			}
+		}
+	}
+	[t pass:@"ushorts and uchars written and added to at 16 places each, every byte of both buffers right, the neighbours' too"];
+}
 /* A vertex descriptor with everything in it: 31 attributes from 31 buffers, each at another place of another stride. */
 static void
 test_bounds_vertex(MetalTest *t)

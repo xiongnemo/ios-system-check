@@ -26301,6 +26301,7 @@ static const struct {
 	{ "metal.bounds.writearray", test_bounds_writearray },
 	{ "metal.read.price", test_read_price },
 	{ "metal.read.only", test_read_only },
+	{ "metal.write.narrow", test_write_narrow },
 	{ "metal.bounds.vertex", test_bounds_vertex },
 	{ "metal.bounds.targets", test_bounds_targets },
 	{ "metal.bounds.regions", test_bounds_regions },
