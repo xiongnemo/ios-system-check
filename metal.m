@@ -15580,7 +15580,8 @@ test_metal_gputime_many(MetalTest *t)
 	}
 	id<MTLCommandQueue> queue = [g_device newCommandQueue];
 	id<MTLBuffer> out = [g_device newBufferWithLength:THREADS * 4 options:MTLResourceStorageModePrivate];
-	static double d[ROUNDS][RUNS];
+	static double d[ROUNDS][RUNS], told[ROUNDS][RUNS], ends[ROUNDS][RUNS];
+	static double lateness[ROUNDS * RUNS];
 	double usual[RUNS], sorted[ROUNDS];
 	uint32_t n = 2048;
 	unsigned late = 0, other = 0;
@@ -15610,6 +15611,8 @@ test_metal_gputime_many(MetalTest *t)
 			for (int r = 0; r < RUNS; r++) {
 				uint32_t rounds = r % 2 == 0 ? n : n / 4;
 
+				double *when = &told[round][r];
+
 				runs[r] = [queue commandBuffer];
 				if (r < RUNS - 1) {
 					id<MTLComputeCommandEncoder> c = [runs[r] computeCommandEncoder];
@@ -15620,6 +15623,10 @@ test_metal_gputime_many(MetalTest *t)
 					[c dispatchThreadgroups:MTLSizeMake(THREADS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 					[c endEncoding];
 				}
+				[runs[r] addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+					(void)cb;
+					*when = CACurrentMediaTime();
+				}];
 			}
 			for (int r = 0; r < RUNS; r++) {
 				[runs[r] commit];
@@ -15631,6 +15638,21 @@ test_metal_gputime_many(MetalTest *t)
 					return;
 				}
 				d[round][r] = (runs[r].GPUEndTime - runs[r].GPUStartTime) * 1000;
+				ends[round][r] = runs[r].GPUEndTime;
+				lateness[round * RUNS + r] = (told[round][r] - runs[r].GPUEndTime) * 1000;
+			}
+			if (round < 6) {
+				NSMutableString *line = [NSMutableString stringWithFormat:@"round %d, ms from the first start: ended", round];
+				double zero = runs[0].GPUStartTime;
+
+				for (int r = 0; r < RUNS; r++) {
+					[line appendFormat:@" %.2f", (ends[round][r] - zero) * 1000];
+				}
+				[line appendString:@"; the application told"];
+				for (int r = 0; r < RUNS; r++) {
+					[line appendFormat:@" %.2f", (told[round][r] - zero) * 1000];
+				}
+				[t note:@"%@", line];
 			}
 		}
 	}
@@ -15662,6 +15684,11 @@ test_metal_gputime_many(MetalTest *t)
 	}
 	[t note:@"the middle of %d rounds: %.2f %.2f %.2f %.2f %.2f %.2f %.2f ms; %u rounds with another buffer half as long again or "
 	    "half as short", ROUNDS, usual[0], usual[1], usual[2], usual[3], usual[4], usual[5], usual[6], other];
+	/* (where GPUEndTime is the GPU's own clock, this is how long an end waited to be told) */
+	qsort(lateness, ROUNDS * RUNS, sizeof(double), perf_order);
+	[t note:@"from a buffer's GPUEndTime to its completed handler: %.2f ms in the middle, %.2f for 1 in 10, %.2f for 1 in 100, %.2f the "
+	    "longest", lateness[ROUNDS * RUNS / 2], lateness[ROUNDS * RUNS * 9 / 10], lateness[ROUNDS * RUNS * 99 / 100],
+	    lateness[ROUNDS * RUNS - 1]];
 	if (late != 0) {
 		[t fail:@"%u of %d rounds gave buffers the time of the one after them; %@", late, ROUNDS, first];
 	} else {
