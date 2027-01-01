@@ -26299,6 +26299,7 @@ static const struct {
 	{ "metal.bounds.bytes", test_bounds_bytes },
 	{ "metal.bounds.slots", test_bounds_slots },
 	{ "metal.bounds.writearray", test_bounds_writearray },
+	{ "metal.read.price", test_read_price },
 	{ "metal.bounds.vertex", test_bounds_vertex },
 	{ "metal.bounds.targets", test_bounds_targets },
 	{ "metal.bounds.regions", test_bounds_regions },

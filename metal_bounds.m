@@ -646,6 +646,103 @@ test_bounds_writearray(MetalTest *t)
 	[t pass:@"two half4 images at 14 and 15, both stores and borders exact before and after reversing the bindings"];
 }
 
+/* The same 64 numbers of a table, read for every pixel of a picture: from a buffer the function only reads (device const), from
+ * constant memory and from a texture. Each sum is compared with the processor's. The times are the GPU's own and only said:
+ * on an A650 the first kind of read went past the texture cache and cost six times the third (January 2027). */
+static NSString *const kReadPrice =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "static uint place(uint2 p, uint k) { return (p.x * 7 + p.y * 13 + k * 37) & 4095; }\n"
+    "kernel void price_device(device const uint *t [[buffer(0)]], texture2d<uint, access::write> dst [[texture(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint s = 0;\n"
+    "    for (uint k = 0; k < 64; k++) s += t[place(p, k)];\n"
+    "    dst.write(uint4(s, 0, 0, 0), p);\n"
+    "}\n"
+    "kernel void price_constant(constant uint *t [[buffer(0)]], texture2d<uint, access::write> dst [[texture(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint s = 0;\n"
+    "    for (uint k = 0; k < 64; k++) s += t[place(p, k)];\n"
+    "    dst.write(uint4(s, 0, 0, 0), p);\n"
+    "}\n"
+    "kernel void price_texture(texture2d<uint, access::read> t [[texture(1)]], texture2d<uint, access::write> dst [[texture(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint s = 0;\n"
+    "    for (uint k = 0; k < 64; k++) { uint n = place(p, k); s += t.read(uint2(n & 63, n >> 6)).x; }\n"
+    "    dst.write(uint4(s, 0, 0, 0), p);\n"
+    "}\n";
+
+static void
+test_read_price(MetalTest *t)
+{
+	static NSString *const names[] = { @"price_device", @"price_constant", @"price_texture" };
+	enum { PRICE_SIDE = 512, PRICE_TABLE = 4096, PRICE_TURNS = 8 };
+	static uint32_t table[PRICE_TABLE], *want, *got;
+	double ms[3] = { 0, 0, 0 };
+	MTLRegion all = MTLRegionMake2D(0, 0, PRICE_SIDE, PRICE_SIDE);
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	for (unsigned i = 0; i < PRICE_TABLE; i++) {
+		table[i] = i * 2654435761u >> 7;
+	}
+	id<MTLBuffer> buffer = [g_device newBufferWithBytes:table length:sizeof(table) options:MTLResourceStorageModeShared];
+	id<MTLTexture> dst = bounds_texture(MTLPixelFormatR32Uint, PRICE_SIDE, PRICE_SIDE, MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead);
+	id<MTLTexture> src = bounds_texture(MTLPixelFormatR32Uint, 64, 64, MTLTextureUsageShaderRead);
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	if (want == NULL) {
+		want = malloc(PRICE_SIDE * PRICE_SIDE * sizeof(*want));
+		got = malloc(PRICE_SIDE * PRICE_SIDE * sizeof(*got));
+	}
+	if (!buffer || !dst || !src || !queue || !want || !got) {
+		[t fail:@"could not allocate the table or the picture"];
+		return;
+	}
+	[src replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:table bytesPerRow:64 * sizeof(uint32_t)];
+	for (unsigned y = 0; y < PRICE_SIDE; y++) {
+		for (unsigned x = 0; x < PRICE_SIDE; x++) {
+			uint32_t s = 0;
+			for (unsigned k = 0; k < 64; k++) s += table[(x * 7 + y * 13 + k * 37) & (PRICE_TABLE - 1)];
+			want[y * PRICE_SIDE + x] = s;
+		}
+	}
+	id<MTLComputePipelineState> pipes[3];
+	for (unsigned i = 0; i < 3; i++) {
+		if ((pipes[i] = bounds_compute(t, kReadPrice, names[i])) == nil) return;
+	}
+	/* by turns, so that the clock's changes meet all three */
+	for (unsigned turn = 0; turn < PRICE_TURNS; turn++) {
+		for (unsigned i = 0; i < 3; i++) {
+			NSString *problem = nil;
+			id<MTLCommandBuffer> commands = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+
+			[e setComputePipelineState:pipes[i]];
+			[e setBuffer:buffer offset:0 atIndex:0];
+			[e setTexture:dst atIndex:0];
+			[e setTexture:src atIndex:1];
+			[e dispatchThreadgroups:MTLSizeMake(PRICE_SIDE / 8, PRICE_SIDE / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			[e endEncoding];
+			if (!finish(commands, &problem)) {
+				[t fail:@"%@, turn %u: %@", names[i], turn + 1, problem];
+				return;
+			}
+			if (turn >= PRICE_TURNS / 2) ms[i] += (commands.GPUEndTime - commands.GPUStartTime) * 1e3 / (PRICE_TURNS / 2);
+			memset(got, 0, PRICE_SIDE * PRICE_SIDE * sizeof(*got));
+			[dst getBytes:got bytesPerRow:PRICE_SIDE * sizeof(uint32_t) fromRegion:all mipmapLevel:0];
+			for (unsigned n = 0; n < PRICE_SIDE * PRICE_SIDE; n++) {
+				if (got[n] != want[n]) {
+					[t fail:@"%@, turn %u: pixel %u,%u is %u, not %u", names[i], turn + 1, n % PRICE_SIDE, n / PRICE_SIDE, got[n], want[n]];
+					return;
+				}
+			}
+		}
+	}
+	[t pass:@"64 numbers a pixel, every sum right; %ux%u pixels took %.2f ms from a read-only buffer, %.2f from constant memory, %.2f from a texture",
+	    (unsigned)PRICE_SIDE, (unsigned)PRICE_SIDE, ms[0], ms[1], ms[2]];
+}
 /* A vertex descriptor with everything in it: 31 attributes from 31 buffers, each at another place of another stride. */
 static void
 test_bounds_vertex(MetalTest *t)
