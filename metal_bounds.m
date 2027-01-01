@@ -13,6 +13,17 @@ static NSString *const kBoundsBytes =
     "	out[0] = s;\n"
     "}\n";
 
+static NSString *const kBoundsWriteArray =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void bounds_writearray(const array<texture2d<half, access::write>, 2> dst [[texture(14)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x == 0 || p.x == 31 || p.y == 0 || p.y == 7) return;\n"
+    "    half x = half(p.x) * 0.03125h, y = half(p.y) * 0.125h;\n"
+    "    dst[0].write(half4(x, y, 0.25h, 1.0h), p);\n"
+    "    dst[1].write(half4(y, x, 0.75h, 0.5h), p);\n"
+    "}\n";
+
 static NSString *const kBoundsSlots =
     @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -549,6 +560,90 @@ test_bounds_slots(MetalTest *t)
 		}
 	}
 	[t pass:@"31 buffers, 31 textures and 16 samplers of one stage, set by one call each, the offsets moved after"];
+}
+
+static void
+bounds_writearray_expected(uint16_t want[4], unsigned x, unsigned y, unsigned second)
+{
+	if (!x || x == 31 || !y || y == 7) {
+		memset(want, 0x44, 4 * sizeof(*want));
+	} else {
+		/* All four channels are exactly representable binary fractions. */
+		const __fp16 rgba[4] = {
+			second ? y / 8.f : x / 32.f, second ? x / 32.f : y / 8.f,
+			second ? 0.75f : 0.25f, second ? 0.5f : 1.f
+		};
+		memcpy(want, rgba, sizeof(rgba));
+	}
+}
+
+/* The last two writable images on the K40's 16.5 driver, both in one direct argument.
+ * Check the stores and the untouched border. Then reverse the bindings on the same pipeline. */
+static void
+test_bounds_writearray(MetalTest *t)
+{
+	id<MTLComputePipelineState> pipe;
+	id<MTLCommandQueue> queue;
+	id<MTLTexture> images[2];
+	MTLRegion all = MTLRegionMake2D(0, 0, 32, 8);
+	uint16_t pixels[8][32][4];
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	if ((pipe = bounds_compute(t, kBoundsWriteArray, @"bounds_writearray")) == nil) {
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned i = 0; i < 2; i++) {
+		images[i] = bounds_texture(MTLPixelFormatRGBA16Float, 32, 8, MTLTextureUsageShaderWrite);
+		if (!images[i]) {
+			[t fail:@"could not allocate output %u", i];
+			return;
+		}
+		/* A representable half other than any of the test values, including zero. */
+		memset(pixels, 0x44, sizeof(pixels));
+		[images[i] replaceRegion:all mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(pixels[0])];
+	}
+	for (unsigned pass = 0; pass < 2; pass++) {
+		NSString *problem = nil;
+		id<MTLCommandBuffer> buffer = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e = [buffer computeCommandEncoder];
+		if (!e) {
+			[t fail:@"no encoder for write array"];
+			return;
+		}
+		[e setComputePipelineState:pipe];
+		if (pass == 0) {
+			[e setTextures:images withRange:NSMakeRange(14, 2)];
+		} else {
+			[e setTexture:images[1] atIndex:14];
+			[e setTexture:images[0] atIndex:15];
+		}
+		[e dispatchThreadgroups:MTLSizeMake(4, 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
+		[e endEncoding];
+		if (!finish(buffer, &problem)) {
+			[t fail:@"write array pass %u: %@", pass + 1, problem];
+			return;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			memset(pixels, 0, sizeof(pixels));
+			[images[i] getBytes:pixels bytesPerRow:sizeof(pixels[0]) fromRegion:all mipmapLevel:0];
+			for (unsigned y = 0; y < 8; y++) {
+				for (unsigned x = 0; x < 32; x++) {
+					uint16_t want[4];
+					bounds_writearray_expected(want, x, y, i ^ pass);
+					if (memcmp(pixels[y][x], want, sizeof(want))) {
+						[t fail:@"write array pass %u, image %u (slot %u) differs at texel %u",
+						    pass + 1, i, 14 + (i ^ pass), y * 32 + x];
+						return;
+					}
+				}
+			}
+		}
+	}
+	[t pass:@"two half4 images at 14 and 15, both stores and borders exact before and after reversing the bindings"];
 }
 
 /* A vertex descriptor with everything in it: 31 attributes from 31 buffers, each at another place of another stride. */
