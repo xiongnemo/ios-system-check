@@ -743,6 +743,305 @@ test_read_price(MetalTest *t)
 	[t pass:@"64 numbers a pixel, every sum right; %ux%u pixels took %.2f ms from a read-only buffer, %.2f from constant memory, %.2f from a texture",
 	    (unsigned)PRICE_SIDE, (unsigned)PRICE_SIDE, ms[0], ms[1], ms[2]];
 }
+/*
+ * Buffers a function only reads (device const), which a driver may read another way than those it writes: numbers of four,
+ * two and one byte from buffers bound at every offset of a cache line's first 64 bytes, the last whole number of a buffer
+ * whose length is no multiple of four, in a vertex, a fragment and a compute function; numbers the GPU wrote a moment ago
+ * in the same command buffer, or the processor between two; and next to an output that is a shared surface or comes from
+ * the same heap as the numbers.
+ */
+static NSString *const kReadOnly =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ro_v { float4 at [[position]]; uint4 few [[flat]]; };\n"
+    "static uint pick(uint n, uint count) { return count - 1 - n % count; }\n"
+    "vertex ro_v ro_vertex(uint n [[vertex_id]], device const uint *w [[buffer(0)]], constant uint4 &c [[buffer(3)]]) {\n"
+    "    ro_v o;\n"
+    "    o.at = float4(n == 1 ? 3.0f : -1.0f, n == 2 ? 3.0f : -1.0f, 0, 1);\n"
+    "    o.few = uint4(w[c.x - 1], w[c.x - 2], w[0], w[1]);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment uint4 ro_fragment(ro_v in [[stage_in]], device const uint *w [[buffer(0)]], device const ushort *h [[buffer(1)]],\n"
+    "    device const uchar *b [[buffer(2)]], constant uint4 &c [[buffer(3)]]) {\n"
+    "    uint n = uint(in.at.y) * 16 + uint(in.at.x);\n"
+    "    return uint4(w[pick(n, c.x)], h[pick(n, c.y)], b[pick(n, c.z)], in.few[n & 3]);\n"
+    "}\n"
+    "kernel void ro_compute(device const uint *w [[buffer(0)]], device const ushort *h [[buffer(1)]],\n"
+    "    device const uchar *b [[buffer(2)]], constant uint4 &c [[buffer(3)]], texture2d<uint, access::write> dst [[texture(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint n = p.y * 16 + p.x;\n"
+    "    uint4 few = uint4(w[c.x - 1], w[c.x - 2], w[0], w[1]);\n"
+    "    dst.write(uint4(w[pick(n, c.x)], h[pick(n, c.y)], b[pick(n, c.z)], few[n & 3]), p);\n"
+    "}\n"
+    "kernel void ro_writer(device uint *w [[buffer(0)]], constant uint &key [[buffer(1)]], uint n [[thread_position_in_grid]]) {\n"
+    "    w[n] = n * 2654435761u ^ key;\n"
+    "}\n"
+    "kernel void ro_colour(device const uint *w [[buffer(0)]], texture2d<float, access::write> dst [[texture(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint v = w[p.y * 16 + p.x];\n"
+    "    dst.write(float4(v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24) / 255.0f, p);\n"
+    "}\n";
+
+enum { RO_SIDE = 16, RO_TEXELS = RO_SIDE * RO_SIDE, RO_ROUNDS = 24 };
+
+/* the picture a draw (or a dispatch) of these three buffers at these places makes, as the processor says; the number of wrong
+ * texels, the first of them in AT, the channel in CHANNEL */
+static unsigned
+ro_wrong(id<MTLTexture> image, const uint32_t *w, const uint8_t *h, const uint8_t *b, const uint32_t count[4], unsigned *at,
+    unsigned *channel)
+{
+	static uint32_t got[RO_TEXELS][4];
+	unsigned wrong = 0;
+
+	memset(got, 0, sizeof(got));
+	[image getBytes:got bytesPerRow:RO_SIDE * 16 fromRegion:MTLRegionMake2D(0, 0, RO_SIDE, RO_SIDE) mipmapLevel:0];
+	for (unsigned n = 0; n < RO_TEXELS; n++) {
+		const uint32_t few[4] = { w[count[0] - 1], w[count[0] - 2], w[0], w[1] };
+		uint16_t half;
+		uint32_t want[4];
+
+		memcpy(&half, h + 2 * (count[1] - 1 - n % count[1]), 2);
+		want[0] = w[count[0] - 1 - n % count[0]];
+		want[1] = half;
+		want[2] = b[count[2] - 1 - n % count[2]];
+		want[3] = few[n & 3];
+		for (unsigned k = 0; k < 4; k++) {
+			if (got[n][k] != want[k] && wrong++ == 0) {
+				*at = n;
+				*channel = k;
+			}
+		}
+	}
+	return wrong;
+}
+
+static void
+ro_draw(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> draw, id<MTLComputePipelineState> compute, id<MTLTexture> image,
+    id<MTLBuffer> const buffers[3], const NSUInteger offsets[3], const uint32_t count[4])
+{
+	if (draw != nil) {
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		id<MTLRenderCommandEncoder> e;
+
+		pass.colorAttachments[0].texture = image;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		e = [commands renderCommandEncoderWithDescriptor:pass];
+		[e setRenderPipelineState:draw];
+		[e setVertexBuffer:buffers[0] offset:offsets[0] atIndex:0];
+		[e setVertexBytes:count length:16 atIndex:3];
+		for (NSUInteger i = 0; i < 3; i++) {
+			[e setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:i];
+		}
+		[e setFragmentBytes:count length:16 atIndex:3];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+	} else {
+		id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+
+		[e setComputePipelineState:compute];
+		for (NSUInteger i = 0; i < 3; i++) {
+			[e setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+		}
+		[e setBytes:count length:16 atIndex:3];
+		[e setTexture:image atIndex:0];
+		[e dispatchThreadgroups:MTLSizeMake(RO_SIDE / 8, RO_SIDE / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[e endEncoding];
+	}
+}
+
+static void
+test_read_only(MetalTest *t)
+{
+	static NSString *const ways[] = { @"a compute function", @"a draw" };
+	static NSString *const channels[] = { @"uint", @"ushort", @"uchar", @"vertex function's uint" };
+	/* what each part asks: whole words throughout; buffers that end inside a word; numbers that do not begin at a word */
+	static NSString *const parts[] = { @"whole words", @"lengths of 510 and 255 bytes", @"offsets that are no multiple of four" };
+	const NSUInteger lengths[3] = { 1024, 512, 256 };
+	NSMutableArray<NSString *> *faults = [NSMutableArray array];
+	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+	id<MTLComputePipelineState> compute, writer, colour;
+	id<MTLRenderPipelineState> draw;
+	id<MTLTexture> images[RO_ROUNDS];
+	id<MTLBuffer> buffers[3], keys;
+	id<MTLCommandQueue> queue;
+	id<MTLCommandBuffer> commands;
+	NSError *error = nil;
+	NSString *problem = nil;
+	uint32_t seed = 77;
+	unsigned at = 0, channel = 0, wrong, places = 0;
+
+	if (g_device == nil) {
+		[t skip:@"no device"];
+		return;
+	}
+	p.vertexFunction = bounds_function(t, kReadOnly, @"ro_vertex");
+	p.fragmentFunction = bounds_function(t, kReadOnly, @"ro_fragment");
+	p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
+	if (p.vertexFunction == nil || p.fragmentFunction == nil || (compute = bounds_compute(t, kReadOnly, @"ro_compute")) == nil ||
+	    (writer = bounds_compute(t, kReadOnly, @"ro_writer")) == nil || (colour = bounds_compute(t, kReadOnly, @"ro_colour")) == nil) {
+		return;
+	}
+	if ((draw = [g_device newRenderPipelineStateWithDescriptor:p error:&error]) == nil) {
+		[t fail:@"the pipeline: %@", error.localizedDescription];
+		return;
+	}
+	queue = [g_device newCommandQueue];
+	for (unsigned i = 0; i < 3; i++) {
+		buffers[i] = [g_device newBufferWithLength:lengths[i] options:MTLResourceStorageModeShared];
+	}
+	for (unsigned i = 0; i < RO_ROUNDS; i++) {
+		images[i] = bounds_texture(MTLPixelFormatRGBA32Uint, RO_SIDE, RO_SIDE,
+		    MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead);
+	}
+
+	/* every place, the processor writing all three buffers again before each; a part ends at its first fault */
+	for (unsigned run = 0; run < 6; run++) {
+		const unsigned part = run / 2, way = run % 2;
+		id<MTLBuffer> three[3] = { buffers[0], buffers[1], buffers[2] };
+
+		if (part == 1) {
+			three[1] = [g_device newBufferWithLength:510 options:MTLResourceStorageModeShared];
+			three[2] = [g_device newBufferWithLength:255 options:MTLResourceStorageModeShared];
+		}
+		for (unsigned place = 0; place < 64; place += 4, places++) {
+			/* (a number of two bytes may lie at 2, one of a single byte anywhere) */
+			const NSUInteger offsets[3] = { place, place + (part == 2 ? 2 : 0), place + (part == 2 ? 1 + place / 4 % 3 : 0) };
+			const uint32_t count[4] = { (uint32_t)(three[0].length - offsets[0]) / 4, (uint32_t)(three[1].length - offsets[1]) / 2,
+				(uint32_t)(three[2].length - offsets[2]), 0 };
+
+			for (unsigned i = 0; i < 3; i++) {
+				for (NSUInteger n = 0; n < three[i].length; n++) {
+					((uint8_t *)three[i].contents)[n] = (uint8_t)bounds_random(&seed);
+				}
+			}
+			commands = [queue commandBuffer];
+			ro_draw(commands, way == 1 ? draw : nil, compute, images[0], three, offsets, count);
+			if (!finish(commands, &problem)) {
+				[faults addObject:[NSString stringWithFormat:@"%@, %@, at %lu, %lu and %lu: %@", parts[part], ways[way],
+				    (unsigned long)offsets[0], (unsigned long)offsets[1], (unsigned long)offsets[2], problem]];
+				break;
+			}
+			wrong = ro_wrong(images[0], (const uint32_t *)((const uint8_t *)three[0].contents + offsets[0]),
+			    (const uint8_t *)three[1].contents + offsets[1], (const uint8_t *)three[2].contents + offsets[2], count, &at, &channel);
+			if (wrong != 0) {
+				[faults addObject:[NSString stringWithFormat:@"%@, %@, at %lu, %lu and %lu: %u of %u numbers wrong, the first a %@ at texel %u",
+				    parts[part], ways[way], (unsigned long)offsets[0], (unsigned long)offsets[1], (unsigned long)offsets[2], wrong,
+				    RO_TEXELS * 4, channels[channel], at]];
+				break;
+			}
+		}
+	}
+
+	/* the GPU writing the numbers and reading them at once, 24 times in one command buffer */
+	{
+		const NSUInteger offsets[3] = { 0, 0, 0 };
+		const uint32_t count[4] = { RO_TEXELS, (uint32_t)lengths[1] / 2, (uint32_t)lengths[2], 0 };
+		static uint32_t words[RO_TEXELS];
+
+		keys = [g_device newBufferWithLength:RO_ROUNDS * 256 options:MTLResourceStorageModeShared];
+		commands = [queue commandBuffer];
+		for (unsigned round = 0; round < RO_ROUNDS; round++) {
+			id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+
+			*(uint32_t *)((uint8_t *)keys.contents + round * 256) = (round + 1) * 0x01234567u;
+			[e setComputePipelineState:writer];
+			[e setBuffer:buffers[0] offset:0 atIndex:0];
+			[e setBuffer:keys offset:round * 256 atIndex:1];
+			[e dispatchThreadgroups:MTLSizeMake(RO_TEXELS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[e endEncoding];
+			ro_draw(commands, round % 2 ? draw : nil, compute, images[round], buffers, offsets, count);
+		}
+		BOOL ended = finish(commands, &problem);
+
+		if (!ended) {
+			[faults addObject:[NSString stringWithFormat:@"written and read %u times in one command buffer: %@", RO_ROUNDS, problem]];
+		}
+		for (unsigned round = 0; ended && round < RO_ROUNDS; round++) {
+			for (uint32_t n = 0; n < RO_TEXELS; n++) {
+				words[n] = n * 2654435761u ^ (round + 1) * 0x01234567u;
+			}
+			wrong = ro_wrong(images[round], words, buffers[1].contents, buffers[2].contents, count, &at, &channel);
+			if (wrong != 0) {
+				[faults addObject:[NSString stringWithFormat:@"round %u, %@ right after the GPU wrote the numbers: %u of %u wrong, the "
+				    "first a %@ at texel %u", round + 1, ways[round % 2], wrong, RO_TEXELS * 4, channels[channel], at]];
+				break;
+			}
+		}
+	}
+
+	/* next to an output of its own, one that is a shared surface, and one from the numbers' own heap */
+	for (unsigned kind = 0; kind < 3; kind++) {
+		static NSString *const kinds[] = { @"a texture of its own", @"a shared surface", @"a texture from the numbers' own heap" };
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:RO_SIDE
+		    height:RO_SIDE mipmapped:NO];
+		static uint8_t got[RO_SIDE][RO_SIDE][4];
+		CVPixelBufferRef pixels = NULL;
+		id<MTLBuffer> numbers = buffers[0];
+		id<MTLTexture> image = nil;
+		id<MTLHeap> heap = nil;
+		id<MTLComputeCommandEncoder> e;
+		BOOL ok;
+
+		d.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+		d.storageMode = MTLStorageModeShared;
+		if (kind == 0) {
+			image = [g_device newTextureWithDescriptor:d];
+		} else if (kind == 1) {
+			NSDictionary *how = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{}, (id)kCVPixelBufferMetalCompatibilityKey : @YES };
+
+			if (CVPixelBufferCreate(NULL, RO_SIDE, RO_SIDE, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)how, &pixels) == 0) {
+				image = [g_device newTextureWithDescriptor:d iosurface:CVPixelBufferGetIOSurface(pixels) plane:0];
+			}
+		} else {
+			MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+
+			hd.size = 1 << 20;
+			hd.storageMode = MTLStorageModeShared;
+			heap = [g_device newHeapWithDescriptor:hd];
+			numbers = [heap newBufferWithLength:lengths[0] options:MTLResourceStorageModeShared];
+			image = [heap newTextureWithDescriptor:d];
+		}
+		if (image == nil || numbers == nil) {
+			CVPixelBufferRelease(pixels);
+			[faults addObject:[NSString stringWithFormat:@"could not make %@", kinds[kind]]];
+			continue;
+		}
+		for (NSUInteger n = 0; n < lengths[0]; n++) {
+			((uint8_t *)numbers.contents)[n] = (uint8_t)bounds_random(&seed);
+		}
+		commands = [queue commandBuffer];
+		e = [commands computeCommandEncoder];
+		[e setComputePipelineState:colour];
+		[e setBuffer:numbers offset:0 atIndex:0];
+		[e setTexture:image atIndex:0];
+		[e dispatchThreadgroups:MTLSizeMake(RO_SIDE / 8, RO_SIDE / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[e endEncoding];
+		ok = finish(commands, &problem);
+		memset(got, 0, sizeof(got));
+		[image getBytes:got bytesPerRow:sizeof(got[0]) fromRegion:MTLRegionMake2D(0, 0, RO_SIDE, RO_SIDE) mipmapLevel:0];
+		CVPixelBufferRelease(pixels);
+		if (!ok) {
+			[faults addObject:[NSString stringWithFormat:@"read into %@: %@", kinds[kind], problem]];
+			continue;
+		}
+		for (unsigned n = 0; n < RO_TEXELS; n++) {
+			const uint8_t *v = (const uint8_t *)numbers.contents + 4 * n, *g = got[n / RO_SIDE][n % RO_SIDE];
+
+			if (g[2] != v[0] || g[1] != v[1] || g[0] != v[2] || g[3] != v[3]) {
+				[faults addObject:[NSString stringWithFormat:@"read into %@: texel %u is %u %u %u %u, not %u %u %u %u", kinds[kind], n,
+				    g[2], g[1], g[0], g[3], v[0], v[1], v[2], v[3]]];
+				break;
+			}
+		}
+	}
+	if (faults.count != 0) {
+		[t fail:@"%lu of 10 parts wrong -- %@", (unsigned long)faults.count, [faults componentsJoinedByString:@"; "]];
+	} else {
+		[t pass:@"uint, ushort and uchar %u times up to the last byte, %u times right after the GPU wrote them, and into three kinds "
+		    "of output", places, RO_ROUNDS];
+	}
+}
 /* A vertex descriptor with everything in it: 31 attributes from 31 buffers, each at another place of another stride. */
 static void
 test_bounds_vertex(MetalTest *t)
