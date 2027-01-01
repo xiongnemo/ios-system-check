@@ -15556,6 +15556,119 @@ test_metal_gputime(MetalTest *t)
 	[t pass:@"ordered, none overlapping, each the size of its work: %@ (%u rounds a thread in a big one)", times, n];
 }
 
+/*
+ * metal.gputime.many: the same seven buffers forty times over, smaller: how often a buffer is given the time of the one
+ * after it. On the iOS 27 port one round in five of metal.gputime was so from its third buffer on (2027-01-01), as if a
+ * buffer's end were seen only with the next one's -- a frame that is done and waits for another to be told.
+ */
+static void
+test_metal_gputime_many(MetalTest *t)
+{
+	static id<MTLLibrary> cache;
+	id<MTLLibrary> lib = gate_library(t, kGateTimeSource, &cache);
+	enum { THREADS = 4096, RUNS = 7, ROUNDS = 40 };
+	NSString *problem = nil;
+
+	if (lib == nil) {
+		return;
+	}
+	id<MTLComputePipelineState> k = gate_kernel(lib, @"gate_spin", &problem);
+
+	if (k == nil) {
+		[t fail:@"%@", problem];
+		return;
+	}
+	id<MTLCommandQueue> queue = [g_device newCommandQueue];
+	id<MTLBuffer> out = [g_device newBufferWithLength:THREADS * 4 options:MTLResourceStorageModePrivate];
+	static double d[ROUNDS][RUNS];
+	double usual[RUNS], sorted[ROUNDS];
+	uint32_t n = 2048;
+	unsigned late = 0, other = 0;
+	NSString *first = nil;
+
+	for (int round = 0; round < 3; round++) {       /* a big one is about 2 ms by the wall */
+		id<MTLCommandBuffer> b = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+		CFTimeInterval began;
+
+		[c setComputePipelineState:k];
+		[c setBuffer:out offset:0 atIndex:0];
+		[c setBytes:&n length:sizeof(n) atIndex:1];
+		[c dispatchThreadgroups:MTLSizeMake(THREADS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[c endEncoding];
+		began = CACurrentMediaTime();
+		if (!finish(b, &problem)) {
+			[t fail:@"%@", problem];
+			return;
+		}
+		n = (uint32_t)fmin(fmax(n * 0.002 / fmax(CACurrentMediaTime() - began, 1e-4), 64), 1 << 22);
+	}
+	for (int round = 0; round < ROUNDS; round++) {
+		@autoreleasepool {
+			id<MTLCommandBuffer> runs[RUNS];
+
+			for (int r = 0; r < RUNS; r++) {
+				uint32_t rounds = r % 2 == 0 ? n : n / 4;
+
+				runs[r] = [queue commandBuffer];
+				if (r < RUNS - 1) {
+					id<MTLComputeCommandEncoder> c = [runs[r] computeCommandEncoder];
+
+					[c setComputePipelineState:k];
+					[c setBuffer:out offset:0 atIndex:0];
+					[c setBytes:&rounds length:sizeof(rounds) atIndex:1];
+					[c dispatchThreadgroups:MTLSizeMake(THREADS / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+					[c endEncoding];
+				}
+			}
+			for (int r = 0; r < RUNS; r++) {
+				[runs[r] commit];
+			}
+			for (int r = 0; r < RUNS; r++) {
+				[runs[r] waitUntilCompleted];
+				if (runs[r].status != MTLCommandBufferStatusCompleted) {
+					[t fail:@"round %d, buffer %d ended with status %ld", round, r + 1, (long)runs[r].status];
+					return;
+				}
+				d[round][r] = (runs[r].GPUEndTime - runs[r].GPUStartTime) * 1000;
+			}
+		}
+	}
+	for (int r = 0; r < RUNS; r++) {
+		for (int round = 0; round < ROUNDS; round++) {
+			sorted[round] = d[round][r];
+		}
+		qsort(sorted, ROUNDS, sizeof(double), perf_order);
+		usual[r] = sorted[ROUNDS / 2];
+	}
+	for (int round = 0; round < ROUNDS; round++) {
+		unsigned next = 0, off = 0;
+
+		for (int r = 1; r < RUNS - 1; r++) {
+			double own = fabs(d[round][r] - usual[r]), after = fabs(d[round][r] - usual[r + 1]);
+
+			off += own > usual[r] * 0.5;
+			next += own > usual[r] * 0.5 && after < usual[r + 1] * 0.3 + 0.05;
+		}
+		if (next >= 2) {
+			late++;
+		} else if (off != 0) {
+			other++;
+		}
+		if (next >= 2 && first == nil) {
+			first = [NSString stringWithFormat:@"round %d: %.2f %.2f %.2f %.2f %.2f %.2f %.2f ms", round, d[round][0], d[round][1],
+			    d[round][2], d[round][3], d[round][4], d[round][5], d[round][6]];
+		}
+	}
+	[t note:@"the middle of %d rounds: %.2f %.2f %.2f %.2f %.2f %.2f %.2f ms; %u rounds with another buffer half as long again or "
+	    "half as short", ROUNDS, usual[0], usual[1], usual[2], usual[3], usual[4], usual[5], usual[6], other];
+	if (late != 0) {
+		[t fail:@"%u of %d rounds gave buffers the time of the one after them; %@", late, ROUNDS, first];
+	} else {
+		[t pass:@"%d rounds of seven buffers, no buffer with the time of the one after it", ROUNDS];
+	}
+}
+
 #pragma mark build 47: Metal features against expected results
 
 /*
@@ -26172,6 +26285,7 @@ static const struct {
 	{ "metal.heap.driver", test_metal_heap_driver },
 	{ "metal.mem.room", test_metal_mem_room },
 	{ "metal.gputime", test_metal_gputime },
+	{ "metal.gputime.many", test_metal_gputime_many },
 	/* (build 58: 1,400 distinct float literals a shader -- on a driver whose program state is a fixed 4 KB it takes the
 	 * application down, so it comes late in a Run, where a crash hides few cases; before metal.compute.skinning, whose
 	 * GPU hang has the kernel refuse this application's later work) */
